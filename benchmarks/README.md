@@ -1,0 +1,90 @@
+# Maros–Mészáros benchmark
+
+The public [Maros–Mészáros collection](https://github.com/qpsolvers/maros_meszaros_qpbenchmark/tree/afa738d9a66aca7f5ae223034c72f2e9c6866aff/data)
+contains 138 convex QPs. GitHub Actions checks ten of them on Linux for each
+PR and push to main. Running **Compare with official Clarabel** manually
+from the Actions tab also benchmarks all 138. Download the
+`maros-meszaros` artifact for per-problem results.
+
+## Reproduce locally
+
+Use the reference test dependencies from the project README. From the
+repository root, run the following in a Unix shell.
+
+```sh
+git clone https://github.com/qpsolvers/maros_meszaros_qpbenchmark.git ../maros-data
+git -C ../maros-data checkout afa738d9a66aca7f5ae223034c72f2e9c6866aff
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCLARABEL_REFERENCE_TESTS=ON
+cmake --build build --config Release --target benchmark_driver
+python benchmarks/maros.py build/benchmark_driver ../maros-data/data --smoke --output smoke.csv
+python benchmarks/maros.py build/benchmark_driver ../maros-data/data
+```
+
+With a Visual Studio build, use `build/Release/benchmark_driver.exe`.
+The ten-case smoke test fails on any mismatch. The full run reports all
+outcomes in `maros.csv`, including timeouts and numerical failures. It exits
+successfully on completion even if some cases disagree. A process crash or
+invalid input fails either run.
+
+## Interpreting the results
+
+- Both solvers receive the same upper-triangular Hessian and sparse rows.
+  The driver splits finite bounds into equalities and one-sided inequalities,
+  including variable bounds. Both objectives omit the constant offset.
+- A strict match requires two Solved statuses, all four reported residuals
+  at most 1e-8 and primal objectives within `1e-6 * max(1, abs(rust))`.
+  A mismatch can reflect a problem in either solver. The comparison does
+  not establish an independent optimum.
+- Both use one thread and sparse LDLᵀ. The Rust reference uses Clarabel
+  0.11.1 with QDLDL. Times are single observations from each solver's
+  internal timer. Setup boundaries differ, so ratios are indicative only.
+- `--timeout SECONDS` defaults to 120. It limits the native subprocess
+  (including input transfer and parsing) and sets the Rust solver's internal
+  time limit, which can be exceeded during an iteration. Timed-out runs
+  are excluded from the median time ratio.
+
+## Independent checks
+
+Run `python benchmarks/optimality.py build/benchmark_driver ../maros-data/data`
+to reproduce the additional Linux CI checks. They are separate from the
+default-tolerance Rust comparison and leave its match criteria unchanged.
+
+- For UBH1, solve the equality-only saddle system by sparse LU and verify
+  that all omitted inequalities hold at the minimizer.
+- For POWELL20, the cyclic difference inequalities sum to zero, so all
+  must hold with equality. The minimum-norm solution is the centered
+  sequence of cumulative differences.
+- For LISWET1–12 and YAO, take the lower convex hull of the returned
+  samples and check feasibility after interpolation. Its objective is
+  an upper bound. Since the Hessian is the identity, a dual lower bound
+  is `-0.5 * ||q + Aᵀz||² - bᵀz` for any cone-feasible multiplier vector.
+  Check that both bounds and the reported objective agree to 1e-6
+  relative to the larger of one and the absolute feasible objective.
+
+These are floating-point checks. The script reports the objective and
+bounds for each problem. To rerun selected cases with the default Rust
+settings and a larger time budget, use the following command.
+
+```sh
+python benchmarks/maros.py build/benchmark_driver ../maros-data/data --cases BOYD2 CONT-300 CVXQP1_L CVXQP2_L CVXQP3_L --timeout 120 --output extended.csv
+```
+
+## Sensitivity experiments
+
+The following commands diagnose differences in scaling and regularization.
+They use explicit problem lists and leave the default comparison unchanged.
+
+```sh
+python benchmarks/maros.py build/benchmark_driver ../maros-data/data --cases BOYD1 BOYD2 --normalize-equalities --output normalized.csv
+python benchmarks/maros.py build/benchmark_driver ../maros-data/data --cases UBH1 QBORE3D QSHARE1B QSIERRA --reference-shift 1e-10 --output tighter.csv
+python benchmarks/maros.py build/benchmark_driver ../maros-data/data --cases BOYD1 YAO LISWET12 --reference-shift 1e-14 --output smaller-shift.csv
+```
+
+- Equality normalization divides each nonzero equality row and its right-hand
+  side by the largest absolute coefficient in that row before passing it to
+  both solvers. The feasible set is unchanged. Reported residuals use the
+  transformed rows.
+- The reference shift option changes only Rust's static regularization
+  constant and tightens its feasibility and gap tolerances to 1e-10 and
+  its κ/τ tolerance to 1e-12. A smaller shift can also reduce stability.
+  Use these results to investigate sensitivity separately from default parity.

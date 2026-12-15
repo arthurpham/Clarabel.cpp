@@ -1,0 +1,63 @@
+name: Compare with official Clarabel
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 60 || 15 }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Eigen and official Clarabel bindings
+        run: python -m pip install cmeel-eigen==3.4.1 clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
+      - name: Build C++ solver and comparison drivers
+        run: |
+          prefix=$(python -c 'import sysconfig, pathlib; print((pathlib.Path(sysconfig.get_path("purelib")) / "cmeel.prefix").as_posix())')
+          cmake -S . -B build -DCMAKE_PREFIX_PATH="$prefix" -DCMAKE_BUILD_TYPE=Release -DCLARABEL_REFERENCE_TESTS=ON
+          cmake --build build --config Release --parallel 2
+      - name: Run native tests and compare solver outputs
+        run: ctest --test-dir build -C Release --verbose
+      - name: Fetch pinned Maros–Mészáros data
+        if: runner.os == 'Linux'
+        uses: actions/checkout@v4
+        with:
+          repository: qpsolvers/maros_meszaros_qpbenchmark
+          ref: afa738d9a66aca7f5ae223034c72f2e9c6866aff
+          path: maros-data
+          persist-credentials: false
+          sparse-checkout: data
+      - name: Check ten public QPs
+        if: runner.os == 'Linux'
+        run: python benchmarks/maros.py build/benchmark_driver maros-data/data --smoke --output smoke.csv
+      - name: Check independent objective bounds on 15 difficult problems
+        if: runner.os == 'Linux'
+        run: python benchmarks/optimality.py build/benchmark_driver maros-data/data
+      - name: Benchmark the entire collection
+        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch'
+        run: python benchmarks/maros.py build/benchmark_driver maros-data/data
+      - uses: actions/upload-artifact@v4
+        if: always() && runner.os == 'Linux'
+        with:
+          name: maros-meszaros
+          path: |
+            smoke.csv
+            maros.csv
