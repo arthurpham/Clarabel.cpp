@@ -87,10 +87,12 @@ refinement against the original KKT matrix. Each solve starts fresh.
 The solver supports double precision and 32-bit sparse indices. It omits
 nonpolyhedral cones, presolve, alternative backends and incremental updates.
 Numerical behavior and settings can differ from upstream.
-The default static regularization constant is 1e-10. With both regularization modes enabled, a nonfinite or
-wrong-sign pivot triggers one retry with a shift of 1e-8 if the original
-shift was smaller. When refinement is
-enabled, the solver tries one correction even if the initial residual is
+The default static regularization constant is 1e-10. When both regularization
+modes are enabled and the shift is below 1e-8, the first factorization
+caps each inequality shift at 1% of its slack-to-multiplier ratio. This
+keeps the shift small as constraints become active. A nonfinite or
+wrong-sign pivot triggers one retry with a full shift of 1e-8.
+When refinement is enabled, the solver tries one correction even if the initial residual is
 small, subject to the iteration limit. Termination checks complementarity
 as well as the objective gap. Infeasibility certificates must pass residual
 checks in both equilibrated and original coordinates.

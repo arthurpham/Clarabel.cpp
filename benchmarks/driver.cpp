@@ -2,6 +2,7 @@
 #include <clarabel.hpp>
 #include <iomanip>
 #include <iostream>
+#include <string_view>
 
 using Matrix = Eigen::SparseMatrix<double>;
 
@@ -21,7 +22,7 @@ Matrix readMatrix(int rows, int cols) {
   return result;
 }
 
-int main() {
+int main(int argc, char **argv) {
   std::ios::sync_with_stdio(false);
   std::cin.tie(nullptr);
   std::cin.exceptions(std::ios::failbit | std::ios::badbit);
@@ -42,4 +43,11 @@ int main() {
   std::cout << std::setprecision(17) << int(r.status) << ' ' << r.obj_val << ' '
             << r.r_prim << ' ' << r.r_dual << ' ' << r.iterations << ' '
             << r.solve_time << '\n';
+  if (argc == 2 && std::string_view(argv[1]) == "--vectors") {
+    for (auto value : r.x)
+      std::cout << value << ' ';
+    for (auto value : r.z)
+      std::cout << value << ' ';
+    std::cout << '\n';
+  }
 }

@@ -99,7 +99,14 @@ private:
       for (M::InnerIterator it(K, k); it && it.row() <= k; ++it)
         y[it.row()] = it.value();
       int sign = perm.indices()[k] < n ? 1 : -1;
-      double d = y[k] + sign * reg;
+      // For nearly active inequalities a fixed shift can dominate s/z
+      // and prevent refinement from recovering the unshifted solution.
+      // Limit the first shift to 1% of s/z. Keep the full shift on zero
+      // (equality) diagonals and on the safety retry.
+      double shift = reg;
+      if (retry && sign < 0 && y[k] < 0)
+        shift = std::min(reg, -0.01 * y[k]);
+      double d = y[k] + sign * shift;
       y[k] = 0;
       for (int i : reach[k]) {
         double v = y[i];

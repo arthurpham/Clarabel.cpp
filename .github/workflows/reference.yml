@@ -48,6 +48,9 @@ jobs:
       - name: Check ten public QPs
         if: runner.os == 'Linux'
         run: python benchmarks/maros.py build/benchmark_driver maros-data/data --smoke --output smoke.csv
+      - name: Check independent objective bounds on 15 difficult problems
+        if: runner.os == 'Linux'
+        run: python benchmarks/optimality.py build/benchmark_driver maros-data/data
       - name: Benchmark the entire collection
         if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch'
         run: python benchmarks/maros.py build/benchmark_driver maros-data/data

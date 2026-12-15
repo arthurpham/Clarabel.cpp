@@ -170,7 +170,32 @@ void apiChecks() {
   check(info.threads == 1 && info.nnzA == 6 && info.nnzL == 2,
         "factor statistics");
 }
+// Least-squares projection of a symmetric concave parabola onto convex
+// sequences. By symmetry the optimum is symmetric, hence nondecreasing
+// away from the center. Its target decreases there, so the best fit is
+// constant at the mean. All second-difference constraints bind.
+void convexRegression() {
+  constexpr int n = 10000;
+  M P(n, n), A(n - 2, n);
+  P.setIdentity();
+  V q = V::LinSpaced(n, -1., 1.).array().square() - 1.;
+  std::vector<Eigen::Triplet<double>> entries;
+  for (int i = 0; i < n - 2; ++i) {
+    entries.emplace_back(i, i, -1);
+    entries.emplace_back(i, i + 1, 2);
+    entries.emplace_back(i, i + 2, -1);
+  }
+  A.setFromTriplets(entries.begin(), entries.end());
+  DefaultSolver<> solver(P, q, A, V::Zero(n - 2), {NonnegativeConeT<>(n - 2)});
+  solved(solver);
+  double expected = -0.5 * n * q.mean() * q.mean();
+  check(std::abs(solver.solution().obj_val - expected) <
+            1e-7 * std::abs(expected),
+        "convex regression objective");
+}
+
 int main() {
+  convexRegression();
   apiChecks();
   scalingSweep();
   small();

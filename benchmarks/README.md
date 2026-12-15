@@ -42,3 +42,49 @@ invalid input fails either run.
   (including input transfer and parsing) and sets the Rust solver's internal
   time limit, which can be exceeded during an iteration. Timed-out runs
   are excluded from the median time ratio.
+
+## Independent checks
+
+Run `python benchmarks/optimality.py build/benchmark_driver ../maros-data/data`
+to reproduce the additional Linux CI checks. They are separate from the
+default-tolerance Rust comparison and leave its match criteria unchanged.
+
+- For UBH1, solve the equality-only saddle system by sparse LU and verify
+  that all omitted inequalities hold at the minimizer.
+- For POWELL20, the cyclic difference inequalities sum to zero, so all
+  must hold with equality. The minimum-norm solution is the centered
+  sequence of cumulative differences.
+- For LISWET1–12 and YAO, take the lower convex hull of the returned
+  samples and check feasibility after interpolation. Its objective is
+  an upper bound. Since the Hessian is the identity, a dual lower bound
+  is `-0.5 * ||q + Aᵀz||² - bᵀz` for any cone-feasible multiplier vector.
+  Check that both bounds and the reported objective agree to 1e-6
+  relative to the larger of one and the absolute feasible objective.
+
+These are floating-point checks. The script reports the objective and
+bounds for each problem. To rerun selected cases with the default Rust
+settings and a larger time budget, use the following command.
+
+```sh
+python benchmarks/maros.py build/benchmark_driver ../maros-data/data --cases BOYD2 CONT-300 CVXQP1_L CVXQP2_L CVXQP3_L --timeout 120 --output extended.csv
+```
+
+## Sensitivity experiments
+
+The following commands diagnose differences in scaling and regularization.
+They use explicit problem lists and leave the default comparison unchanged.
+
+```sh
+python benchmarks/maros.py build/benchmark_driver ../maros-data/data --cases BOYD1 BOYD2 --normalize-equalities --output normalized.csv
+python benchmarks/maros.py build/benchmark_driver ../maros-data/data --cases UBH1 QBORE3D QSHARE1B QSIERRA --reference-shift 1e-10 --output tighter.csv
+python benchmarks/maros.py build/benchmark_driver ../maros-data/data --cases BOYD1 YAO LISWET12 --reference-shift 1e-14 --output smaller-shift.csv
+```
+
+- Equality normalization divides each nonzero equality row and its right-hand
+  side by the largest absolute coefficient in that row before passing it to
+  both solvers. The feasible set is unchanged. Reported residuals use the
+  transformed rows.
+- The reference shift option changes only Rust's static regularization
+  constant and tightens its feasibility and gap tolerances to 1e-10 and
+  its κ/τ tolerance to 1e-12. A smaller shift can also reduce stability.
+  Use these results to investigate sensitivity separately from default parity.

@@ -30,7 +30,7 @@ def load(path):
     return p, q, rows, np.r_[hi[eq], hi[upper], -lo[lower]], int(eq.sum())
 
 
-def native(executable, timeout, p, q, a, b, e):
+def native(executable, timeout, p, q, a, b, e, *, vectors=False):
     stream = io.StringIO()
     print(q.size, b.size, e, file=stream)
     for matrix in (p, a):
@@ -39,18 +39,31 @@ def native(executable, timeout, p, q, a, b, e):
         np.savetxt(stream, np.column_stack((coo.row, coo.col, coo.data)),
                    fmt="%d %d %.17g")
     np.savetxt(stream, np.r_[q, b], fmt="%.17g")
-    result = subprocess.run([executable], input=stream.getvalue(), text=True,
+    command = [executable, "--vectors"] if vectors else [executable]
+    result = subprocess.run(command, input=stream.getvalue(), text=True,
                             stdout=subprocess.PIPE, timeout=timeout, check=True)
-    code, obj, primal, dual, iters, seconds = result.stdout.split()
+    header, _, values = result.stdout.partition("\n")
+    code, obj, primal, dual, iters, seconds = header.split()
+    if vectors:
+        if STATUS[int(code)] != "Solved":
+            raise RuntimeError(f"Expected Solved, got {STATUS[int(code)]}")
+        solution = np.fromstring(values, sep=" ")
+        if solution.size != q.size + b.size or not np.isfinite(solution).all():
+            raise RuntimeError("Invalid solution vectors")
+        return float(obj), solution[:q.size], solution[q.size:]
     return STATUS[int(code)], float(obj), float(primal), float(dual), int(iters), float(seconds)
 
 
-def reference(timeout, p, q, a, b, e):
+def reference(timeout, p, q, a, b, e, *, regularization=None):
     options = clarabel.DefaultSettings()
     options.verbose = False
     options.max_threads = 1
     options.direct_solve_method = "qdldl"
     options.time_limit = timeout
+    if regularization is not None:
+        options.static_regularization_constant = regularization
+        options.tol_ktratio = 1e-12
+        options.tol_feas = options.tol_gap_rel = options.tol_gap_abs = 1e-10
     cones = [clarabel.ZeroConeT(e), clarabel.NonnegativeConeT(b.size - e)]
     r = clarabel.DefaultSolver(p, q, a, b, cones, options).solve()
     return str(r.status), r.obj_val, r.r_prim, r.r_dual, r.iterations, r.solve_time
@@ -89,14 +102,29 @@ def main():
     parser.add_argument("data", type=Path)
     parser.add_argument("--output", default="maros.csv")
     parser.add_argument("--timeout", type=float, default=120., help="Seconds per solver per problem")
-    parser.add_argument("--smoke", action="store_true",
+    parser.add_argument("--normalize-equalities", action="store_true",
+                        help="Divide nonzero equality rows and RHS by each row's max coefficient")
+    parser.add_argument("--reference-shift", type=float,
+                        help="Probe Rust with a specified static shift and tighter tolerances")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--cases", nargs="+", help="Run selected problem names")
+    selection.add_argument("--smoke", action="store_true",
                         help="Run ten regression cases and fail on any mismatch")
     args = parser.parse_args()
+    if args.normalize_equalities or args.reference_shift is not None:
+        if not args.cases:
+            parser.error("Diagnostic options require --cases")
+        print("Diagnostic run", vars(args))
     paths = sorted(args.data.glob("*.mat"))
     if len(paths) != 138:
         parser.error(f"Expected 138 problems, found {len(paths)}")
-    if args.smoke:
-        paths = [args.data / (name + ".mat") for name in SMOKE]
+    if args.smoke or args.cases:
+        by_name = {path.stem: path for path in paths}
+        names = SMOKE if args.smoke else args.cases
+        unknown = set(names) - by_name.keys()
+        if unknown:
+            parser.error(f"Unknown problems: {sorted(unknown)}")
+        paths = [by_name[name] for name in names]
     fields = ("status", "objective", "primal", "dual", "iterations", "seconds")
     with open(args.output, "w", newline="") as out:
         writer = csv.writer(out)
@@ -104,7 +132,14 @@ def main():
                         [f"{solver}_{key}" for solver in ("cpp", "rust") for key in fields])
         for path in paths:
             problem = load(path)
-            rust = reference(args.timeout, *problem)
+            if args.normalize_equalities:
+                p, q, a, b, e = problem
+                if e:
+                    norms = abs(a[:e]).max(axis=1).toarray().ravel()
+                    scaling = np.ones(b.size)
+                    scaling[:e] = 1. / np.where(norms == 0., 1., norms)
+                    problem = p, q, (sp.diags(scaling) @ a).tocsc(), scaling * b, e
+            rust = reference(args.timeout, *problem, regularization=args.reference_shift)
             try:
                 cpp = native(args.driver, args.timeout, *problem)
             except subprocess.TimeoutExpired:
