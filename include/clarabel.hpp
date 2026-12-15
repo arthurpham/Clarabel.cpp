@@ -39,7 +39,7 @@ template <class T = double> struct DefaultSettings {
     reduced_tol_gap_rel = 5e-5;
   T max_step_fraction = .99, equilibrate_min_scaling = 1e-4,
     equilibrate_max_scaling = 1e4;
-  T static_regularization_constant = 1e-8,
+  T static_regularization_constant = 1e-10,
     static_regularization_proportional = 5e-32,
     dynamic_regularization_eps = 1e-13, dynamic_regularization_delta = 2e-7;
   T iterative_refinement_abstol = 1e-12, iterative_refinement_reltol = 1e-13;

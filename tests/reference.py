@@ -6,9 +6,21 @@ import sys
 import clarabel
 import numpy as np
 import scipy.sparse as sp
+from upstream import fixtures, check_certificate
+
+SOLVED = clarabel.SolverStatus.Solved
 
 
 def problems():
+    for name, p, q, a, b, e, status in fixtures():
+        yield name, *[np.asarray(v, dtype=float) for v in (p, q, a, b)], e, False, status
+
+    for k in (1e-6, 1e-10):
+        for scale in (1e-6, 1.):
+            yield (f"scaled bound {k} {scale}", np.array([[k]]), np.array([-1e4]),
+                   np.array([[scale], [-scale]]), np.array([1e9*scale, 0]),
+                   0, False, SOLVED)
+
     rng = np.random.default_rng(50)
     for case in range(100):
         n, m, equalities = 12, 40, case % 5
@@ -18,28 +30,29 @@ def problems():
         slack = np.r_[np.zeros(equalities), rng.random(m - equalities)]
         b = a @ rng.normal(size=n) + slack
         q = rng.normal(size=n)
-        yield p, q, a, b, equalities, False
+        yield case, p, q, a, b, equalities, False, SOLVED
 
     # Strictly convex box QPs. Targets stay away from the bounds so
     # active multipliers and inactive slacks are well separated from zero.
-    for _ in range(20):
+    for case in range(20):
         n = 12
         weights = rng.uniform(1, 3, n)
         target = rng.choice([-2., 0., 2.], n)
         a = np.vstack([np.eye(n), -np.eye(n)])
-        yield np.diag(weights), -weights * target, a, np.ones(2 * n), 0, True
+        yield f"box {case}", np.diag(weights), -weights * target, a, np.ones(2 * n), 0, True, SOLVED
 
 
 def compare(driver):
     options = clarabel.DefaultSettings()
     options.verbose = False
     worst = {}
-    for case, (p, q, a, b, equalities, unique) in enumerate(problems()):
+    solved = certificates = vectors = 0
+    for case, p, q, a, b, equalities, unique, expected_status in problems():
         m, n = a.shape
         print(n, m, equalities, *p.T.flatten(), *a.T.flatten(), *q, *b,
               file=driver.stdin, flush=True)
         row = np.array(driver.stdout.readline().split(), dtype=float)
-        if row.size != 5 + n + 2 * m or not np.isfinite(row).all():
+        if row.size != 5 + n + 2 * m or not np.isfinite(row[5:]).all():
             raise RuntimeError(f"Case {case}: invalid C++ output {row}")
         status, value, primal, dual, dual_value = row[:5]
         x, z, s = np.split(row[5:], [n, n + m])
@@ -47,8 +60,15 @@ def compare(driver):
                  clarabel.NonnegativeConeT(m - equalities)]
         ref = clarabel.DefaultSolver(sp.csc_matrix(p), q, sp.csc_matrix(a),
                                      b, cones, options).solve()
-        if status != 1 or ref.status != clarabel.SolverStatus.Solved:
+        if status != int(expected_status) or ref.status != expected_status:
             raise RuntimeError(f"Case {case}: C++ {status}, Rust {ref.status}")
+        if expected_status != SOLVED:
+            if not (np.isnan(value) and np.isnan(dual_value)):
+                raise RuntimeError(f"Case {case}: expected NaN objectives")
+            check_certificate(expected_status, p, q, a, b, equalities, x, z, s)
+            certificates += 1
+            continue
+        solved += 1
         if not all(0 <= r <= 1e-8 for r in (primal, dual, ref.r_prim, ref.r_dual)):
             raise RuntimeError(f"Case {case}: residuals {primal}, {dual}, "
                                f"{ref.r_prim}, {ref.r_dual}")
@@ -56,6 +76,7 @@ def compare(driver):
         checks = [("Primal objective", value, ref.obj_val),
                   ("Dual objective", dual_value, ref.obj_val_dual)]
         if unique:
+            vectors += 1
             checks.extend([("x", x, ref.x), ("z", z, ref.z), ("s", s, ref.s)])
         for name, actual, expected in checks:
             error = np.abs(actual - expected) / np.maximum(1., np.abs(expected))
@@ -65,7 +86,8 @@ def compare(driver):
             worst[name] = max(worst.get(name, 0.), np.max(error))
 
     report = ["### C++ vs Clarabel " + clarabel.__version__,
-              "120 objective comparisons and 20 full solution comparisons passed.",
+              f"{solved} objective comparisons, {vectors} full solution comparisons "
+              f"and {certificates} certificate checks passed.",
               "", "| Value | Maximum scaled error |", "| --- | ---: |"]
     report.extend(f"| {name} | {error:.3e} |" for name, error in worst.items())
     print("\n".join(report))

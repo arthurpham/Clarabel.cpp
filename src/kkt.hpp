@@ -118,8 +118,10 @@ public:
       double tol =
           opt.iterative_refinement_abstol +
           opt.iterative_refinement_reltol * rhs.lpNorm<Eigen::Infinity>();
+      // Try one correction even for small residuals. The global RHS norm
+      // can mask a regularization error in a much smaller equation.
       for (unsigned i = 0; i < opt.iterative_refinement_max_iter &&
-                           r.lpNorm<Eigen::Infinity>() > tol;
+                           (i == 0 || r.lpNorm<Eigen::Infinity>() > tol);
            ++i) {
         V trial = x + substitute(r), next = residual(trial);
         if (!next.allFinite() ||

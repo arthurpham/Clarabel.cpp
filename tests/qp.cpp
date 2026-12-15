@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <clarabel.hpp>
 #include <iostream>
 #include <stdexcept>
@@ -111,7 +112,67 @@ void synthetic() {
   check((A * r.x - b).maxCoeff() < 1e-7 && r.z.minCoeff() >= 0,
         "synthetic feasibility");
 }
+// Analytic oracle for min 0.5*k*x^2 + c*x subject to 0 <= a*x <= b.
+// Includes equivalent row scalings, coincident bounds and flat objectives.
+void scalingSweep() {
+  for (double k : {0., 1e-10, 1e-6, 1., 1e6, 1e10})
+    for (double a : {1e-6, 1e-3, 1., 1e3, 1e6})
+      for (double c : {-1e4, -1., 0., 1.})
+        for (double b : {0., 1., 1e3}) {
+          M P(1, 1), A(2, 1);
+          if (k)
+            P.insert(0, 0) = k;
+          A.insert(0, 0) = a;
+          A.insert(1, 0) = -a;
+          DefaultSolver<> solver(P, V::Constant(1, c), A, Eigen::Vector2d(b, 0),
+                                 {NonnegativeConeT<>(2)});
+          solver.solve();
+          auto r = solver.solution();
+          double x = k ? std::clamp(-c / k, 0., b / a) : (c < 0 ? b / a : 0.);
+          double expected = x * (.5 * k * x + c);
+          if (r.status != Status::Solved ||
+              !(std::abs(r.obj_val - expected) <=
+                1e-6 * std::max(1., std::abs(expected)))) {
+            std::cerr << "k=" << k << " a=" << a << " c=" << c << " b=" << b
+                      << " expected " << expected << " got " << r.obj_val
+                      << " status " << int(r.status) << '\n';
+            throw std::runtime_error("scaled box");
+          }
+        }
+}
+
+// Dimension checks and singleton cone partitioning from the upstream API tests.
+void apiChecks() {
+  M P(2, 2), A(2, 2);
+  P.setIdentity();
+  A.setIdentity();
+  auto invalid = [](int rows, int cols, int m, int n) {
+    try {
+      DefaultSolver<> bad(M(rows, cols), V::Zero(2), M(m, n), V::Zero(2),
+                          {NonnegativeConeT<>(2)});
+    } catch (const std::invalid_argument &) {
+      return true;
+    }
+    return false;
+  };
+  check(invalid(3, 3, 2, 2) && invalid(2, 3, 2, 2) && invalid(2, 2, 1, 2) &&
+            invalid(2, 2, 2, 3),
+        "invalid dimensions");
+  V q = V::Constant(2, -2), b = V::Ones(2);
+  DefaultSolver<> grouped(P, q, A, b, {NonnegativeConeT<>(2)});
+  DefaultSolver<> split(P, q, A, b,
+                        {NonnegativeConeT<>(1), NonnegativeConeT<>(1)});
+  solved(grouped);
+  solved(split);
+  check(grouped.solution().x.isApprox(split.solution().x, 1e-8),
+        "cone partition");
+  auto info = split.info().linsolver;
+  check(info.threads == 1 && info.nnzA == 6 && info.nnzL == 2,
+        "factor statistics");
+}
 int main() {
+  apiChecks();
+  scalingSweep();
   small();
   certificates();
   synthetic();

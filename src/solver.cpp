@@ -131,6 +131,16 @@ template <> void DefaultSolver<double>::solve() {
   x.setZero();
   s.setZero();
   z.setZero();
+  double objectiveScale = 1;
+  auto meetsTolerance = [&](double feasibility, double absolute,
+                            double relative) {
+    // A small gap can hide a large slack-multiplier product when the
+    // constraint residual is tiny but its multiplier is large.
+    return I.ktratio <= 1 &&
+           std::max(I.res_primal, I.res_dual) <= feasibility &&
+           std::max(I.gap_abs, s.dot(z)) <=
+               std::max(absolute, relative * objectiveScale);
+  };
   try {
     kkt.factor(h);
     V init = kkt.solve(constant);
@@ -159,8 +169,9 @@ template <> void DefaultSolver<double>::solve() {
       I.cost_primal = quad + qx;
       I.cost_dual = -quad - bz;
       I.gap_abs = std::abs(I.cost_primal - I.cost_dual);
-      I.gap_rel = I.gap_abs / std::max(1., std::min(std::abs(I.cost_primal),
-                                                    std::abs(I.cost_dual)));
+      objectiveScale = std::max(
+          1., std::min(std::abs(I.cost_primal), std::abs(I.cost_dual)));
+      I.gap_rel = I.gap_abs / objectiveScale;
       I.res_primal = inf(ax - b) / std::max(1., inf(b) + inf(x) + inf(s));
       I.res_dual = inf(px + q + atz) / std::max(1., inf(q) + inf(x) + inf(z));
       I.ktratio = kappa / tau;
@@ -169,20 +180,26 @@ template <> void DefaultSolver<double>::solve() {
       if (o.verbose)
         std::cout << I.iterations << " primal " << I.res_primal << " dual "
                   << I.res_dual << " gap " << I.gap_abs << '\n';
-      if (I.ktratio <= 1 && std::max(I.res_primal, I.res_dual) <= o.tol_feas &&
-          (I.gap_abs <= o.tol_gap_abs || I.gap_rel <= o.tol_gap_rel)) {
+      if (meetsTolerance(o.tol_feas, o.tol_gap_abs, o.tol_gap_rel)) {
         I.status = Status::Solved;
         break;
       }
       // Normalize separating rays to b'z = -1 or q'x = -1.
-      if (I.ktratio > 1 / o.tol_ktratio) {
-        if (bz * tau < -o.tol_infeas_abs &&
+      // As in Clarabel.rs, allow transient large ratios during convergence.
+      // Check rays in both equilibrated and original coordinates. A large
+      // linear cost can mask nonzero curvature after normalizing by -q'x.
+      if (I.ktratio > 1000 / o.tol_ktratio) {
+        const double fz = f.dot(Z), gx = g.dot(X);
+        if (fz < -o.tol_infeas_abs &&
+            inf(B.transpose() * Z) <= -fz * o.tol_infeas_rel &&
             inf(atz) <= -bz * o.tol_infeas_rel) {
           I.status = Status::PrimalInfeasible;
           z /= -bz;
           x.setZero();
           s.setZero();
-        } else if (qx * tau < -o.tol_infeas_abs &&
+        } else if (gx < -o.tol_infeas_abs &&
+                   std::max(inf(H * X), inf(B * X + S)) <=
+                       -gx * o.tol_infeas_rel &&
                    std::max(inf(px), inf(ax)) <= -qx * o.tol_infeas_rel) {
           I.status = Status::DualInfeasible;
           x /= -qx;
@@ -268,10 +285,9 @@ template <> void DefaultSolver<double>::solve() {
   }
   if ((I.status == Status::MaxIterations ||
        I.status == Status::NumericalError) &&
-      I.iterations > 0 && I.ktratio <= 1 &&
-      std::max(I.res_primal, I.res_dual) <= o.reduced_tol_feas &&
-      (I.gap_abs <= o.reduced_tol_gap_abs ||
-       I.gap_rel <= o.reduced_tol_gap_rel))
+      I.iterations > 0 &&
+      meetsTolerance(o.reduced_tol_feas, o.reduced_tol_gap_abs,
+                     o.reduced_tol_gap_rel))
     I.status = Status::AlmostSolved;
   I.solve_time =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - start)

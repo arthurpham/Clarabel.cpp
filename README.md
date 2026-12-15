@@ -23,14 +23,19 @@ cmake --build build
 The GitHub Actions workflow compares both objective values against the official
 Rust solver through its Python bindings on 100 rank-deficient QPs and 20
 strictly convex box QPs. The box cases also check x, z and s componentwise.
-Both solvers must report Solved and residuals at most 1e-8. Each compared
+Four additional cases check two bounded problems under equivalent row scalings.
+Fourteen fixtures adapted from the [upstream Rust tests](https://github.com/oxfordcontrol/Clarabel.rs/tree/b6aa0421ec818a31c7f26ada8f6cef2558c768bf/tests)
+cover LPs, QPs, equality constraints and unconstrained problems. For infeasible
+or unbounded fixtures we compare statuses and independently validate the C++
+certificate. For feasible cases both solvers must report Solved and residuals
+at most 1e-8. Each compared
 value must satisfy `abs(cpp - ref) <= 1e-6 * max(1, abs(ref))`. The job
 summary reports the maximum scaled errors. To reproduce locally, install
 `clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3` with Python 3.12 and add
 `-DCLARABEL_REFERENCE_TESTS=ON` to the configure command.
 
-The default C++ tests
-include a synthetic weighted least-squares problem with 2,100 variables,
+The native suite checks 360 scalar LPs and QPs against analytic optima across
+different coefficient scales. It also includes a synthetic weighted least-squares problem with 2,100 variables,
 10,500 linear constraints, a singular Hessian, and total variation regularization.
 
 ## Use
@@ -82,6 +87,11 @@ refinement against the original KKT matrix. Each solve starts fresh.
 The solver supports double precision and 32-bit sparse indices. It omits
 nonpolyhedral cones, presolve, alternative backends and incremental updates.
 Numerical behavior and settings can differ from upstream.
+The default static regularization constant is 1e-10. When refinement is
+enabled, the solver tries one correction even if the initial residual is
+small, subject to the iteration limit. Termination checks complementarity
+as well as the objective gap. Infeasibility certificates must pass residual
+checks in both equilibrated and original coordinates.
 
 Clarabel.rs copyright 2022 University of Oxford Control Group.
 See LICENSE.md for Apache 2.0 terms.
