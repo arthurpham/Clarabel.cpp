@@ -17,8 +17,9 @@ int main() {
                         {ZeroConeT<>(e), NonnegativeConeT<>(m - e)});
     sol.solve();
     auto r = sol.solution();
-    std::cout.precision(16);
+    std::cout.precision(17);
     std::cout << int(r.status) << " " << r.obj_val << " " << r.r_prim << " "
-              << r.r_dual << std::endl;
+              << r.r_dual << " " << r.obj_val_dual << " " << r.x.transpose()
+              << " " << r.z.transpose() << " " << r.s.transpose() << std::endl;
   }
 }

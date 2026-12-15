@@ -1,0 +1,33 @@
+name: Compare with official Clarabel
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Eigen and official Clarabel bindings
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libeigen3-dev
+          python -m pip install clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
+      - name: Build C++ solver and comparison driver
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCLARABEL_REFERENCE_TESTS=ON
+          cmake --build build --parallel 2
+      - name: Run native tests and compare solver outputs
+        run: ctest --test-dir build --verbose

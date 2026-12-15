@@ -20,10 +20,16 @@ cmake --build build
 (cd build && ctest --output-on-failure)
 ```
 
-For an optional comparison with 100 seeded QPs, install Python packages
-`clarabel==0.11.1 numpy scipy` and add `-DCLARABEL_REFERENCE_TESTS=ON` to the
-configure command. This checks solved statuses, residuals and objective
-agreement within `1e-6 * max(1, abs(objective))`. The default C++ tests
+The GitHub Actions workflow compares both objective values against the official
+Rust solver through its Python bindings on 100 rank-deficient QPs and 20
+strictly convex box QPs. The box cases also check x, z and s componentwise.
+Both solvers must report Solved and residuals at most 1e-8. Each compared
+value must satisfy `abs(cpp - ref) <= 1e-6 * max(1, abs(ref))`. The job
+summary reports the maximum scaled errors. To reproduce locally, install
+`clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3` with Python 3.12 and add
+`-DCLARABEL_REFERENCE_TESTS=ON` to the configure command.
+
+The default C++ tests
 include a synthetic weighted least-squares problem with 2,100 variables,
 10,500 linear constraints, a singular Hessian, and total variation regularization.
 
