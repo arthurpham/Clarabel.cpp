@@ -16,6 +16,8 @@ endif()
 option(CLARABEL_REFERENCE_TESTS "Compare against Python clarabel, numpy and scipy" OFF)
 if(BUILD_TESTING AND CLARABEL_REFERENCE_TESTS)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  add_executable(benchmark_driver benchmarks/driver.cpp)
+  target_link_libraries(benchmark_driver PRIVATE clarabel)
   add_executable(reference_driver tests/reference_driver.cpp)
   target_link_libraries(reference_driver PRIVATE clarabel)
   add_test(NAME reference COMMAND ${Python3_EXECUTABLE}

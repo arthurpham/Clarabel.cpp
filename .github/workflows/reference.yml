@@ -14,9 +14,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2022, macos-15]
+        os: [ubuntu-24.04, windows-2022, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 60 || 15 }}
     defaults:
       run:
         shell: bash
@@ -36,3 +36,25 @@ jobs:
           cmake --build build --config Release --parallel 2
       - name: Run native tests and compare solver outputs
         run: ctest --test-dir build -C Release --verbose
+      - name: Fetch pinned Maros–Mészáros data
+        if: runner.os == 'Linux'
+        uses: actions/checkout@v4
+        with:
+          repository: qpsolvers/maros_meszaros_qpbenchmark
+          ref: afa738d9a66aca7f5ae223034c72f2e9c6866aff
+          path: maros-data
+          persist-credentials: false
+          sparse-checkout: data
+      - name: Check ten public QPs
+        if: runner.os == 'Linux'
+        run: python benchmarks/maros.py build/benchmark_driver maros-data/data --smoke --output smoke.csv
+      - name: Benchmark the entire collection
+        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch'
+        run: python benchmarks/maros.py build/benchmark_driver maros-data/data
+      - uses: actions/upload-artifact@v4
+        if: always() && runner.os == 'Linux'
+        with:
+          name: maros-meszaros
+          path: |
+            smoke.csv
+            maros.csv

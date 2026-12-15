@@ -71,7 +71,6 @@ public:
   }
   void factor(const V &h) {
     for (int j = 0; j < N; ++j) {
-      L[j].clear();
       int i = perm.indices()[j];
       if (i >= n)
         K.coeffRef(j, j) = -h[i - n];
@@ -81,6 +80,20 @@ public:
                            opt.static_regularization_proportional *
                                K.diagonal().lpNorm<Eigen::Infinity>()
                      : 0;
+    // An unexpected pivot sign can signal cancellation in a nearly
+    // singular Schur complement. Retry once with a stronger signed shift
+    // before replacing individual pivots. Refinement still uses K.
+    constexpr double retryShift = 1e-8;
+    const bool retry = opt.static_regularization_enable &&
+                       opt.dynamic_regularization_enable && reg < retryShift;
+    if (!factorNumeric(reg, retry))
+      factorNumeric(retryShift, false);
+  }
+
+private:
+  bool factorNumeric(double reg, bool retry) {
+    for (auto &column : L)
+      column.clear();
     V y = V::Zero(N);
     for (int k = 0; k < N; ++k) {
       for (M::InnerIterator it(K, k); it && it.row() <= k; ++it)
@@ -97,6 +110,8 @@ public:
         d -= v * l;
         L[i].push_back({k, l});
       }
+      if (retry && (!std::isfinite(d) || sign * d <= 0))
+        return false;
       if (!std::isfinite(d))
         throw Failure{};
       if (opt.dynamic_regularization_enable &&
@@ -106,7 +121,10 @@ public:
         throw Failure{};
       D[k] = d;
     }
+    return true;
   }
+
+public:
   V solve(const V &rhs) const {
     V x = substitute(rhs);
     // Refine against the unregularized matrix in permuted coordinates.

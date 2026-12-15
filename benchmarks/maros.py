@@ -1,0 +1,125 @@
+"""Compare the Maros–Mészáros QPs in qpsolvers' MATLAB format."""
+import argparse
+import csv
+import io
+import os
+from statistics import median
+from pathlib import Path
+import subprocess
+
+import clarabel
+import numpy as np
+import scipy.io
+import scipy.sparse as sp
+
+STATUS = ("Unsolved Solved PrimalInfeasible DualInfeasible AlmostSolved "
+          "AlmostPrimalInfeasible AlmostDualInfeasible MaxIterations MaxTime "
+          "NumericalError InsufficientProgress").split()
+
+
+def load(path):
+    data = scipy.io.loadmat(path)
+    p = sp.triu(data["P"].astype(float), format="csc")
+    q, lo, hi = (data[k].astype(float).ravel() for k in ("q", "l", "u"))
+    a = data["A"].astype(float).tocsr()
+    # The final identity rows already encode the variable bounds.
+    eq = hi - lo < 1e-10
+    upper = ~eq & (hi < 9e19)
+    lower = ~eq & (lo > -9e19)
+    rows = sp.vstack([a[eq], a[upper], -a[lower]], format="csc")
+    return p, q, rows, np.r_[hi[eq], hi[upper], -lo[lower]], int(eq.sum())
+
+
+def native(executable, timeout, p, q, a, b, e):
+    stream = io.StringIO()
+    print(q.size, b.size, e, file=stream)
+    for matrix in (p, a):
+        coo = matrix.tocoo()
+        print(coo.nnz, file=stream)
+        np.savetxt(stream, np.column_stack((coo.row, coo.col, coo.data)),
+                   fmt="%d %d %.17g")
+    np.savetxt(stream, np.r_[q, b], fmt="%.17g")
+    result = subprocess.run([executable], input=stream.getvalue(), text=True,
+                            stdout=subprocess.PIPE, timeout=timeout, check=True)
+    code, obj, primal, dual, iters, seconds = result.stdout.split()
+    return STATUS[int(code)], float(obj), float(primal), float(dual), int(iters), float(seconds)
+
+
+def reference(timeout, p, q, a, b, e):
+    options = clarabel.DefaultSettings()
+    options.verbose = False
+    options.max_threads = 1
+    options.direct_solve_method = "qdldl"
+    options.time_limit = timeout
+    cones = [clarabel.ZeroConeT(e), clarabel.NonnegativeConeT(b.size - e)]
+    r = clarabel.DefaultSolver(p, q, a, b, cones, options).solve()
+    return str(r.status), r.obj_val, r.r_prim, r.r_dual, r.iterations, r.solve_time
+
+
+SMOKE = ("AUG3DQP CVXQP1_S DUAL1 HS35 HS118 PRIMAL1 QAFIRO QPCBLEND "
+         "QRECIPE QSC205").split()
+
+
+def summarize(path):
+    with open(path, newline="") as csv_file:
+        rows = list(csv.DictReader(csv_file))
+    matches = [row for row in rows if row["match"] == "1"]
+    report = ["### Maros–Mészáros", f"{len(matches)}/{len(rows)} strict matches."]
+    if matches:
+        ratios = [float(r["cpp_seconds"]) / float(r["rust_seconds"])
+                  for r in matches if float(r["rust_seconds"]) > 0]
+        if ratios:
+            report.append(f"Median C++ / Rust reported time on matches: {median(ratios):.2f}×.")
+    if len(matches) != len(rows):
+        report.extend(["", "| Problem | C++ | Rust | Scaled error |", "|---|---|---|---:|"])
+        for r in rows:
+            if r["match"] != "1":
+                report.append(f"| {r['problem']} | {r['cpp_status']} | "
+                              f"{r['rust_status']} | {float(r['scaled_error']):.3g} |")
+    print("\n".join(report))
+    if "GITHUB_STEP_SUMMARY" in os.environ:
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+            print("\n".join(report), file=summary)
+    return len(matches) == len(rows)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("driver")
+    parser.add_argument("data", type=Path)
+    parser.add_argument("--output", default="maros.csv")
+    parser.add_argument("--timeout", type=float, default=120., help="Seconds per solver per problem")
+    parser.add_argument("--smoke", action="store_true",
+                        help="Run ten regression cases and fail on any mismatch")
+    args = parser.parse_args()
+    paths = sorted(args.data.glob("*.mat"))
+    if len(paths) != 138:
+        parser.error(f"Expected 138 problems, found {len(paths)}")
+    if args.smoke:
+        paths = [args.data / (name + ".mat") for name in SMOKE]
+    fields = ("status", "objective", "primal", "dual", "iterations", "seconds")
+    with open(args.output, "w", newline="") as out:
+        writer = csv.writer(out)
+        writer.writerow(["problem", "n", "m", "match", "scaled_error"] +
+                        [f"{solver}_{key}" for solver in ("cpp", "rust") for key in fields])
+        for path in paths:
+            problem = load(path)
+            rust = reference(args.timeout, *problem)
+            try:
+                cpp = native(args.driver, args.timeout, *problem)
+            except subprocess.TimeoutExpired:
+                cpp = ("Timeout", np.nan, np.nan, np.nan, 0, np.nan)
+            error = abs(cpp[1] - rust[1]) / max(1., abs(rust[1]))
+            match = (cpp[0] == rust[0] == "Solved" and error <= 1e-6 and
+                     all(0 <= r <= 1e-8 for r in (*cpp[2:4], *rust[2:4])))
+            writer.writerow([path.stem, problem[1].size, problem[3].size,
+                             int(match), error, *cpp, *rust])
+            out.flush()
+            print(path.stem, cpp[0], rust[0], error, flush=True)
+
+    if not summarize(args.output) and args.smoke:
+        raise SystemExit("Public benchmark regression")
+
+
+if __name__ == "__main__":
+    main()
