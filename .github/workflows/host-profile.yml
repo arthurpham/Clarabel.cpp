@@ -31,7 +31,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: a298c4f66b7f6d6b28b83e85daf9af73a983a687
+          ref: e83309b6fae6574070e94bd31bc40571c7bf7a9c
           path: candidate-src
           persist-credentials: false
       - name: Emit all solution vectors after the benchmark timers
