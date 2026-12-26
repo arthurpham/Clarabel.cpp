@@ -50,6 +50,7 @@ jobs:
           target=i686-pc-windows-msvc
           rustup target add "$target"
           manifest=benchmarks/rust32/Cargo.toml
+          cargo tree --manifest-path "$manifest" --target "$target" -p clarabel@0.11.1 --depth 0
           cargo build --manifest-path "$manifest" --target-dir build-rust --locked --release --target "$target"
           cp "build-rust/$target/release/clarabel-reference32.exe" bin/official.exe
           RUSTFLAGS="-Lnative=$(pwd -W) -ldylib=openblas" cargo build --manifest-path "$manifest" --target-dir build-rust --features clarabel/sdp,clarabel/blas-src,clarabel/lapack-src --release --target "$target"
@@ -111,6 +112,9 @@ jobs:
           python optimality.py benchmark_driver.exe data --output bounds.csv
           if ($LASTEXITCODE -ne 0) { exit 1 }
           Get-Content bounds.csv
+          python singular.py reference_driver.exe --output singular.csv
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python scaling.py benchmark_driver.exe data
       - name: Compare all QPs
         if: always() && env.TARGET == 'true'
         run: python fullqp.py ${{ matrix.size }}
