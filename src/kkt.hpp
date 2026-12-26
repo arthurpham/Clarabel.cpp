@@ -399,7 +399,23 @@ private:
         int i = reach[p];
         double v = y[i];
         y[i] = 0;
-        for (size_t t = colPtr[i]; t < next[i]; ++t)
+        const size_t start = colPtr[i], end = next[i];
+        size_t t = start;
+#ifdef EIGEN_VECTORIZE_SSE2
+        // Rows strictly increase in each column of L. If the two ends
+        // span exactly the active length, there are no gaps. Update two
+        // distinct entries at a time without changing accumulation order.
+        const size_t length = end - start;
+        if (length >= 8 && row[end - 1] - row[start] == int(length - 1)) {
+          auto *out = y.data() + row[start];
+          const auto scale = _mm_set1_pd(v);
+          for (; t + 1 < end; t += 2, out += 2) {
+            const auto update = _mm_mul_pd(_mm_loadu_pd(value.data() + t), scale);
+            _mm_storeu_pd(out, _mm_sub_pd(_mm_loadu_pd(out), update));
+          }
+        }
+#endif
+        for (; t < end; ++t)
           y[row[t]] -= value[t] * v;
         double l = v / D[i];
         d -= v * l;

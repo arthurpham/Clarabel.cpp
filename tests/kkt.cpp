@@ -20,6 +20,35 @@ void checkRetryScale() {
     throw std::runtime_error("cone retry contaminated an independent pivot");
 }
 
+// Exercise column prefixes on both sides of the SIMD threshold, with
+// odd tails and gaps in the sparse case. Use the unrefined direction so
+// that iterative refinement cannot mask an incorrect factor update.
+void checkFactorColumns() {
+  DefaultSettings<> settings;
+  settings.iterative_refinement_enable = false;
+  settings.static_regularization_enable = false;
+  for (int n : {9, 10, 11, 31, 48}) {
+    for (bool dense : {false, true}) {
+      M P(n, n), A(0, n);
+      for (int j = 0; j < n; ++j)
+        for (int i = 0; i < n; ++i) {
+          if (i == j)
+            P.insert(i, j) = 4 * n;
+          else if (dense || (i + j) % 4 == 0 || std::abs(i - j) == 1)
+            P.insert(i, j) = (i + j) % 7 - 3.5;
+        }
+      P.makeCompressed();
+      DefaultInfo<> info;
+      KKT kkt(P, A, settings, info);
+      kkt.factor(V(0));
+      const V rhs = V::LinSpaced(n, -1., 3.);
+      const V solution = kkt.solve(rhs);
+      if (!((P * solution - rhs).norm() <= 1e-12 * rhs.norm()))
+        throw std::runtime_error("unrefined factor solve residual too large");
+    }
+  }
+}
+
 // Compare the paired constant and predictor directions against two separate
 // solves. A large static shift makes the refinement stopping points differ.
 void checkPair(int n, unsigned refinements, bool expanded) {
@@ -72,6 +101,7 @@ void checkPair(int n, unsigned refinements, bool expanded) {
 
 int main() {
   checkRetryScale();
+  checkFactorColumns();
   // Check each lane, misaligned starts, scalar tails and empty input.
   const double largest = std::numeric_limits<double>::max();
   const double inf = std::numeric_limits<double>::infinity();
