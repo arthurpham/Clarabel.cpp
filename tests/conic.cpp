@@ -1,5 +1,6 @@
 // Fixtures adapted from Clarabel.rs tests/basic_{socp,expcone,powcone,
 // genpowcone,sdp} and mixed_conic. Oxford Control Group, Apache-2.0.
+#include "../src/asymmetric.hpp"
 #include <clarabel.hpp>
 #include <iostream>
 using namespace clarabel;
@@ -36,8 +37,35 @@ V check(const char *name, const D &P, const V &q, const D &A, const V &b,
   }
   return r.x;
 }
+// The fast arithmetic/harmonic bounds must preserve strict membership
+// on both sides of the boundary, including when the bounds coincide.
+void powerInterior() {
+  detail::Barrier barrier;
+  for (double a : {.05, .4, .5, .99}) {
+    PowerConeT<> cone(a);
+    for (bool dual : {false, true})
+      for (double scale : {1e-151, 1., 1e151})
+        for (double ratio : {.25, 1., 3.}) {
+          const double x = ratio * scale, y = scale;
+          const double boundary = scale * std::pow(ratio, a);
+          const double delta = scale == 1. ? 1e-13 : 1e-10;
+          for (double factor : {.01, 1. - delta, 1. + delta, 5.}) {
+            for (double sign : {-1., 1.}) {
+              Eigen::Vector3d point(dual ? a * x : x, dual ? (1 - a) * y : y,
+                                    sign * factor * boundary);
+              if (barrier.interior(cone, point, dual) != (factor < 1.)) {
+                std::cerr << "Power cone interior mismatch at "
+                          << point.transpose() << " dual " << dual << "\n";
+                ++failures;
+              }
+            }
+          }
+        }
+  }
+}
 } // namespace
 int main() {
+  powerInterior();
   D I = D::Identity(3, 3), O = D::Zero(3, 3);
   D P(3, 3), A(9, 3);
   P << 1.4652521089139698, .6137176286085666, -1.1527861771130112,

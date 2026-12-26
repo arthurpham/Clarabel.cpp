@@ -117,17 +117,20 @@ python benchmarks/maros.py build/benchmark_driver ../maros-data/data --cases BOY
 ## Conic benchmarks
 
 Run `python benchmarks/conic.py build/reference_driver --output conic.csv`
-to compare 36 analytic optima and 240 seeded strictly feasible problems
+to compare 36 analytic optima and 276 seeded strictly feasible problems
 against single-threaded Rust QDLDL. The reference driver is built with
 `CLARABEL_REFERENCE_TESTS=ON`. On Visual Studio use
 `build/Release/reference_driver.exe`. Every native solve must reach
 the requested tolerance. For the analytic cases the driver also checks
-the known objective and measures setup plus solve time with a warmup and
-seven repetitions. The CSV records all status differences. When Rust
-reports Solved, each pair must match the QP cost and residual thresholds.
+the known objective. It times these cases and 36 additional problems
+with shared decision variables and 1, 4, 12 or 24 blocks of different
+exponential, power or PSD constraints. Timings include setup and solve
+with one warmup and seven paired repetitions. The CSV records all status
+differences. When Rust reports Solved, each pair must match the QP
+cost and residual thresholds.
 The timing summaries only use strict matches.
 
-For all 240 generated problems the script independently checks both
+For all 276 generated problems the script independently checks both
 cone vectors and recomputes primal and dual residuals from the input.
 It also computes a dual bound by minimizing the Lagrangian with a dense
 solve, and checks the scaled objective gap against 1e-6. The Rust 0.11.1

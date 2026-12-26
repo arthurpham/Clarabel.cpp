@@ -42,10 +42,10 @@ def analytic():
             yield f"{family}-{count}", [cone] * count, a * count, b * count, 1.
 
 
-def generated():
+def problems(repeats):
     for label, cones, rows, rhs, known in analytic():
         yield (label, cones, np.zeros((1, 1)), np.ones(1),
-               np.array(rows)[:, None], np.array(rhs), known)
+               np.array(rows)[:, None], np.array(rhs), known), repeats
     # Seeded stress tests with known strict feasibility and positive definite P.
     families = [
         (133, "random-soc", [
@@ -81,7 +81,39 @@ def generated():
                         b[j:j+k] = 1 + np.linalg.norm(b[j+k:j+k+d])
                         j += d + k
                 b += a @ rng.normal(size=n)
-                yield f"{title}-{i}-{test}", cones, p, q, a, b, None
+                yield (f"{title}-{i}-{test}", cones, p, q, a, b, None), 0
+    for case in varied():
+        yield case, repeats
+
+
+def varied():
+    # Different rows in each block couple the same decision variables.
+    # Construct a strictly feasible point and a positive definite Hessian
+    # so we can verify both cone memberships and a dual bound independently.
+    for seed, family in enumerate(("exponential", "power", "psd"), start=700):
+        rng = np.random.default_rng(seed)
+        for count in (1, 4, 12, 24):
+            for trial in range(3):
+                cones, slack = [], []
+                for i in range(count):
+                    if family == "exponential":
+                        cones.append(("e 3", cb.ExponentialConeT()))
+                        slack.extend((0., 1., 2.))
+                    elif family == "power":
+                        alpha = rng.uniform(.1, .9)
+                        cones.append((f"p 3 {alpha}", cb.PowerConeT(alpha)))
+                        slack.extend((1., 1., 0.))
+                    else:
+                        k = 2 + (i + trial) % 3
+                        cones.append((f"d {k}", cb.PSDTriangleConeT(k)))
+                        slack.extend(np.eye(k)[np.tril_indices(k)])
+                n = min(12, len(slack))
+                v = rng.normal(size=(n, n))
+                p = v.T @ v + .5 * np.eye(n)
+                q = rng.normal(size=n)
+                a = rng.normal(size=(len(slack), n))
+                b = slack + a @ rng.normal(size=n)
+                yield f"varied-{family}-{count}-{trial}", cones, p, q, a, b, None
 
 
 def check_generated(case, result):
@@ -102,10 +134,30 @@ def check_generated(case, result):
     start = 0
     for spec, _ in cones:
         kind, dim, *args = spec.split()
-        end = start + int(dim)
+        k = int(dim)
+        end = start + (k * (k + 1) // 2 if kind == "d" else k)
         for v, is_dual in ((s[start:end], False), (z[start:end], True)):
             if kind == "s":
                 margin = v[0] - norm(v[1:])
+            elif kind == "e":
+                # The dual maps to the primal via (-y, -x, e*z).
+                x0, y, z0 = (-v[1], -v[0], np.e * v[2]) if is_dual else v
+                if y > 0:
+                    with np.errstate(over="ignore"):
+                        margin = z0 - y * np.exp(x0 / y)
+                else:
+                    margin = min(y, z0, -x0)
+            elif kind == "p":
+                alpha = float(args[0])
+                w = np.array([alpha, 1. - alpha])
+                head = v[:2] / w if is_dual else v[:2]
+                margin = min(head.min(), np.prod(np.maximum(head, 0.) ** w) - abs(v[2]))
+            elif kind == "d":
+                # Packed upper triangle by columns, with sqrt(2) off-diagonals.
+                mat = np.zeros((k, k))
+                i, j = np.tril_indices(k)
+                mat[i, j] = mat[j, i] = v / np.where(i == j, 1., np.sqrt(2.))
+                margin = np.linalg.eigvalsh(mat)[0]
             elif kind == "g":
                 w = np.array(args[1:], dtype=float)
                 head = v[:len(w)] / (w if is_dual else 1.)
@@ -123,16 +175,18 @@ def compare(child, case, opts, repeats):
     specs, types = zip(*cones)
     pp = np.triu(p)
     rust_data = sp.csc_matrix(pp), q, sp.csc_matrix(a), b, list(types), opts
-    # Discard one paired warmup on analytic problems. The generated stress
-    # tests check solution quality only and do not enter timing summaries.
-    runs = 1 if known is None else repeats + 1
-    print(len(q), len(b), -len(types), runs, file=child.stdin)
-    for values in (pp, a, q, b):
-        print(" ".join(map(str, values.ravel(order="F"))), file=child.stdin)
-    print(*specs, file=child.stdin)
+    # For generated cases request one solve at a time to receive the dual
+    # and slack vectors. Both solvers time only construction and solve.
+    runs = repeats + 1
+    batch = runs if known is not None else 1
+    lines = [f"{len(q)} {len(b)} {-len(types)} {batch}"]
+    lines.extend(" ".join(map(str, values.ravel(order="F"))) for values in (pp, a, q, b))
+    payload = "\n".join(lines + [" ".join(specs)]) + "\n"
     cpp_time, rust_time = [], []
 
-    def cpp():
+    def cpp(first):
+        if first or batch == 1:
+            child.stdin.write(payload)
         print("!", file=child.stdin, flush=True)
         line = child.stdout.readline()
         data = np.fromstring(line, dtype=float, sep=" ")
@@ -154,30 +208,31 @@ def compare(child, case, opts, repeats):
             print(f"Rust reference panic on {label}: {exc}", file=sys.stderr)
             return None
 
+    checked_gap = None
     panic = False
     for i in range(runs):
         if i % 2 == 0:
-            c = cpp()
+            c = cpp(i == 0)
             r = reference()
         else:
             r = reference()
-            c = cpp()
+            c = cpp(i == 0)
         panic |= r is None
         if not (np.isfinite(c).all() and c[0] == 1 and max(c[3], c[4]) <= 1e-8):
             raise RuntimeError(f"Native convergence failure on {label}: {c[:7]}")
+        if known is None:
+            checked_gap = check_generated(case, c)
         if i:
             cpp_time.append(c[6])
             if r is not None:
                 rust_time.append(r.solve_time)
-    scaled = xdiff = checked_gap = None
+    scaled = xdiff = None
     if not panic:
         scaled = abs(c[1] - r.obj_val) / max(1., abs(r.obj_val))
         xdiff = np.linalg.norm(c[7:7+len(q)] - r.x) / max(1., np.linalg.norm(r.x))
     cpp_ok = c[0] == 1 and max(c[3], c[4]) <= 1e-8
     if known is not None:
         cpp_ok &= abs(c[1] - known) < 1e-6 * max(1., abs(known))
-    else:
-        checked_gap = check_generated(case, c)
     paired = (cpp_ok and not panic and r.status == cb.SolverStatus.Solved and
               max(r.r_prim, r.r_dual) <= 1e-8 and scaled <= 1e-6)
     return dict(name=label, expected=known, cpp_ok=int(cpp_ok), strict_match=int(paired),
@@ -206,8 +261,8 @@ def main():
     results = []
     with subprocess.Popen([str(args.probe.resolve()), "--timing"], text=True, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE) as child, args.output.open("w", newline="") as file:
-        for problem in generated():
-            row = compare(child, problem, opts, args.repeats)
+        for problem, repeats in problems(args.repeats):
+            row = compare(child, problem, opts, repeats)
             if not results:
                 writer = csv.DictWriter(file, fieldnames=row.keys())
                 writer.writeheader()
@@ -216,7 +271,8 @@ def main():
             results.append(row)
     if child.returncode:
         raise RuntimeError(f"Driver returned {child.returncode}")
-    for name in ("soc", "generalized-power", "exponential", "power", "psd", "random-soc", "random-power"):
+    for name in ("soc", "generalized-power", "exponential", "power", "psd", "random-soc",
+                 "random-power", "varied-exponential", "varied-power", "varied-psd"):
         group = [r for r in results if r["name"].startswith(name+"-")]
         matches = sum(r["strict_match"] for r in group)
         ok = sum(r["cpp_ok"] for r in group)

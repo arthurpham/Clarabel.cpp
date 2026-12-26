@@ -11,10 +11,8 @@ namespace {
 double expMargin(const Eigen::Vector3d &z) {
   return z[1] - z[0] + z[0] * std::log(-z[0] / z[2]);
 }
-double powerProduct(const Cone &c, const Eigen::Vector3d &z, bool dual) {
-  const double a = c.alpha[0], b = c.alpha[1];
-  const double x = dual ? z[0] / a : z[0], y = dual ? z[1] / b : z[1];
-  return std::exp(2 * (a * std::log(x) + b * std::log(y)));
+double powerProduct(const Cone &c, double x, double y) {
+  return std::exp(2 * (c.alpha[0] * std::log(x) + c.alpha[1] * std::log(y)));
 }
 double genPowerProduct(const Cone &c, Eigen::Ref<const V> z, bool dual) {
   double logp = 0;
@@ -37,21 +35,21 @@ Eigen::Vector3d primalGradient(const Cone &c, const Eigen::Vector3d &s) {
     g[1] = g[0] * (1 + std::log(w * s[1] / s[2])) - 1 / s[1];
     g[2] = w / ((1 - w) * s[2]);
   } else {
-    double a = c.alpha[0], b = c.alpha[1], r = std::abs(s[2]),
-           phi = powerProduct(c, s, false);
+    double a = c.alpha[0], b = c.alpha[1], r = std::abs(s[2]);
     double x = 0;
     if (r > std::numeric_limits<double>::epsilon()) {
+      double phi = powerProduct(c, s[0], s[1]);
       // Rationalize the initial guess to avoid cancellation for small r.
       x = 3 * r * (1 + phi / (std::sqrt(phi * phi + 3 * phi * r * r) + phi)) /
           (phi - r * r);
       const double logphi = std::log(phi);
+      const double shiftA = (1 + a) / a, shiftB = (1 + b) / b;
       for (int it = 0; it < 100; ++it) {
         double v = x * r;
-        double f = 2 * a * std::log(v + (1 + a) / a) +
-                   2 * b * std::log(v + (1 + b) / b) - logphi -
-                   std::log(x * x + 2 * x / r);
-        double df = 2 * a * r / (v + (1 + a) / a) +
-                    2 * b * r / (v + (1 + b) / b) - 2 * (v + 1) / (x * (v + 2));
+        double f = 2 * a * std::log(v + shiftA) + 2 * b * std::log(v + shiftB) -
+                   logphi - std::log(x * x + 2 * x / r);
+        double df = 2 * a * r / (v + shiftA) + 2 * b * r / (v + shiftB) -
+                    2 * (v + 1) / (x * (v + 2));
         double step = -f / df;
         if (!(step > 1e-10 * x))
           break;
@@ -73,7 +71,22 @@ bool Barrier::interior(const Cone &c, const Eigen::Vector3d &p,
     return dual ? (p[0] < 0 && expMargin(p) > 0)
                 : (p[1] > 0 && p[1] * std::log(p[2] / p[1]) > p[0]);
   }
-  return p[0] > 0 && p[1] > 0 && powerProduct(c, p, dual) > p[2] * p[2];
+  if (!(p[0] > 0 && p[1] > 0))
+    return false;
+  // Bound the weighted geometric mean by the weighted harmonic and
+  // arithmetic means. Keep the original logarithmic test near either
+  // bound, or when products might overflow or underflow.
+  const double a = c.alpha[0], b = c.alpha[1];
+  const double x = dual ? p[0] / a : p[0], y = dual ? p[1] / b : p[1];
+  constexpr double guard = 1e-12;
+  const double r = std::abs(p[2]);
+  if (std::min(x, y) > 1e-150 && std::max(x, y) < 1e150) {
+    if (r > (a * x + b * y) * (1 + guard))
+      return false;
+    if (r * (a * y + b * x) < x * y * (1 - guard))
+      return true;
+  }
+  return powerProduct(c, x, y) > p[2] * p[2];
 }
 bool Barrier::power_interior(const Cone &c, Eigen::Ref<const V> p,
                              bool dual) const {
@@ -126,7 +139,7 @@ Eigen::Matrix3d Barrier::scale(const Cone &c, const Eigen::Vector3d &s,
     weights << 1, 0, 1;
   } else {
     constexpr int k = 2;
-    phi = powerProduct(c, z, true);
+    phi = powerProduct(c, z[0] / c.alpha[0], z[1] / c.alpha[1]);
     psi = phi - z[2] * z[2];
     dpsi = -2 * z;
     for (int i = 0; i < k; ++i) {
