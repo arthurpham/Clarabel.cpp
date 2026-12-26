@@ -74,6 +74,7 @@ jobs:
           python -m pip install clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
           python benchmarks/verify_dense.py bin/original.exe bin/refine.exe random.csv
           python benchmarks/check_scales.py bin/original.exe bin/refine.exe scaled.csv --count 1500
+          python benchmarks/infeasible.py bin/original.exe bin/refine.exe
       - uses: actions/upload-artifact@v4
         with:
           name: numerical-checks
