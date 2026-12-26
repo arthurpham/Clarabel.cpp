@@ -132,14 +132,18 @@ numerical error, the iterate has no optimality guarantee.
 
 With `presolve_enable` on, the solver can eliminate variables fixed at zero
 and substitute proportional variables from homogeneous equalities. It removes
-redundant simple bounds after substitution. This is a sparse projection of
+redundant simple bounds after substitution. It can also discard upper
+bounds implied by positive equalities over nonnegative variables. For
+example, if both variables are nonnegative and `x + 2y = 4`, adding
+`y <= 5` is redundant. These steps form a sparse projection of
 the original objective and constraints. The solver restores equality
 multipliers in reverse order and checks feasibility, complementarity and
 the duality gap against the original data. If a reduced solve fails these
 checks, the solver uses the remaining budget on the original problem.
 
 This path applies to mixed polyhedral problems with at least 64 variables
-and enough eliminations to reduce the column count by about one eighth.
+and enough eliminations to remove about one eighth of the variable count
+in columns or redundant bounds.
 Callbacks and verbose output keep the original iteration sequence. Set
 `presolve_enable = false` to skip presolve. The linear solver statistics
 and internal iteration diagnostics describe the system actually factored.
