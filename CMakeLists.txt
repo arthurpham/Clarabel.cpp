@@ -15,7 +15,7 @@ target_link_libraries(clarabel PUBLIC Eigen3::Eigen)
 # Keep the pivot and residual updates rounded in the same order as the
 # baseline x86 builds on Apple Silicon, where contraction is on by default.
 if(CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
-  set_property(SOURCE src/solver.cpp APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
+  set_property(SOURCE src/solver.cpp src/presolve.cpp APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
 endif()
 if(MSVC)
   target_compile_options(clarabel PRIVATE /bigobj)

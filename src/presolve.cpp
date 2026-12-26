@@ -208,7 +208,26 @@ template <> bool DefaultSolver<double>::solve_small_equalities() {
   const int m = A.rows(), n = A.cols();
   int rank = m;
   Eigen::VectorXi rows = Eigen::VectorXi::LinSpaced(m, 0, m - 1);
-  D basis(A);
+  D equations(A);
+  V values = b;
+  // Expose fixed variables before forming the null space. Otherwise a
+  // roundoff-sized component of a basis vector can become significant
+  // when divided by a tiny column scale. Undo the same row operations
+  // in reverse order when restoring multipliers.
+  std::vector<std::pair<int, int>> differences;
+  for (int i = 1; i < m; ++i) {
+    for (int j = 0; j < i; ++j) {
+      if ((equations.row(i).array() != equations.row(j).array()).count() != 1)
+        continue;
+      equations.row(i) -= equations.row(j);
+      values[i] -= values[j];
+      differences.emplace_back(i, j);
+      break;
+    }
+  }
+  if (!equations.allFinite() || !values.allFinite())
+    return false;
+  D basis = equations;
   V columnScale = V::Ones(n);
   Eigen::VectorXi order = Eigen::VectorXi::LinSpaced(n, 0, n - 1);
   if (m < n) {
@@ -238,14 +257,14 @@ template <> bool DefaultSolver<double>::solve_small_equalities() {
   const auto basic = order.head(rank);
   const auto active = rows.head(rank);
   V point = V::Zero(n);
-  point(basic) = lu.solve(b(active)).cwiseQuotient(columnScale(basic));
+  point(basic) = lu.solve(values(active)).cwiseQuotient(columnScale(basic));
   if (free) {
     // x = point + N y, where A N = 0. The reduced Hessian can
     // also be singular. Verify stationarity before accepting its solution.
     D kernel = D::Zero(n, free);
     const auto rest = order.tail(free);
     kernel(rest, Eigen::all).setIdentity();
-    const D rhs = -(A * kernel);
+    const D rhs = -(equations * kernel);
     kernel(basic, Eigen::all) = lu.solve(rhs(active, Eigen::all)).eval();
     for (int i = 0; i < rank; ++i)
       kernel.row(basic[i]) /= columnScale[basic[i]];
@@ -265,6 +284,8 @@ template <> bool DefaultSolver<double>::solve_small_equalities() {
   const V rhs = -(px + q).cwiseQuotient(columnScale);
   V multiplier = V::Zero(m);
   multiplier(active) = lu.transpose().solve(rhs(basic)).eval();
+  for (auto it = differences.rbegin(); it != differences.rend(); ++it)
+    multiplier[it->second] -= multiplier[it->first];
   const V atz = A.transpose() * multiplier;
   const double nb = b.lpNorm<Eigen::Infinity>(),
                nq = q.lpNorm<Eigen::Infinity>();
