@@ -129,20 +129,21 @@ class KKT {
 
   // Interleave the constant and affine RHS. The two independent
   // substitutions then take one pass through the sparse columns.
-  template <int Width> void substitute(Panel<Width> y) const {
+  template <int Width> void substitute(double *data) const {
+    Panel<Width> y(data, Width, N);
+    const auto *pivot = D.data();
     const auto *l = value.data();
     const auto *r = row.data();
     const auto *col = colPtr.data();
     for (int j = 0; j < N; ++j) {
-      // Unit lower triangular substitution cannot revisit this entry.
-      // Save the scaled value while the unscaled copy is in registers.
       const auto v = y.col(j).eval();
-      y.col(j) = v / D[j];
       for (size_t p = col[j]; p < col[j + 1]; ++p)
         y.col(r[p]) -= l[p] * v;
     }
+    // Divide by the diagonal on entry to the backward sweep. Each
+    // unscaled entry is read once and only the final result is stored.
     for (int j = N - 1; j >= 0; --j) {
-      auto v = y.col(j).eval();
+      auto v = (y.col(j) / pivot[j]).eval();
       for (size_t p = col[j]; p < col[j + 1]; ++p)
         v -= l[p] * y.col(r[p]);
       y.col(j) = v;
@@ -486,7 +487,7 @@ private:
       for (int c = 0; c < Width; ++c)
         sol(c, j) = base(c, j) = i < original ? (*rhs[c])[i] : 0;
     }
-    substitute<Width>(sol);
+    substitute<Width>(sol.data());
     if (opt.iterative_refinement_enable && opt.iterative_refinement_max_iter) {
       auto norm = computeResidual<Width>(sol, base, res);
       std::array<double, Width> tol;
@@ -495,7 +496,7 @@ private:
       // independently: a zero norm freezes an accepted or rejected result,
       // since no subsequent candidate can be strictly smaller than zero.
       for (unsigned i = 0; i < opt.iterative_refinement_max_iter; ++i) {
-        substitute<Width>(res);
+        substitute<Width>(res.data());
         tmp = sol + res;
         const auto nextNorm = computeResidual<Width>(tmp, base, res);
         bool more = false;
