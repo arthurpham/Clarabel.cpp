@@ -94,6 +94,15 @@ void exponentialCorrection() {
   detail::Barrier barrier;
   ExponentialConeT<> cone;
   const Eigen::Vector3d z(-2., 3., 1.), ds(1., -.5, .25), v(.75, -1., .5);
+  // H(t*z) = H(z)/t^2. Contracting the third derivative with z
+  // and H^{-1} ds must give -2 ds, even close to the boundary where
+  // forming and factoring H can lose a pivot to cancellation.
+  const Eigen::Vector3d near(-1., -1. + std::ldexp(1., -32), 1.);
+  barrier.scale(cone, Eigen::Vector3d(0., 1., 2.), near, 1., true);
+  if (!barrier.correction(cone, near, ds, near).isApprox(-ds, 1e-12)) {
+    ++failures;
+    std::cerr << "Exponential radial correction mismatch\n";
+  }
   const Eigen::Vector3d expected(.5263600697625122, -.05347235341994248,
                                  -.1618628002151483);
   barrier.scale(cone, Eigen::Vector3d(0., 1., 2.), z, 1., true);
