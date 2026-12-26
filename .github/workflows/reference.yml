@@ -53,13 +53,22 @@ jobs:
             Linux-32)   target=(-DCMAKE_CXX_FLAGS="-m32 -msse2 -mfpmath=sse") ;;
             *)          target=() ;;
           esac
-          cmake -S . -B build "${target[@]}" -DCMAKE_PREFIX_PATH="$prefix" \
-            -DCMAKE_BUILD_TYPE=Release -DCLARABEL_EXPECTED_BITS=${{ matrix.bits }} \
-            -DCLARABEL_JSON=${{ runner.os == 'macOS' && 'OFF' || 'ON' }} \
-            -DCLARABEL_REFERENCE_TESTS=ON -DPython3_EXECUTABLE="$python_path"
+          options=("${target[@]}" -DCMAKE_PREFIX_PATH="$prefix"
+            -DCMAKE_BUILD_TYPE=Release -DCLARABEL_EXPECTED_BITS=${{ matrix.bits }}
+            -DCLARABEL_JSON=${{ runner.os == 'macOS' && 'OFF' || 'ON' }}
+            -DCLARABEL_REFERENCE_TESTS=ON -DPython3_EXECUTABLE="$python_path")
+          cmake -S . -B build "${options[@]}"
           cmake --build build --config Release --parallel 2
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            # Compare compilers on the same runner and processor.
+            cmake -S . -B build-clang -T ClangCL "${options[@]}"
+            cmake --build build-clang --config Release --parallel 2
+          fi
       - name: Run native tests and compare solver outputs
         run: ctest --test-dir build -C Release --verbose
+      - name: Check ClangCL results
+        if: runner.os == 'Windows'
+        run: ctest --test-dir build-clang -C Release --verbose
       - name: Fetch pinned Maros–Mészáros data
         if: runner.os != 'macOS'
         uses: actions/checkout@v4
@@ -74,10 +83,16 @@ jobs:
         run: python benchmarks/maros.py "$DRIVER" maros-data/data --smoke --output smoke.csv
       - name: Measure repeated setup and solve times
         if: runner.os != 'macOS'
-        run: python benchmarks/timing.py "$DRIVER" maros-data/data --output timing.csv
+        run: python benchmarks/timing.py "$DRIVER" maros-data/data --output timing.csv --label ${{ runner.os == 'Windows' && 'MSVC' || 'GCC' }}
+      - name: Measure ClangCL setup and solve times
+        if: runner.os == 'Windows'
+        run: python benchmarks/timing.py build-clang/Release/benchmark_driver.exe maros-data/data --output timing-clang.csv --label ClangCL
       - name: Check independent objective bounds on 15 difficult problems
         if: runner.os == 'Linux' && matrix.bits == 64
         run: python benchmarks/optimality.py "$DRIVER" maros-data/data
+      - name: Check original QBEACONF and BOYD2 against converged references
+        if: runner.os == 'Linux' && matrix.bits == 64
+        run: python benchmarks/scaling.py "$DRIVER" maros-data/data
       - name: Benchmark the entire collection
         if: runner.os == 'Linux' && matrix.bits == 64 && github.event_name == 'workflow_dispatch'
         run: python benchmarks/maros.py "$DRIVER" maros-data/data
@@ -88,4 +103,5 @@ jobs:
           path: |
             smoke.csv
             timing.csv
+            timing-clang.csv
             maros.csv

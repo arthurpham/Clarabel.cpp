@@ -102,6 +102,29 @@ void controls() {
   check(solver.info().status == Status::InsufficientProgress, "short step");
 }
 
+// At iteration zero both residuals are nonzero, so this tests the norms
+// directly without differences getting lost in the final solve tolerance.
+void residuals() {
+  M P(2, 2), A(2, 2);
+  P.setIdentity();
+  A.insert(0, 0) = 2;
+  A.insert(1, 1) = -3;
+  const V q = Eigen::Vector2d(2, -4), b = Eigen::Vector2d(-1, -2);
+  DefaultSettings<> opt;
+  opt.max_iter = 0;
+  DefaultSolver<> solver(P, q, A, b, {NonnegativeConeT<>(2)}, opt);
+  solver.solve();
+  auto r = solver.solution();
+  const double primal = (A * r.x + r.s - b).norm() /
+                        (b.lpNorm<Eigen::Infinity>() + r.x.norm() + r.s.norm());
+  const double dual = (P * r.x + q + A.transpose() * r.z).norm() /
+                      (q.lpNorm<Eigen::Infinity>() + r.x.norm() + r.z.norm());
+  check(r.status == Status::MaxIterations && primal > 1e-3 && dual > 1e-3 &&
+            std::abs(primal - r.r_prim) < 1e-12 &&
+            std::abs(dual - r.r_dual) < 1e-12,
+        "residuals use Euclidean variable norms and infinity data norms");
+}
+
 void updates() {
   M P(2, 2), A(4, 2);
   P.insert(0, 0) = 4;
@@ -221,5 +244,6 @@ void updates() {
 
 int main() {
   controls();
+  residuals();
   updates();
 }

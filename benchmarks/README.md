@@ -2,7 +2,8 @@
 
 The public [Maros–Mészáros collection](https://github.com/qpsolvers/maros_meszaros_qpbenchmark/tree/afa738d9a66aca7f5ae223034c72f2e9c6866aff/data)
 contains 138 convex QPs. GitHub Actions checks ten of them on Linux and
-Windows for both 32-bit and 64-bit C++ builds on each PR and push to main. Running **Compare with official Clarabel** manually
+Windows for both 32-bit and 64-bit C++ builds on each PR and push to main.
+Running **Compare with official Clarabel** manually
 from the Actions tab also benchmarks all 138 on 64-bit Linux. Download the
 corresponding `maros-meszaros-<os>-<bits>` artifact for per-problem results.
 
@@ -40,7 +41,7 @@ invalid input fails either run.
   solution retrieval. Rust reports its internal setup and solve time through
   its Python binding. Parsing, process startup, and binding conversions are
   excluded. Single observations are sensitive to runner load.
-- `--timeout SECONDS` defaults to 120. It limits the native subprocess
+- For `maros.py`, `--timeout SECONDS` defaults to 120. It limits the native subprocess
   (including input transfer and parsing) and sets the Rust solver's internal
   time limit, which can be exceeded during an iteration. Timed-out runs
   are excluded from the median time ratio.
@@ -56,11 +57,13 @@ python benchmarks/timing.py build/benchmark_driver ../maros-data/data --cases AU
 ```
 
 Each problem uses one discarded warmup pair and seven measured pairs
-(change with `--repeats`). Execution order alternates. Each run constructs a
-fresh solver using that implementation's default numerical settings and
+(change with `--repeats`). Execution order alternates. For each problem both
+processes stay open across repetitions, keeping their allocators warm. Each
+run constructs a fresh solver using that implementation's default numerical settings and
 must pass the same numerical checks as the smoke suite. The CSV gives the
 median time for each solver per problem and the ratio of those medians. A
-ratio below 1 means the C++ run was faster. The summary gives each problem
+ratio below 1 means the C++ run was faster. In this script `--timeout` sets
+the internal time limit for each solver. The summary gives each problem
 equal weight. CI reports timings without a hard time threshold because
 contention can change results, especially on shared runners. In 32-bit C++
 jobs the reference still uses the 64-bit Python wheel.

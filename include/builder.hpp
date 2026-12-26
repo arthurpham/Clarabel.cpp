@@ -12,7 +12,7 @@ public:
   static DefaultSettingsBuilder default_settings() { return {}; }
   DefaultSettings<T> build() const { return settings; }
 
-#define CLARABEL_SETTING(field)                                         \
+#define CLARABEL_SETTING(field)                                                \
   DefaultSettingsBuilder &field(decltype(settings.field) value) {              \
     settings.field = std::move(value);                                         \
     return *this;                                                              \

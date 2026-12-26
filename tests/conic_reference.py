@@ -4,6 +4,38 @@ import numpy as np
 import scipy.sparse as sp
 
 
+def member(spec, v, dual):
+    """Check feasibility directly in the original problem units."""
+    kind, dim, *args = spec.split()
+    tol = 1e-8 * max(1., np.linalg.norm(v))
+    if kind == "s":
+        return np.linalg.norm(v[1:]) <= v[0] + tol
+    if kind == "d":
+        mat = np.zeros((int(dim), int(dim)))
+        mat[np.tril_indices(int(dim))] = v / np.sqrt(2)
+        mat += mat.T
+        mat[np.diag_indices(int(dim))] /= np.sqrt(2)
+        return np.linalg.eigvalsh(mat)[0] >= -tol
+    if kind == "e":
+        # Map the dual exponential cone onto its primal.
+        x, y, t = (-v[1], -v[0], np.e * v[2]) if dual else v
+        if y <= 0 or t <= 0:
+            return min(y, t) >= -tol and x <= tol
+        return x <= y * (np.log(t) - np.log(y)) + tol
+    if kind == "p":
+        a = float(args[0])
+        weights = np.array([a, 1 - a])
+    elif kind == "g":
+        weights = np.array(args[1:], dtype=float)
+    else:
+        raise ValueError(spec)
+    head = v[:len(weights)]
+    if dual:
+        head = head / weights
+    radius = np.prod(np.maximum(head, 0) ** weights)
+    return min(head) >= -tol and np.linalg.norm(v[len(weights):]) <= radius + tol
+
+
 def compare_cones(driver):
     rng = np.random.default_rng(417)
     types = [
@@ -50,5 +82,11 @@ def compare_cones(driver):
                     or np.linalg.norm(x - ref.x) > 1e-3 * max(1., np.linalg.norm(ref.x))):
                 raise RuntimeError(f"{tag}: C++ status {status}, Rust {ref.status}, "
                                    f"error {error}, residuals {rp}, {rd}")
+            start = 0
+            for spec, block in zip(specs, blocks):
+                span = slice(start, start + len(block))
+                if not (member(spec, s[span], False) and member(spec, z[span], True)):
+                    raise RuntimeError(f"{tag}: invalid slack or dual in {spec}")
+                start += len(block)
             count += 1
     print(f"{count} conic comparisons passed, maximum scaled cost error {worst:.3e}")

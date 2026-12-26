@@ -31,7 +31,6 @@ struct ConeSystem {
   void scale(const V &s, const V &z, V &h, double mu);
   void correct(V &offset, const V &z, const V &ds, const V &dz, double weight,
                double target) const;
-  void delta(V &ds, const V &offset, const V &dz) const;
   double limit(const V &s, const V &z, const V &ds, const V &dz, double step,
                double backtrack) const;
 };

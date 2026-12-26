@@ -1,6 +1,7 @@
 #pragma once
 #include "clarabel.hpp"
 #include <algorithm>
+#include <bitset>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -45,6 +46,36 @@ class KKT {
   std::vector<int> reach, row;
   std::vector<double> value;
   V D, work, x, residual, trial;
+
+  // On small systems exact degrees fit in one bit mask per column.
+  // This avoids the fill introduced by approximate supernode merging.
+  void order(const M &lower) {
+    constexpr int limit = 32;
+    if (N > limit) {
+      Eigen::AMDOrdering<int>{}(lower.selfadjointView<Eigen::Lower>(), perm);
+      return;
+    }
+    std::bitset<limit> neighbor[limit], removed;
+    for (int j = 0; j < N; ++j)
+      for (M::InnerIterator a(lower, j); a; ++a) {
+        neighbor[j].set(a.row());
+        neighbor[a.row()].set(j);
+      }
+    for (int k = 0; k < N; ++k) {
+      int v = -1;
+      for (int j = 0; j < N; ++j)
+        if (!removed[j] && (v < 0 || neighbor[j].count() < neighbor[v].count()))
+          v = j;
+      perm.indices()[k] = v;
+      removed.set(v);
+      neighbor[v].reset(v);
+      for (int j = 0; j < N; ++j)
+        if (neighbor[v][j]) {
+          neighbor[j].reset(v);
+          neighbor[j] |= neighbor[v];
+        }
+    }
+  }
 
   void substitute(V &y) const {
     for (int j = 0; j < N; ++j) {
@@ -123,7 +154,7 @@ public:
     }
     lower.finalize();
     auto symmetric = lower.selfadjointView<Eigen::Lower>();
-    Eigen::AMDOrdering<int>{}(symmetric, perm);
+    order(lower);
     Eigen::PermutationMatrix<Eigen::Dynamic> inverse(perm.inverse());
     K = symmetric.twistedBy(inverse);
     // Cache permuted offsets for the two update vectors per block, their
@@ -286,6 +317,11 @@ private:
 
 public:
   V solve(const V &rhs) {
+    V result(original);
+    solve(rhs, result);
+    return result;
+  }
+  void solve(const V &rhs, V &result) {
     // Apply the permutation only at entry/exit. All substitutions and
     // refinement residuals use the same permuted coordinates.
     if (N == original) {
@@ -325,15 +361,16 @@ public:
     }
     if (!x.allFinite())
       throw Failure{};
-    if (N == original)
-      return perm * x;
-    V result(original);
+    if (N == original) {
+      result = perm * x;
+      return;
+    }
+    result.resize(original);
     for (int j = 0; j < N; ++j) {
       int i = perm.indices()[j];
       if (i < original)
         result[i] = x[j];
     }
-    return result;
   }
 };
 } // namespace clarabel::detail

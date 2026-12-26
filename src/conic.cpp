@@ -242,32 +242,6 @@ void ConeSystem::correct(V &offset, const V &z, const V &ds, const V &dz,
         b.shift(z.segment(b.row, b.n), ds.segment(b.row, b.n),
                 weight * dz.segment(b.row, b.n), target);
 }
-void ConeSystem::delta(V &ds, const V &offset, const V &dz) const {
-  size_t i = 0;
-  for (const auto &b : blocks) {
-    auto x = dz.segment(b.row, b.n);
-    auto y = ds.segment(b.row, b.n);
-    if (b.cone.kind == Kind::GenPower) {
-      int k = int(b.cone.alpha.size());
-      auto q = values[i].col(0).head(k);
-      auto r = values[i].col(0).tail(b.n - k);
-      auto p = values[i].col(1);
-      y = b.barrier.diagonal.cwiseProduct(x);
-      y.head(k) -= q.dot(x.head(k)) * q;
-      y.tail(b.n - k) -= r.dot(x.tail(b.n - k)) * r;
-      y += p.dot(x) * p;
-    } else if (b.expanded()) {
-      // H x = eta² (2 w (w' x) - diag(1,-I) x).
-      y = (2 * b.w.dot(x)) * b.w + x;
-      y[0] -= 2 * x[0];
-      y *= b.eta * b.eta;
-    } else {
-      y.noalias() = values[i] * x;
-    }
-    y = -offset.segment(b.row, b.n) - y;
-    ++i;
-  }
-}
 double ConeSystem::limit(const V &s, const V &z, const V &ds, const V &dz,
                          double step, double backtrack) const {
   for (bool sym : {true, false}) {

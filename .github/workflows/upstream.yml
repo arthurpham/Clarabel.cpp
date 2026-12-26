@@ -1,0 +1,39 @@
+name: Official C++ API tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  upstream:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch pinned upstream C++ tests
+        uses: actions/checkout@v4
+        with:
+          repository: oxfordcontrol/Clarabel.cpp
+          ref: 0de6259a3edfd5cc041ec42b2148599ce63e73cb
+          path: upstream
+          persist-credentials: false
+          sparse-checkout: tests
+      - name: Install Eigen and GoogleTest
+        run: sudo apt-get update && sudo apt-get install -y libeigen3-dev libgtest-dev
+      - name: Build the native library
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+          cmake --build build --parallel 2
+      - name: Run unmodified upstream fixtures against the native library
+        run: |
+          g++ -std=c++17 -O1 -DNDEBUG -DFEATURE_SDP -Iinclude -isystem /usr/include/eigen3 \
+            upstream/tests/*.cpp build/libclarabel.a -lgtest_main -lgtest -pthread \
+            -o build/upstream_tests
+          build/upstream_tests

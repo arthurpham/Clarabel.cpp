@@ -61,7 +61,7 @@ template <class T = double> struct DefaultSettings {
   T iterative_refinement_abstol = 1e-12, iterative_refinement_reltol = 1e-13;
   double time_limit = std::numeric_limits<double>::infinity();
   T reduced_tol_infeas_abs = 5e-12, reduced_tol_infeas_rel = 5e-5,
-    reduced_tol_ktratio = 1e-4, min_terminate_step_length = 1e-4,
+    reduced_tol_ktratio = 1e-4, min_terminate_step_length = 0,
     min_switch_step_length = .1, linesearch_backtrack_step = .8,
     iterative_refinement_stop_ratio = 1;
   bool presolve_enable = true, input_sparse_dropzeros = false,

@@ -13,8 +13,9 @@ namespace {
 bool finite(const M &a) {
   return Eigen::Map<const V>(a.valuePtr(), a.nonZeros()).allFinite();
 }
-template <class Derived> double inf(const Eigen::MatrixBase<Derived> &a) {
-  return a.size() ? a.template lpNorm<Eigen::Infinity>() : 0;
+template <class Derived> double norm2(const Eigen::MatrixBase<Derived> &a) {
+  const double n = a.norm();
+  return std::isfinite(n) && n > 0 ? n : (a.size() ? a.stableNorm() : 0);
 }
 struct Step {
   V x, z, s;
@@ -182,7 +183,20 @@ template <> void DefaultSolver<double>::solve() {
   x.setZero();
   s.setZero();
   z.setZero();
-  const double normb = inf(b), normq = inf(q);
+  const double normb = m ? b.lpNorm<Eigen::Infinity>() : 0,
+               normq = q.lpNorm<Eigen::Infinity>();
+  // Consecutive nonnegative constraints can be processed as vectors.
+  std::vector<std::pair<int, int>> ranges;
+  for (int i = 0; i < m;) {
+    if (!inequality[i]) {
+      ++i;
+      continue;
+    }
+    int first = i++;
+    while (i < m && inequality[i])
+      ++i;
+    ranges.emplace_back(first, i - first);
+  }
   double objectiveScale = 1;
   I.sigma = 1;
   auto meetsTolerance = [&](double feasibility, double absolute,
@@ -221,6 +235,11 @@ template <> void DefaultSolver<double>::solve() {
         } else
           S[i] = 0;
     }
+    // Keep heap allocations out of the polyhedral iteration. Reuse the
+    // residual vectors after the original-unit termination tests.
+    V px(n), ax(m), atz(n), w(n + m), rx(n), diff(n), temp(n);
+    V offset(m), rhs(n + m), v(n + m);
+    Step affine, d;
     double tau = 1, kappa = 1;
     for (;; ++I.iterations) {
       validIterate = false;
@@ -229,7 +248,10 @@ template <> void DefaultSolver<double>::solve() {
       x = sc.d.cwiseProduct(X) / tau;
       s = S.cwiseQuotient(sc.e) / tau;
       z = sc.e.cwiseProduct(Z) / (tau * sc.cost);
-      V px = P * x, ax = A * x + s, atz = A.transpose() * z;
+      px.noalias() = P * x;
+      ax.noalias() = A * x;
+      ax += s;
+      atz.noalias() = A.transpose() * z;
       double quad = .5 * x.dot(px), qx = q.dot(x), bz = b.dot(z);
       I.cost_primal = quad + qx;
       I.cost_dual = -quad - bz;
@@ -237,10 +259,10 @@ template <> void DefaultSolver<double>::solve() {
       objectiveScale = std::max(
           1., std::min(std::abs(I.cost_primal), std::abs(I.cost_dual)));
       I.gap_rel = I.gap_abs / objectiveScale;
-      const double nx = inf(x), ns = inf(s), nz = inf(z);
-      const double npx = inf(px), nax = inf(ax), natz = inf(atz);
-      I.res_primal = inf(ax - b) / std::max(1., normb + nx + ns);
-      I.res_dual = inf(px + q + atz) / std::max(1., normq + nx + nz);
+      const double nx = norm2(x), ns = norm2(s), nz = norm2(z);
+      const double npx = norm2(px), nax = norm2(ax), natz = norm2(atz);
+      I.res_primal = norm2(ax - b) / std::max(1., normb + nx + ns);
+      I.res_dual = norm2(px + q + atz) / std::max(1., normq + nx + nz);
       // Undo equilibration, keeping the homogeneous scale for ray residuals.
       I.res_primal_inf = natz * tau / std::max(1., nz * tau);
       I.res_dual_inf = std::max(npx * tau * sc.cost / std::max(1., nx * tau),
@@ -271,10 +293,10 @@ template <> void DefaultSolver<double>::solve() {
           return Status::Unsolved;
         const double fz = f.dot(Z), gx = g.dot(X);
         if (fz < -absolute && bz < 0 && natz <= -bz * relative &&
-            inf(B.transpose() * Z) <= -fz * relative)
+            norm2(B.transpose() * Z) <= -fz * relative)
           return Status::PrimalInfeasible;
         if (gx < -absolute && qx < 0 && std::max(npx, nax) <= -qx * relative &&
-            std::max(inf(H * X), inf(B * X + S)) <= -gx * relative)
+            std::max(norm2(H * X), norm2(B * X + S)) <= -gx * relative)
           return Status::DualInfeasible;
         return Status::Unsolved;
       };
@@ -293,43 +315,50 @@ template <> void DefaultSolver<double>::solve() {
         I.status = Status::MaxTime;
         break;
       }
-      for (int i = 0; i < m; ++i)
-        if (inequality[i]) {
-          if (!(S[i] > 0 && Z[i] > 0))
-            throw Failure{};
-          h[i] = S[i] / Z[i];
-        }
+      for (auto [i, count] : ranges) {
+        auto sl = S.segment(i, count), zl = Z.segment(i, count);
+        if (!(sl.minCoeff() > 0 && zl.minCoeff() > 0))
+          throw Failure{};
+        h.segment(i, count) = sl.cwiseQuotient(zl);
+      }
       if (conic)
         cones.scale(S, Z, h, I.mu);
       kkt.factor(h, cones.values);
-      V w = kkt.solve(constant);
+      kkt.solve(constant, w);
       auto wx = w.head(n), wz = w.tail(m);
-      V HX = H * X, rx = -HX - B.transpose() * Z - tau * g,
-        rz = B * X + S - tau * f;
+      V &HX = px;
+      V &rz = ax;
+      HX.noalias() = H * X;
+      atz.noalias() = B.transpose() * Z;
+      rx = -HX - atz - tau * g;
+      rz.noalias() = B * X;
+      rz = rz + S - tau * f;
       double rt = g.dot(X) + f.dot(Z) + kappa + X.dot(HX) / tau;
       double mu = I.mu;
       // Eliminate the homogeneous scalar via the Schur complement.
       // Both Newton steps share the constant solve and denominator.
-      V diff = X / tau - wx;
-      double den = kappa / tau - g.dot(wx) - f.dot(wz) + diff.dot(H * diff) -
-                   wx.dot(H * wx);
-      auto direction = [&](double sigma, const Step *pred) {
-        V offset = S;
+      diff = X / tau - wx;
+      temp.noalias() = H * diff;
+      double den = kappa / tau - g.dot(wx) - f.dot(wz) + diff.dot(temp);
+      temp.noalias() = H * wx;
+      den -= wx.dot(temp);
+      auto direction = [&](Step &d, double sigma, const Step *pred) {
+        offset = S;
         double tk = tau * kappa;
         if (pred) {
           double weight = I.iterations ? 1 : pred->alpha;
           tk += weight * pred->tau * pred->kappa - sigma * mu;
-          for (int i = 0; i < m; ++i)
-            if (inequality[i])
-              offset[i] +=
-                  (weight * pred->s[i] * pred->z[i] - sigma * mu) / Z[i];
+          for (auto [i, count] : ranges)
+            offset.segment(i, count).array() +=
+                (weight * pred->s.segment(i, count).array() *
+                     pred->z.segment(i, count).array() -
+                 sigma * mu) /
+                Z.segment(i, count).array();
           if (conic)
             cones.correct(offset, Z, pred->s, pred->z, weight, sigma * mu);
         }
-        V rhs(n + m);
         rhs << (1 - sigma) * rx, offset - (1 - sigma) * rz;
-        V v = kkt.solve(rhs);
-        Step d;
+        kkt.solve(rhs, v);
         d.tau = ((1 - sigma) * rt - tk / tau + g.dot(v.head(n)) +
                  f.dot(v.tail(m)) + 2 * HX.dot(v.head(n)) / tau) /
                 den;
@@ -354,19 +383,18 @@ template <> void DefaultSolver<double>::solve() {
         };
         limit(tau, d.tau);
         limit(kappa, d.kappa);
-        for (int i = 0; i < m; ++i)
-          if (inequality[i]) {
+        for (auto [first, count] : ranges)
+          for (int i = first; i < first + count; ++i) {
             limit(S[i], d.s[i]);
             limit(Z[i], d.z[i]);
           }
         if (conic)
           d.alpha =
               cones.limit(S, Z, d.s, d.z, d.alpha, o.linesearch_backtrack_step);
-        return d;
       };
-      Step affine = direction(0, nullptr);
+      direction(affine, 0, nullptr);
       I.sigma = std::pow(1 - affine.alpha, 3);
-      Step d = direction(I.sigma, &affine);
+      direction(d, I.sigma, &affine);
       double a = o.max_step_fraction * d.alpha;
       if (cones.asymmetric && !cones.dual && a < o.min_switch_step_length) {
         cones.dual = true;

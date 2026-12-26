@@ -241,11 +241,13 @@ template <> bool DefaultSolver<double>::solve_chordal() {
       p.complete(z);
   if (stats.status == SolverStatus::Solved ||
       stats.status == SolverStatus::AlmostSolved) {
-    auto norm = [](const V &v) { return v.lpNorm<Eigen::Infinity>(); };
+    auto norm = [](const V &v) { return v.stableNorm(); };
     stats.res_primal =
-        norm(A * x + s - b) / std::max(1., norm(x) + norm(s) + norm(b));
-    stats.res_dual = norm(P * x + q + A.transpose() * z) /
-                     std::max(1., norm(q) + norm(x) + norm(z));
+        norm(A * x + s - b) /
+        std::max(1., norm(x) + norm(s) + b.lpNorm<Eigen::Infinity>());
+    stats.res_dual =
+        norm(P * x + q + A.transpose() * z) /
+        std::max(1., q.lpNorm<Eigen::Infinity>() + norm(x) + norm(z));
     if (!z.allFinite())
       stats.status = SolverStatus::NumericalError;
     else if (std::max(stats.res_primal, stats.res_dual) > settings.tol_feas)

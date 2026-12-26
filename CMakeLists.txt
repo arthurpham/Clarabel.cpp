@@ -6,13 +6,17 @@ if(DEFINED CLARABEL_EXPECTED_BITS AND NOT target_bits EQUAL CLARABEL_EXPECTED_BI
   message(FATAL_ERROR "Expected a ${CLARABEL_EXPECTED_BITS}-bit toolchain")
 endif()
 find_package(Eigen3 3.4 REQUIRED NO_MODULE)
-add_library(clarabel STATIC src/solver.cpp src/chordal.cpp src/conic.cpp src/asymmetric.cpp src/float_solver.cpp)
+add_library(clarabel STATIC src/solver.cpp src/chordal.cpp src/conic.cpp
+  src/asymmetric.cpp src/float_solver.cpp)
 add_library(clarabel::clarabel ALIAS clarabel)
 target_compile_features(clarabel PUBLIC cxx_std_17)
 target_include_directories(clarabel PUBLIC include)
 target_link_libraries(clarabel PUBLIC Eigen3::Eigen)
 if(MSVC)
   target_compile_options(clarabel PRIVATE /bigobj)
+endif()
+if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND MSVC_VERSION GREATER_EQUAL 1920)
+  target_compile_options(clarabel PRIVATE $<$<CONFIG:Release>:/Ob3>)
 endif()
 
 option(CLARABEL_JSON "Read and write Clarabel JSON problems" OFF)
