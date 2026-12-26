@@ -10,8 +10,8 @@ namespace {
 using M = Eigen::SparseMatrix<double>;
 using V = Eigen::VectorXd;
 
-// In the current coordinates, row gives x[col] = scale * x[target].
-// A missing target denotes a fixed zero. Dependencies record how earlier
+// In the current coordinates, row gives x[col] = offset[col] + scale * x[target].
+// A missing target denotes a fixed value. Dependencies record how earlier
 // substitutions changed this row, to undo them in the dual solve.
 struct Substitution {
   int row, col, target;
@@ -23,6 +23,7 @@ struct Projection {
   std::vector<Substitution> steps;
   std::vector<std::pair<int, double>> dependencies;
   M transpose;
+  V offset;
 
   bool build(const M &rows, const V &b, const std::vector<bool> &inequality,
              std::vector<bool> &drop) {
@@ -33,16 +34,29 @@ struct Projection {
     std::vector<int> touched;
     std::vector<bool> seen(n);
     V coeff = V::Zero(n);
+    // Prefer the homogeneous projection when most short equations
+    // have zero RHS. It avoids translating the remaining constraints.
+    int fixed = 0, homogeneous = 0;
+    for (int i = 0; i < rows.cols(); ++i)
+      if (!inequality[i] && rows.innerVector(i).nonZeros() <= 2) {
+        if (b[i] == 0)
+          ++homogeneous;
+        else
+          ++fixed;
+      }
+    const bool affine = fixed >= n / 16 && fixed >= homogeneous;
+    if (affine)
+      offset = V::Zero(n);
     // Prefer fixed variables to pairs. Bound both the number of passes
     // and chain depth so a long chain cannot make presolve quadratic.
     for (int pass = 0; pass < 8; ++pass) {
       size_t previous = steps.size();
       for (int i = 0; i < rows.cols(); ++i) {
-        if (drop[i] || inequality[i] || b[i] != 0)
+        if (drop[i] || inequality[i] || (!affine && b[i] != 0))
           continue;
         const auto begin = dependencies.size();
         int col = -1, target = -1;
-        double pivot = 0, other = 0;
+        double pivot = 0, other = 0, rhs = b[i];
         touched.clear();
         for (M::InnerIterator it(rows, i); it; ++it) {
           int j = it.row();
@@ -55,6 +69,8 @@ struct Projection {
               return false;
             const auto &step = steps[index[j]];
             dependencies.emplace_back(j, value);
+            if (affine)
+              rhs -= value * offset[j];
             value *= step.scale;
             j = step.target;
           }
@@ -95,6 +111,11 @@ struct Projection {
           std::swap(col, target);
           std::swap(pivot, other);
         }
+        if (affine) {
+          offset[col] = rhs / pivot;
+          if (!std::isfinite(offset[col]))
+            return false;
+        }
         const double scale = -other / pivot;
         if (target >= 0 && !std::isnormal(scale))
           return false;
@@ -106,8 +127,48 @@ struct Projection {
       if (pass && steps.size() == previous)
         break;
     }
+    // If too few linked equations survived, keep only the cheap
+    // singleton substitutions. These fix variables directly at zero
+    // without introducing fill or scaling chains. Leave one pivot in
+    // any row that would otherwise become an inconsistent constant.
+    int minimum = n / 8;
+    if (!affine && int(steps.size()) < minimum) {
+      minimum = n / 16;
+      int directCount = 0;
+      for (const auto &step : steps) {
+        if (step.target >= 0 || step.begin != step.end) {
+          index[step.col] = -1;
+          drop[step.row] = false;
+        } else
+          ++directCount;
+      }
+      if (directCount < minimum)
+        return false;
+      for (int i = 0; i < rows.cols(); ++i) {
+        if (drop[i] || b[i] == 0 || (inequality[i] && b[i] > 0))
+          continue;
+        int first = -1;
+        for (M::InnerIterator a(rows, i); a; ++a) {
+          if (!a.value())
+            continue;
+          if (index[a.row()] < 0) {
+            first = -1;
+            break;
+          }
+          if (first < 0)
+            first = a.row();
+        }
+        if (first >= 0) {
+          drop[steps[index[first]].row] = false;
+          index[first] = -1;
+        }
+      }
+      steps.erase(std::remove_if(steps.begin(), steps.end(), [&](auto &s) {
+                    return index[s.col] < 0;
+                  }), steps.end());
+    }
     const int reduced = n - int(steps.size());
-    if (!reduced || int(steps.size()) < n / 8)
+    if (!reduced || int(steps.size()) < minimum)
       return false;
     int k = 0;
     for (int &j : index)
@@ -116,12 +177,14 @@ struct Projection {
     V weight = V::Ones(n);
     for (auto it = steps.rbegin(); it != steps.rend(); ++it) {
       const int j = it->target;
+      if (affine && j >= 0)
+        offset[it->col] += it->scale * offset[j];
       index[it->col] = j < 0 ? -1 : index[j];
       weight[it->col] = j < 0 ? 0 : it->scale * weight[j];
       if (index[it->col] >= 0 && !std::isnormal(weight[it->col]))
         return false;
     }
-    // x = T y has at most one nonzero in each row of T.
+    // x = offset + T y has at most one nonzero in each row of T.
     transpose.resize(reduced, n);
     transpose.reserve(n);
     for (int j = 0; j < n; ++j) {
@@ -133,17 +196,82 @@ struct Projection {
     return true;
   }
 
+  // For a box with short equality rows, eliminate a variable occurring
+  // in only one equality. With at most two other variables in the row,
+  // each original box bound gains at most one extra coefficient.
+  bool affineBox(const M &rows, const V &b, const std::vector<bool> &inequality,
+                 std::vector<bool> &drop) {
+    const int n = rows.rows();
+    std::vector<int> count(n), index(n, -1);
+    for (int i = 0; i < rows.cols(); ++i) {
+      const auto length = rows.innerVector(i).nonZeros();
+      if (inequality[i]) {
+        if (length != 1)
+          return false;
+      } else {
+        if (length < 2 || length > 3)
+          return false;
+        for (M::InnerIterator a(rows, i); a; ++a)
+          ++count[a.row()];
+      }
+    }
+    for (int i = 0; i < rows.cols(); ++i) {
+      if (inequality[i])
+        continue;
+      int col = -1;
+      double pivot = 0, norm = 0;
+      for (M::InnerIterator a(rows, i); a; ++a) {
+        norm = std::max(norm, std::abs(a.value()));
+        if (count[a.row()] == 1 && std::abs(a.value()) > std::abs(pivot)) {
+          col = a.row();
+          pivot = a.value();
+        }
+      }
+      if (col >= 0 && std::isnormal(pivot) && std::abs(pivot) >= .25 * norm) {
+        index[col] = int(steps.size());
+        steps.push_back({i, col, -1, pivot, 0, 0, 0});
+      }
+    }
+    if (int(steps.size()) < n / 8)
+      return false;
+    int kept = 0;
+    // Every other column of a selected equation is retained. Reuse
+    // the occurrence counts for their reduced column numbers.
+    for (int j = 0; j < n; ++j)
+      if (index[j] < 0)
+        count[j] = kept++;
+    offset = V::Zero(n);
+    transpose.resize(kept, n);
+    transpose.reserve(n + steps.size());
+    for (int j = 0; j < n; ++j) {
+      transpose.startVec(j);
+      if (index[j] < 0) {
+        transpose.insertBack(count[j], j) = 1;
+        continue;
+      }
+      const auto &step = steps[index[j]];
+      drop[step.row] = true;
+      offset[j] = b[step.row] / step.pivot;
+      for (M::InnerIterator a(rows, step.row); a; ++a)
+        if (a.row() != j)
+          transpose.insertBack(count[a.row()], j) = -a.value() / step.pivot;
+    }
+    transpose.finalize();
+    return true;
+  }
+
   // If x[j] >= 0 and increasing x[j] can only increase the cost
   // and tighten inequalities, an optimum with x[j] = 0 exists.
   // Treat its lower bound as the pivot for dual reconstruction.
   bool fixMonotone(const M &P, const V &q, const M &A, const M &rows,
-                   const V &b, std::vector<bool> &drop) {
+                   const V &b, std::vector<bool> &drop, bool isolated) {
     const int n = q.size();
     std::vector<bool> fixed(n);
     for (int j = 0; j < n; ++j) {
-      if (q[j] < 0)
+      if (q[j] < 0 && (!isolated || A.innerVector(j).nonZeros() != 1))
         continue;
       M::InnerIterator p(P, j);
+      const double diagonal = p ? p.value() : 0;
       if (p && (p.row() != j || p.value() < 0 || ++p))
         continue;
       int bound = -1;
@@ -160,12 +288,23 @@ struct Projection {
         pivot = a.value();
       }
       if (bound >= 0) {
-        steps.push_back({bound, j, -1, pivot, 0, 0, 0});
+        if (q[j] < 0) {
+          // A strictly convex scalar objective with only x[j] >= 0
+          // has its unconstrained optimum in the interior. Its bound
+          // multiplier is zero; only the active bounds need a pivot.
+          if (!std::isnormal(diagonal) || !std::isnormal(-q[j] / diagonal))
+            continue;
+          if (!offset.size())
+            offset = V::Zero(n);
+          offset[j] = -q[j] / diagonal;
+          drop[bound] = true;
+        } else
+          steps.push_back({bound, j, -1, pivot, 0, 0, 0});
         fixed[j] = true;
       }
     }
-    const int kept = n - int(steps.size());
-    if (!kept || kept > n / 2)
+    const int kept = int(std::count(fixed.begin(), fixed.end(), false));
+    if (!kept || kept > (isolated ? n - n / 4 : n / 2))
       return false;
     transpose.resize(kept, n);
     transpose.reserve(kept);
@@ -246,6 +385,44 @@ bool removeRedundant(const M &rows, const V &b,
     }
   }
   return true;
+}
+
+// A convex sequence has nondecreasing first differences. If d[j] <=
+// d[j+1], an upper bound on the latter also bounds the former. Lower
+// bounds propagate in the opposite direction. Both chains are acyclic.
+bool removeSlopeBounds(const M &rows, const V &b, std::vector<bool> &drop) {
+  struct Edge {
+    int upper = -1, lower = -1;
+    bool convex = false;
+  };
+  std::vector<Edge> edges(rows.rows());
+  const auto *col = rows.outerIndexPtr(), *r = rows.innerIndexPtr();
+  const auto *v = rows.valuePtr();
+  for (int i = 0; i < rows.cols(); ++i) {
+    const int p = col[i], count = col[i + 1] - p;
+    if ((count != 2 && count != 3) || r[p + 1] != r[p] + 1)
+      continue;
+    auto &edge = edges[r[p]];
+    if (count == 2 && v[p] != 0 && v[p] == -v[p + 1])
+      (v[p] < 0 ? edge.upper : edge.lower) = i;
+    else if (count == 3 && b[i] == 0 && r[p + 2] == r[p] + 2 && v[p] < 0 &&
+             v[p + 2] == v[p] && v[p + 1] == -2 * v[p])
+      edge.convex = true;
+  }
+  int removed = 0;
+  auto imply = [&](int witness, int target) {
+    if (witness >= 0 && target >= 0 && b[witness] <= b[target] &&
+        v[col[witness]] == v[col[target]]) {
+      drop[target] = true;
+      ++removed;
+    }
+  };
+  for (int j = 0; j + 2 < rows.rows(); ++j)
+    if (edges[j].convex) {
+      imply(edges[j + 1].upper, edges[j].upper);
+      imply(edges[j].lower, edges[j + 1].lower);
+    }
+  return removed >= rows.rows() / 8;
 }
 
 // Given nonnegative variables and a positive row a'x = b, each term
@@ -618,36 +795,75 @@ template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
     if (solve_slacks(alreadyElapsed + setup.count()))
       return true;
   }
-  const bool monotone = signs && upper + lower == m && m / 2 <= n;
-  const bool project = monotone || (n >= 64 && candidates >= minimum);
-  if (!(upper + lower) ||
-      (!project && !(signs && m / 2 > n) &&
-       (!positive || upper < minimum || lower < minimum)))
+  const bool isolated = !signs && n >= 64 && upper >= minimum &&
+                        zero >= n / 2 && P.nonZeros() >= n / 2 && m / 2 < n;
+  const bool monotone = (signs || isolated) && upper + lower == m && m / 2 <= n;
+  const int equalities = m - upper - lower;
+  // Keep the existing loose-bound pass when both lower and upper
+  // bounds are abundant and few homogeneous equations are available.
+  const bool translated = equalities >= minimum &&
+                          equalities - candidates >= n / 16 &&
+                          (upper < minimum || lower < minimum);
+  const bool slopes = !monotone && n >= 64 && equalities == 0 &&
+                      upper >= minimum && zero >= minimum &&
+                      A.nonZeros() / m <= 3;
+  const bool linked =
+      monotone || (n >= 64 && (candidates >= minimum || translated));
+  if (!(upper + lower) || (!linked && !slopes && !(signs && m / 2 > n) &&
+                           (!positive || upper < minimum || lower < minimum)))
     return false;
 
   std::vector<bool> drop(m, false);
   Projection projection;
   const auto &t = projection.transpose;
   M reducedRows = A.transpose(), hessian;
-  V linear;
-  if (project) {
+  V linear, shifted;
+  bool box = false;
+  if (linked) {
     const bool built =
-        monotone ? projection.fixMonotone(P, q, A, reducedRows, b, drop)
-                 : projection.build(reducedRows, b, inequality, drop);
+        monotone
+            ? projection.fixMonotone(P, q, A, reducedRows, b, drop, isolated)
+            : projection.build(reducedRows, b, inequality, drop);
     if (!built)
       return false;
+  } else if (slopes) {
+    if (!removeSlopeBounds(reducedRows, b, drop))
+      return false;
+  } else {
+    if (!removeLooseBounds(reducedRows, b, inequality, drop))
+      return false;
+    // At most two entries in each row of T, so the Hessian product
+    // can have up to four entries per original nonzero.
+    // On small boxes the extra sparse products exceed the saving.
+    if (n >= 128 && positive >= minimum &&
+        P.nonZeros() <= std::numeric_limits<int>::max() / 4 &&
+        A.nonZeros() <= std::numeric_limits<int>::max() / 2)
+      box = projection.affineBox(reducedRows, b, inequality, drop);
+  }
+  const bool project = linked || box;
+  if (project) {
     reducedRows = t * reducedRows;
     if (!reducedRows.coeffs().allFinite())
       return false;
     reducedRows.prune(0.);
-    if (!removeRedundant(reducedRows, b, inequality, drop))
+    if (projection.offset.size()) {
+      // x = offset + T y. The gradient at the offset supplies the
+      // reduced linear cost. Restoring x recovers the constant term.
+      if (!projection.offset.allFinite())
+        return false;
+      shifted = b - A * projection.offset;
+      if (!shifted.allFinite() || shifted.maxCoeff() > infinity_limit)
+        return false;
+      linear = t * (q + P * projection.offset);
+    } else
+      linear = t * q;
+    if (!removeRedundant(reducedRows, shifted.size() ? shifted : b,
+                         inequality, drop))
       return false;
     hessian = t * P * t.transpose();
-    linear = t * q;
     if (!linear.allFinite() || !hessian.coeffs().allFinite())
       return false;
-  } else if (!removeLooseBounds(reducedRows, b, inequality, drop))
-    return false;
+  }
 
   const int kept = int(std::count(drop.begin(), drop.end(), false));
   V rhs(kept);
@@ -665,20 +881,32 @@ template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
       compact.startVec(k);
       for (M::InnerIterator it(reducedRows, i); it; ++it)
         compact.insertBack(it.row(), k) = it.value();
-      rhs[k++] = b[i];
+      rhs[k++] = shifted.size() ? shifted[i] : b[i];
     }
   }
   compact.finalize();
   DefaultSolver<> sub(project ? hessian : P, project ? linear : q,
                       compact.transpose(), rhs, cones, settings,
                       infinity_limit);
+  // Leave margin for the objective offset and for reconstruction of
+  // omitted bounds. Still validate the result in original coordinates.
+  if (shifted.size() && !monotone)
+    sub.settings.tol_gap_rel /= 16;
+  if (slopes) {
+    // Implications can span an entire chain of slope differences.
+    sub.settings.tol_feas /= 16;
+    sub.settings.tol_gap_rel /= 256;
+    sub.settings.tol_gap_abs /= 16;
+  }
   const std::chrono::duration<double> setup =
       std::chrono::steady_clock::now() - start;
   if (!run_reduced(sub, alreadyElapsed + setup.count()))
     return false;
-  if (project)
+  if (project) {
     x = t.transpose() * sub.x;
-  else
+    if (shifted.size())
+      x += projection.offset;
+  } else
     x = sub.x;
   z.setZero();
   s.setZero();
@@ -686,6 +914,12 @@ template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
   const V ax = A * x;
   k = 0;
   for (i = 0; i < m; ++i) {
+    if (shifted.size()) {
+      const double error = ax[i] - b[i];
+      if ((inequality[i] ? error : std::abs(error)) >
+          settings.tol_feas * std::max(1., std::abs(b[i])))
+        return false;
+    }
     if (drop[i]) {
       if (inequality[i])
         s[i] = std::max(0., b[i] - ax[i]);

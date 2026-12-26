@@ -54,6 +54,7 @@ class KKT {
   std::vector<KKTBlock> pattern;
   std::vector<int> auxSign;
   bool hasDenseBlocks = false;
+  bool retried = false, cancelledBorder = false;
   bool hasLongColumns = false;
   double diagNorm = 0;
   static int extendedSize(int size, const std::vector<KKTBlock> &blocks) {
@@ -622,6 +623,8 @@ public:
     const bool retry = opt.static_regularization_enable &&
                        opt.dynamic_regularization_enable && reg < retryShift;
     if (!factorNumeric(reg, retry)) {
+      if (normwise)
+        retried = true;
       // A redundant equality can expose cancellation in a zero pivot's
       // Schur update, whose roundoff can be O(eps / shift). If the usual
       // retry still loses the expected pivot sign, raise the signed shift
@@ -738,6 +741,13 @@ private:
   template <bool GroupColumns>
   bool factorSweep(double reg, bool retry, bool localFloor) {
     const bool limitShift = retry && reg < retryShift;
+    const double primalShift = limitShift && retried && !cancelledBorder
+                                   ? std::sqrt(reg * retryShift)
+                                   : reg;
+    const double equalityShift = limitShift && retried
+        ? (cancelledBorder ? 8 * std::sqrt(std::numeric_limits<double>::epsilon())
+                           : std::sqrt(primalShift * retryShift))
+        : reg;
     next = colPtr;
     work.head(N).setZero();
     // Cache the sparse buffers across the numeric sweep. In particular
@@ -780,6 +790,13 @@ private:
         // (equality) diagonals and on the safety retry.
         d = a[diagIndex[k]];
         double shift = reg;
+        // Consecutive Newton systems often lose the same pivot sign.
+        // On mixed QPs reuse a stronger shift after a failed sweep,
+        // keeping the active-inequality cap and the full safety retry.
+        if (sign > 0)
+          shift = primalShift;
+        else if (!d)
+          shift = equalityShift;
         if (limitShift && sign < 0 && d < 0)
           shift = std::min(reg, -0.01 * d);
         // Near a cone boundary the largest curvature can be many orders
@@ -852,6 +869,12 @@ private:
         throw Failure{};
       }
       if (retry && sign * d <= 0) {
+        // A cancelled final equality pivot can lose O(eps / shift)
+        // after all eliminations. Use the existing recovery floor on
+        // subsequent equality diagonals only.
+        if (limitShift && diagNorm && k == N - 1 && sign < 0 &&
+            a[diagIndex[k]] == 0)
+          cancelledBorder = true;
         if (k >= primalStart)
           return false;
         // A cancelled pivot in an isolated dual triple can be shifted

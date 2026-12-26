@@ -8,6 +8,7 @@ namespace clarabel::detail {
 struct Scaling {
   V d, e;
   double cost = 1;
+  bool balanced = false;
   Scaling(M &P, V &q, M &A, V &b, const DefaultSettings<> &opt,
           const std::vector<bool> &inequality = {},
           bool rowOnly = false)
@@ -113,6 +114,107 @@ struct Scaling {
     }
     if (rowScale.size())
       e.array() *= rowScale.array();
+    if (!inequality.empty() && P.nonZeros() && b.size())
+      balanceRhs(P, q, A, b, opt, inequality);
+  }
+
+private:
+  // Ruiz equilibrates the matrix. Large right-hand sides can still leave
+  // a badly scaled initial point for the homogeneous embedding.
+  void balanceRhs(M &P, V &q, const M &A, V &b, const DefaultSettings<> &opt,
+                  const std::vector<bool> &inequality) {
+    const double rhs = b.lpNorm<Eigen::Infinity>();
+    const double threshold = std::sqrt(opt.equilibrate_max_scaling);
+    if (rhs <= threshold) {
+      // For an underdetermined standard-form QP with positive costs,
+      // spread the RHS scale over the variables per equation. This
+      // starts the embedding closer to the nonnegative boundary.
+      const int n = q.size(), equations = b.size() - n;
+      if (n < 64 || equations <= 0 || equations >= n || !(rhs > 0) ||
+          rhs * equations >= n || !(q.minCoeff() > 0) ||
+          std::count(inequality.begin(), inequality.end(), true) != n)
+        return;
+      std::vector<bool> used(b.size());
+      for (int j = 0; j < n; ++j) {
+        bool bound = false;
+        for (M::InnerIterator a(A, j); a; ++a)
+          if (inequality[a.row()]) {
+            if (bound || used[a.row()] || a.value() >= 0 || b[a.row()] != 0)
+              return;
+            bound = used[a.row()] = true;
+          }
+        if (!bound)
+          return;
+      }
+      const double t = rhs * equations / n;
+      if (std::isnormal(t) && t >= opt.equilibrate_min_scaling / d.minCoeff() &&
+          t >= e.maxCoeff() / opt.equilibrate_max_scaling &&
+          t >= cost / opt.equilibrate_max_scaling) {
+        P *= t;
+        b /= t;
+        d *= t;
+        e /= t;
+        cost /= t;
+      }
+      return;
+    }
+    bool equations = false, bounds = false, homogeneous = true;
+    for (int i = 0; i < b.size(); ++i) {
+      if (inequality[i]) {
+        bounds = true;
+        homogeneous &= b[i] >= 0;
+      } else {
+        equations = true;
+        homogeneous &= std::abs(b[i]) <= opt.tol_feas;
+      }
+    }
+    if (!equations || !bounds)
+      return;
+    const double peak = P.coeffs().abs().maxCoeff();
+    if (!(peak > 0))
+      return;
+    const double cap = std::min(opt.equilibrate_max_scaling / d.maxCoeff(),
+                                e.minCoeff() / opt.equilibrate_min_scaling);
+    // x = t y and row scaling by 1/t leave A unchanged. With
+    // homogeneous equations also divide the cost by t to balance
+    // the Hessian against the bounds. For weak curvature damp the
+    // change of units, since the Hessian then grows as t squared.
+    const bool divideCost = homogeneous && rhs > opt.equilibrate_max_scaling;
+    double t;
+    if (divideCost) {
+      t = std::min({std::sqrt(rhs / peak), cap,
+                    cost / opt.equilibrate_min_scaling});
+    } else {
+      if (!(peak * threshold < q.lpNorm<Eigen::Infinity>()))
+        return;
+      // If Ruiz already enlarged the primal coordinates, increase
+      // only the objective scale to avoid amplifying row errors.
+      if (d.maxCoeff() > 1) {
+        const double u = std::min(std::sqrt(threshold),
+                                  opt.equilibrate_max_scaling / cost);
+        if (u > 1 && std::isfinite(u) && rhs * opt.tol_feas <= 1) {
+          P *= u;
+          q *= u;
+          cost *= u;
+          balanced = true;
+        }
+        return;
+      }
+      t = std::min(std::sqrt(std::sqrt(rhs)), cap);
+    }
+    // Retain Ruiz scaling when even the new RHS could mask a
+    // unit-sized error at the requested relative tolerance.
+    if (!(t > 1 && std::isfinite(t) && (rhs / t) * opt.tol_feas <= 1))
+      return;
+    if (divideCost)
+      cost /= t;
+    else
+      q *= t;
+    P *= divideCost ? t : t * t;
+    b /= t;
+    d *= t;
+    e /= t;
+    balanced = true;
   }
 };
 } // namespace clarabel::detail
