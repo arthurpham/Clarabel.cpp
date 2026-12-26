@@ -374,6 +374,22 @@ template <> bool DefaultSolver<double>::solve_small_equalities() {
   return true;
 }
 
+// A failed presolve still consumes part of the original solve budget.
+template <>
+bool DefaultSolver<double>::run_reduced(DefaultSolver &sub, double elapsed) {
+  if (stats.iterations >= settings.max_iter)
+    return false;
+  sub.settings.presolve_enable = false;
+  sub.settings.max_iter = settings.max_iter - stats.iterations;
+  sub.settings.time_limit = settings.time_limit - elapsed;
+  if (sub.settings.time_limit <= 0)
+    return false;
+  sub.solve();
+  stats.iterations += sub.stats.iterations;
+  sub.stats.iterations = stats.iterations;
+  return sub.stats.status == SolverStatus::Solved;
+}
+
 template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
   const auto start = std::chrono::steady_clock::now();
   const int m = b.size();
@@ -440,17 +456,9 @@ template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
   DefaultSolver<> sub(project ? hessian : P, project ? linear : q,
                       compact.transpose(), rhs, cones, settings,
                       infinity_limit);
-  sub.settings.presolve_enable = false;
-  sub.settings.time_limit =
-      settings.time_limit - alreadyElapsed -
-      std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
-          .count();
-  if (sub.settings.time_limit <= 0)
-    return false;
-  sub.solve();
-  // Charge an unsuccessful reduction to the same iteration budget.
-  stats.iterations = sub.stats.iterations;
-  if (sub.stats.status != SolverStatus::Solved)
+  const std::chrono::duration<double> setup =
+      std::chrono::steady_clock::now() - start;
+  if (!run_reduced(sub, alreadyElapsed + setup.count()))
     return false;
   if (project)
     x = t.transpose() * sub.x;
@@ -477,10 +485,16 @@ template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
     projection.recoverDual(gradient, z);
   }
 
+  return accept_reduced(sub.stats, px, ax);
+}
+
+template <>
+bool DefaultSolver<double>::accept_reduced(const DefaultInfo<> &info,
+                                           const V &px, const V &ax) {
   // The reduced stopping test does not imply the original one. Validate
   // the restored KKT system and report residuals in original coordinates.
   const V atz = A.transpose() * z;
-  auto result = sub.stats;
+  auto result = info;
   const double quad = .5 * x.dot(px);
   result.cost_primal = quad + q.dot(x);
   result.cost_dual = -quad - b.dot(z);

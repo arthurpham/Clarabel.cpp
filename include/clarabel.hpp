@@ -113,6 +113,10 @@ template <class T = double> class DefaultSolver {
   bool solve_chordal();
   bool solve_reduced(double alreadyElapsed);
   bool solve_small_equalities();
+  bool solve_envelopes(double alreadyElapsed);
+  bool solve_reduced_soc(double alreadyElapsed);
+  bool run_reduced(DefaultSolver &sub, double elapsed);
+  bool accept_reduced(const DefaultInfo<T> &info, const V &px, const V &ax);
   void solve_ipm(bool rowOnly, double alreadyElapsed, const DefaultSettings<> &);
   bool dropped_zeros = false;
   std::function<bool(const DefaultInfo<T> &)> termination_callback;
@@ -229,6 +233,12 @@ template <> void DefaultSolver<double>::solve();
 template <> bool DefaultSolver<double>::solve_chordal();
 template <> bool DefaultSolver<double>::solve_reduced(double);
 template <> bool DefaultSolver<double>::solve_small_equalities();
+template <> bool DefaultSolver<double>::solve_envelopes(double);
+template <> bool DefaultSolver<double>::solve_reduced_soc(double);
+template <> bool DefaultSolver<double>::run_reduced(DefaultSolver &, double);
+template <>
+bool DefaultSolver<double>::accept_reduced(const DefaultInfo<> &, const V &,
+                                            const V &);
 #ifdef FEATURE_SERDE
 template <> void DefaultSolver<double>::save_to_file(const std::string &) const;
 template <>
