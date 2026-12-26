@@ -1,0 +1,90 @@
+name: Compare native builds
+
+on:
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'include/**'
+      - 'benchmarks/**'
+      - 'tests/reference_driver.cpp'
+      - 'CMakeLists.txt'
+      - '.github/workflows/performance.yml'
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Base revision with streaming benchmark drivers
+        default: 'ab60769c4f6fd912d94641a36fc7043a2117283c'
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  paired:
+    name: ${{ matrix.toolchain }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            toolchain: Win32-MSVC
+          - os: windows-2022
+            toolchain: Win32-ClangCL
+          - os: windows-2022
+            toolchain: x64-ClangCL
+          - os: ubuntu-24.04
+            toolchain: x64-GCC
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha || inputs.baseline }}
+          path: baseline
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: qpsolvers/maros_meszaros_qpbenchmark
+          ref: afa738d9a66aca7f5ae223034c72f2e9c6866aff
+          path: maros-data
+          sparse-checkout: data
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build both revisions on this runner
+        run: |
+          python -m pip install cmeel-eigen==3.4.1 clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
+          prefix=$(python -c 'import sysconfig, pathlib; print((pathlib.Path(sysconfig.get_path("purelib")) / "cmeel.prefix").as_posix())')
+          bits=64
+          case "${{ matrix.toolchain }}" in
+            Win32-MSVC)    target=(-A Win32); bits=32 ;;
+            Win32-ClangCL) target=(-A Win32 -T ClangCL); bits=32 ;;
+            x64-ClangCL)   target=(-A x64 -T ClangCL) ;;
+            x64-GCC)       target=() ;;
+          esac
+          for src in baseline .; do
+            git -C "$src" rev-parse HEAD
+            cmake -S "$src" -B "$src/build" "${target[@]}" -DCMAKE_PREFIX_PATH="$prefix" \
+              -DCMAKE_BUILD_TYPE=Release -DCLARABEL_EXPECTED_BITS="$bits" -DCLARABEL_REFERENCE_TESTS=ON
+            cmake --build "$src/build" --config Release --parallel 2 --target benchmark_driver reference_driver
+          done
+      - name: Alternate solves and verify accuracy
+        run: |
+          dir=build
+          if [[ "$RUNNER_OS" == Windows ]]; then dir=build/Release; fi
+          python benchmarks/compare_builds.py "baseline/$dir" "$dir" maros-data/data
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: paired-${{ matrix.toolchain }}
+          path: comparison.csv

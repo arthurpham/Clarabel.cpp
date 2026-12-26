@@ -1,29 +1,12 @@
 // Nesterov-Todd scaling and Jordan products adapted from Clarabel.rs.
 // Copyright 2022 University of Oxford Control Group, Apache-2.0.
 #include "conic.hpp"
-#include <Eigen/Eigenvalues>
+#include "psd.hpp"
+#include <algorithm>
 namespace clarabel::detail {
 using D = Eigen::MatrixXd;
 using Kind = ConeKind;
 namespace {
-// svec stores the upper triangle in column order, with off-diagonals
-// multiplied by sqrt(2) so vector dot products equal trace products.
-D unpack(Eigen::Ref<const V> x, int order) {
-  D a(order, order);
-  int k = 0;
-  for (int j = 0; j < order; ++j)
-    for (int i = 0; i <= j; ++i)
-      a(i, j) = a(j, i) = x[k++] / (i == j ? 1. : std::sqrt(2.));
-  return a;
-}
-V pack(const D &a) {
-  V x(a.rows() * (a.rows() + 1) / 2);
-  int k = 0;
-  for (int j = 0; j < a.rows(); ++j)
-    for (int i = 0; i <= j; ++i)
-      x[k++] = a(i, j) * (i == j ? 1. : std::sqrt(2.));
-  return x;
-}
 double lorentz(Eigen::Ref<const V> x) {
   double r = x.tail(x.size() - 1).norm();
   if (!(x[0] > r))
@@ -38,6 +21,11 @@ void ConeSystem::setup(const std::vector<SupportedConeT<>> &specs, M &A, V &b,
                        V &e, V &h, int &degree) {
   int row = 0;
   V adjust = V::Ones(e.size());
+  const auto count = std::count_if(specs.begin(), specs.end(), [](const auto &c) {
+    return c.dim && c.kind != Kind::Zero && c.kind != Kind::Nonnegative;
+  });
+  blocks.reserve(count);
+  pattern.reserve(count);
   for (const auto &c : specs) {
     int n = static_cast<int>(c.dim);
     if (!n)
@@ -46,7 +34,7 @@ void ConeSystem::setup(const std::vector<SupportedConeT<>> &specs, M &A, V &b,
       h.segment(row, n).setOnes();
       degree += n;
     } else if (c.kind != Kind::Zero) {
-      blocks.push_back(Block{c, row, n, {}, {}, {}, {}, {}});
+      blocks.emplace_back(c, row);
       int split = c.kind == Kind::GenPower ? int(c.alpha.size()) : 0;
       pattern.push_back(
           {row, n, split != 0 || blocks.back().expanded(), split});
@@ -79,7 +67,8 @@ void ConeSystem::initialize(V &s, V &z) const {
       v[0] = 1;
       break;
     case Kind::PSDTriangle:
-      v = pack(D::Identity(c.order, c.order));
+      for (size_t j = 0; j < c.order; ++j)
+        v[j * (j + 1) / 2 + j] = 1;
       break;
     case Kind::Exponential:
       v << -1.051383945322714, .556409619469370, 1.258967884768947;
@@ -91,10 +80,15 @@ void ConeSystem::initialize(V &s, V &z) const {
   }
   z = s;
 }
-D ConeSystem::Block::scale(Eigen::Ref<const V> s, Eigen::Ref<const V> z,
-                           double mu, bool dual) {
-  if (!symmetric())
-    return barrier.scale(cone, s, z, mu, dual);
+void ConeSystem::Block::scale(Eigen::Ref<const V> s, Eigen::Ref<const V> z,
+                              double mu, bool dual, D &H) {
+  if (!symmetric()) {
+    if (cone.kind == Kind::GenPower)
+      barrier.power_scale(cone, z, mu, H);
+    else
+      H = barrier.scale(cone, s.head<3>(), z.head<3>(), mu, dual);
+    return;
+  }
   if (cone.kind == Kind::SecondOrder) {
     double a = std::sqrt(lorentz(s)), b = std::sqrt(lorentz(z));
     eta = std::sqrt(a / b);
@@ -115,54 +109,24 @@ D ConeSystem::Block::scale(Eigen::Ref<const V> s, Eigen::Ref<const V> z,
       // H = eta² (diag(0.5 / ||w||², I) + u*u' - v*v').
       // Pass the two vectors to KKT in the order of its auxiliary rows.
       double wsq = w.squaredNorm(), inv = 1 / wsq;
-      D vu(n, 2);
+      H.resize(n, 2);
+      auto &vu = H;
       vu(0, 0) = 0;
       vu(0, 1) = std::sqrt(wsq - .5 * inv);
       vu.col(0).tail(n - 1) = std::sqrt(2 * (2 + inv) / (2 * wsq - inv)) * tail;
       vu.col(1).tail(n - 1) = (2 * w[0] / vu(0, 1)) * tail;
-      return vu;
+      return;
     }
-    D H = 2 * w * w.transpose();
+    H.noalias() = 2 * w * w.transpose();
     H.diagonal().array() += 1;
     H(0, 0) -= 2;
-    return (a / b) * H;
+    H *= a / b;
+    return;
   }
-  // R' Z R = R^-1 S R^-T = diag(lambda).
-  int order = static_cast<int>(cone.order);
-  Eigen::LLT<D> chol(unpack(s, order));
-  if (chol.info() != Eigen::Success)
-    throw Failure{};
-  D L = chol.matrixL();
-  Eigen::SelfAdjointEigenSolver<D> eig(L.transpose() * unpack(z, order) * L);
-  if (eig.info() != Eigen::Success || eig.eigenvalues().minCoeff() <= 0)
-    throw Failure{};
-  lambda = eig.eigenvalues().cwiseSqrt();
-  V root = lambda.cwiseSqrt();
-  R = L * eig.eigenvectors() * root.cwiseInverse().asDiagonal();
-  Rinv = root.asDiagonal() * eig.eigenvectors().transpose() *
-         chol.matrixL().solve(D::Identity(order, order));
-  D G = R * R.transpose(), H(n, n);
-  int k = 0;
-  for (int j = 0; j < order; ++j)
-    for (int i = 0; i <= j; ++i) {
-      // Generate svec(G * E_ij * G) directly in packed column order.
-      // Avoid constructing an order-by-order temporary for every column.
-      int t = 0;
-      for (int b = 0; b < order; ++b)
-        for (int a = 0; a <= b; ++a) {
-          double entry = G(a, i) * G(b, j);
-          if (i != j)
-            entry = (entry + G(b, i) * G(a, j)) / std::sqrt(2.);
-          H(t++, k) = a == b ? entry : std::sqrt(2.) * entry;
-        }
-      ++k;
-    }
-  return H;
+  psd::scale(s, z, static_cast<int>(cone.order), R, Rinv, lambda, H);
 }
 V ConeSystem::Block::shift(Eigen::Ref<const V> z, Eigen::Ref<const V> ds,
                            Eigen::Ref<const V> dz, double target) const {
-  if (!symmetric())
-    return target * barrier.grad - barrier.correction(cone, z, ds, dz);
   if (cone.kind == Kind::SecondOrder) {
     // Apply W^-1 and W using the Lorentz scaling vector.
     auto mul = [&](Eigen::Ref<const V> x, double sign, double alpha) {
@@ -187,23 +151,17 @@ V ConeSystem::Block::shift(Eigen::Ref<const V> z, Eigen::Ref<const V> ds,
         eta * (y.tail(n - 1) + (dot / (1 + w[0])) * w.tail(n - 1));
     return out / lambda[0];
   }
-  int order = static_cast<int>(cone.order);
-  D a = Rinv * unpack(ds, order) * Rinv.transpose(),
-    b = R.transpose() * unpack(dz, order) * R;
-  D y = a * b + b * a;
-  y.diagonal().array() -= 2 * target;
-  for (int j = 0; j < order; ++j)
-    for (int i = 0; i < order; ++i)
-      y(i, j) /= lambda[i] + lambda[j];
-  return pack(R * y * R.transpose());
+  return psd::shift(ds, dz, static_cast<int>(cone.order), R, Rinv, lambda,
+                    target);
 }
 double ConeSystem::Block::limit(Eigen::Ref<const V> p, Eigen::Ref<const V> dp,
                                 bool dual, double step,
                                 double backtrack) const {
   if (!symmetric()) {
     for (int k = 0; k < 256 && step > 1e-15; ++k) {
-      if (n == 3 ? barrier.interior(cone, Eigen::Vector3d(p + step * dp), dual)
-                 : barrier.interior(cone, p + step * dp, dual))
+      if (cone.kind == Kind::GenPower
+              ? barrier.power_interior(cone, p + step * dp, dual)
+              : barrier.interior(cone, p.head<3>() + step * dp.head<3>(), dual))
         return step;
       step *= backtrack;
     }
@@ -220,20 +178,14 @@ double ConeSystem::Block::limit(Eigen::Ref<const V> p, Eigen::Ref<const V> dp,
       step = std::min(step, -p[0] / dp[0]);
     return step;
   }
-  int order = static_cast<int>(cone.order);
-  Eigen::GeneralizedSelfAdjointEigenSolver<D> eig(
-      unpack(dp, order), unpack(p, order), Eigen::EigenvaluesOnly);
-  if (eig.info() != Eigen::Success)
-    throw Failure{};
-  double minEig = eig.eigenvalues().minCoeff();
-  return minEig < 0 ? std::min(step, -1 / minEig) : step;
+  return psd::limit(p, dp, static_cast<int>(cone.order), step);
 }
 void ConeSystem::scale(Eigen::Ref<const V> s, Eigen::Ref<const V> z, V &h,
                        double mu) {
   size_t i = 0;
   for (auto &b : blocks) {
     D &H = values[i++];
-    H = b.scale(s.segment(b.row, b.n), z.segment(b.row, b.n), mu, dual);
+    b.scale(s.segment(b.row, b.n), z.segment(b.row, b.n), mu, dual, H);
     if (!H.allFinite())
       throw Failure{};
     if (b.cone.kind == Kind::GenPower) {
@@ -249,10 +201,24 @@ void ConeSystem::scale(Eigen::Ref<const V> s, Eigen::Ref<const V> z, V &h,
 void ConeSystem::correct(V &offset, Eigen::Ref<const V> z,
                          Eigen::Ref<const V> ds, Eigen::Ref<const V> dz,
                          double weight, double target) const {
-  for (const auto &b : blocks)
-    offset.segment(b.row, b.n) +=
-        b.shift(z.segment(b.row, b.n), ds.segment(b.row, b.n),
-                weight * dz.segment(b.row, b.n), target);
+  for (const auto &b : blocks) {
+    const int i = b.row;
+    if (b.cone.kind == Kind::GenPower) {
+      // Generalized power cones only use dual scaling.
+      offset.segment(i, b.n) += target * b.barrier.power_grad;
+    } else if (!b.symmetric()) {
+      offset.segment<3>(i) +=
+          target * b.barrier.grad -
+          b.barrier.correction(b.cone, z.segment<3>(i), ds.segment<3>(i),
+                               weight * dz.segment<3>(i));
+    } else {
+      auto p = z.segment(i, b.n), u = ds.segment(i, b.n),
+           v = dz.segment(i, b.n);
+      // Only the first corrector scales the affine dual direction.
+      offset.segment(i, b.n) += weight == 1 ? b.shift(p, u, v, target)
+                                            : b.shift(p, u, weight * v, target);
+    }
+  }
 }
 double ConeSystem::limit(Eigen::Ref<const V> s, Eigen::Ref<const V> z,
                          Eigen::Ref<const V> ds, Eigen::Ref<const V> dz,

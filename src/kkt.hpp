@@ -1,6 +1,7 @@
 #pragma once
 #include "clarabel.hpp"
 #include <algorithm>
+#include <array>
 #include <bitset>
 #include <cmath>
 #include <limits>
@@ -37,6 +38,12 @@ class KKT {
             "expanded KKT dimension exceeds sparse index range");
       size += block.rank();
     }
+    // Two interleaved right-hand sides share each workspace. Check
+    // both the element count and the byte count on 32-bit targets.
+    if (int64_t(size) > std::numeric_limits<Eigen::Index>::max() / 2 ||
+        size_t(size) >
+            std::numeric_limits<size_t>::max() / (2 * sizeof(double)))
+      throw std::length_error("KKT workspace exceeds addressable size");
     return size;
   }
   M K;
@@ -77,19 +84,58 @@ class KKT {
     }
   }
 
-  void substitute(V &y) const {
+  template <int Width>
+  using Panel = Eigen::Map<Eigen::Array<double, Width, Eigen::Dynamic>>;
+
+  // Interleave the constant and affine RHS. The two independent
+  // substitutions then take one pass through the sparse columns.
+  template <int Width> void substitute(Panel<Width> y) const {
+    const auto *l = value.data();
+    const auto *r = row.data();
+    const auto *col = colPtr.data();
     for (int j = 0; j < N; ++j) {
-      double v = y[j];
-      for (size_t p = colPtr[j]; p < colPtr[j + 1]; ++p)
-        y[row[p]] -= value[p] * v;
+      // Unit lower triangular substitution cannot revisit this entry.
+      // Save the scaled value while the unscaled copy is in registers.
+      const auto v = y.col(j).eval();
+      y.col(j) = v / D[j];
+      for (size_t p = col[j]; p < col[j + 1]; ++p)
+        y.col(r[p]) -= l[p] * v;
     }
-    y.array() /= D.array();
     for (int j = N - 1; j >= 0; --j) {
-      double v = y[j];
-      for (size_t p = colPtr[j]; p < colPtr[j + 1]; ++p)
-        v -= value[p] * y[row[p]];
-      y[j] = v;
+      auto v = y.col(j).eval();
+      for (size_t p = col[j]; p < col[j + 1]; ++p)
+        v -= l[p] * y.col(r[p]);
+      y.col(j) = v;
     }
+  }
+
+  template <int Width>
+  void computeResidual(Panel<Width> sol, Panel<Width> rhs,
+                       Panel<Width> res) const {
+    const auto *col = K.outerIndexPtr();
+    const auto *r = K.innerIndexPtr();
+    const auto *a = K.valuePtr();
+    if (pattern.empty()) {
+      // A polyhedral KKT matrix is exactly symmetric. Gather each row
+      // through the corresponding sorted CSC column to avoid scattering.
+      for (int j = 0; j < N; ++j) {
+        Eigen::Array<double, Width, 1> t;
+        t.setZero();
+        for (int p = col[j]; p < col[j + 1]; ++p)
+          t += a[p] * sol.col(r[p]);
+        res.col(j) = rhs.col(j) - t;
+      }
+      return;
+    }
+    // Cone Hessians can be asymmetric at machine precision. Retain the
+    // original column traversal and evaluate both products together.
+    res.setZero();
+    for (int j = 0; j < N; ++j) {
+      const auto v = sol.col(j).eval();
+      for (int p = col[j]; p < col[j + 1]; ++p)
+        res.col(r[p]) += a[p] * v;
+    }
+    res = rhs - res;
   }
 
 public:
@@ -97,8 +143,9 @@ public:
       const std::vector<KKTBlock> &blocks = {})
       : opt(cfg), n(P.cols()), original(n + A.rows()),
         N(extendedSize(original, blocks)), pattern(blocks), K(N, N), perm(N),
-        diag(N), reachPtr(size_t(N) + 1), colPtr(size_t(N) + 1), D(N), work(N),
-        x(N), residual(N), trial(N) {
+        diag(N), reachPtr(size_t(N) + 1), colPtr(size_t(N) + 1), D(N),
+        work(2 * Eigen::Index(N)), x(work.size()), residual(work.size()),
+        trial(work.size()) {
     // Assemble only the lower triangle. Include all diagonal slots so that
     // the sparsity pattern is independent of the numerical cone scaling.
     uint64_t count = uint64_t(N) + P.nonZeros() + 2 * uint64_t(A.nonZeros());
@@ -266,15 +313,23 @@ public:
     constexpr double retryShift = 1e-8;
     const bool retry = opt.static_regularization_enable &&
                        opt.dynamic_regularization_enable && reg < retryShift;
-    if (!factorNumeric(reg, retry))
-      factorNumeric(retryShift, false);
+    if (!factorNumeric(reg, retry)) {
+      // A dense cone Hessian can dwarf the nominal shift. Use a representable
+      // shift on the retry, before dynamic pivot replacements can hide a
+      // failed factorization. Leave the initial factor and QP retry unchanged.
+      const double floor = 16 * std::numeric_limits<double>::epsilon() * norm;
+      const double shift = !blocks.empty() && std::isfinite(floor)
+                               ? std::max(retryShift, floor)
+                               : retryShift;
+      factorNumeric(shift, false);
+    }
   }
 
 private:
   bool factorNumeric(double reg, bool retry) {
     next = colPtr;
     V &y = work;
-    y.setZero();
+    y.head(N).setZero();
     for (int k = 0; k < N; ++k) {
       for (int p = K.outerIndexPtr()[k]; p < diag[k]; ++p)
         y[K.innerIndexPtr()[p]] = K.valuePtr()[p];
@@ -321,55 +376,76 @@ public:
     solve(rhs, result);
     return result;
   }
-  void solve(const V &rhs, V &result) {
-    // Apply the permutation only at entry/exit. All substitutions and
-    // refinement residuals use the same permuted coordinates.
-    if (N == original) {
-      work = perm.inverse() * rhs;
-    } else {
-      for (int j = 0; j < N; ++j) {
-        int i = perm.indices()[j];
-        work[j] = i < original ? rhs[i] : 0;
-      }
+  void solve(const V &rhs, V &result) { solvePanel<1>({&rhs}, {&result}); }
+  void solvePair(const V &a, V &u, const V &b, V &v) {
+    solvePanel<2>({&a, &b}, {&u, &v});
+  }
+
+private:
+  template <int Width>
+  void solvePanel(std::array<const V *, Width> rhs,
+                  std::array<V *, Width> result) {
+    Panel<Width> base(work.data(), Width, N), sol(x.data(), Width, N),
+        res(residual.data(), Width, N), tmp(trial.data(), Width, N);
+    for (int j = 0; j < N; ++j) {
+      int i = perm.indices()[j];
+      for (int c = 0; c < Width; ++c)
+        sol(c, j) = base(c, j) = i < original ? (*rhs[c])[i] : 0;
     }
-    x = work;
-    substitute(x);
+    substitute<Width>(sol);
     if (opt.iterative_refinement_enable && opt.iterative_refinement_max_iter) {
-      residual.noalias() = K * x;
-      residual = work - residual;
-      double norm = residual.lpNorm<Eigen::Infinity>();
-      double tol =
-          opt.iterative_refinement_abstol +
-          opt.iterative_refinement_reltol * rhs.lpNorm<Eigen::Infinity>();
-      // Try one correction even for small residuals. The global RHS norm
-      // can mask a regularization error in a much smaller equation.
-      for (unsigned i = 0;
-           i < opt.iterative_refinement_max_iter && (i == 0 || norm > tol);
-           ++i) {
-        substitute(residual);
-        trial = x + residual;
-        residual.noalias() = K * trial;
-        residual = work - residual;
-        double candidate = residual.lpNorm<Eigen::Infinity>();
-        if (!residual.allFinite() || candidate >= norm)
+      computeResidual<Width>(sol, base, res);
+      std::array<double, Width> norm, tol;
+      for (int c = 0; c < Width; ++c) {
+        norm[c] = res.row(c).abs().maxCoeff();
+        tol[c] = opt.iterative_refinement_abstol +
+                 opt.iterative_refinement_reltol *
+                     rhs[c]->template lpNorm<Eigen::Infinity>();
+      }
+      // Try the first correction even below tolerance. Refine each RHS
+      // independently: a zero norm freezes an accepted or rejected result,
+      // since no subsequent candidate can be strictly smaller than zero.
+      for (unsigned i = 0; i < opt.iterative_refinement_max_iter; ++i) {
+        substitute<Width>(res);
+        tmp = sol + res;
+        computeResidual<Width>(tmp, base, res);
+        bool more = false;
+        std::array<bool, Width> accept{};
+        for (int c = 0; c < Width; ++c) {
+          double candidate = res.row(c).abs().maxCoeff();
+          accept[c] = candidate < norm[c] && res.row(c).isFinite().all();
+          if (!accept[c]) {
+            norm[c] = 0;
+            continue;
+          }
+
+          if (candidate > tol[c] &&
+              opt.iterative_refinement_stop_ratio * candidate <= norm[c]) {
+            more = true;
+            norm[c] = candidate;
+          } else
+            norm[c] = 0;
+        }
+        if (accept.front() && accept.back()) {
+          sol = tmp;
+        } else {
+          for (int c = 0; c < Width; ++c)
+            if (accept[c])
+              sol.row(c) = tmp.row(c);
+        }
+        if (!more)
           break;
-        x.swap(trial);
-        if (norm < opt.iterative_refinement_stop_ratio * candidate)
-          break;
-        norm = candidate;
       }
     }
-    if (!x.allFinite())
+    if (!sol.isFinite().all())
       throw Failure{};
-    if (N == original) {
-      result = perm * x;
-      return;
-    }
-    result.resize(original);
+    for (int c = 0; c < Width; ++c)
+      result[c]->resize(original);
     for (int j = 0; j < N; ++j) {
       int i = perm.indices()[j];
       if (i < original)
-        result[i] = x[j];
+        for (int c = 0; c < Width; ++c)
+          (*result[c])[i] = sol(c, j);
     }
   }
 };

@@ -21,6 +21,24 @@ struct Step {
   V x, z, s;
   double tau, kappa, alpha;
 };
+// Both products are needed at the same iterate. Walk each CSC column
+// once, retaining the accumulation order of the two separate products.
+void constraintProducts(const M &a, const V &x, const V &z, V &ax, V &atz) {
+  ax.setZero();
+  const int *cols = a.outerIndexPtr(), *rows = a.innerIndexPtr();
+  const double *values = a.valuePtr();
+  for (int j = 0; j < a.cols(); ++j) {
+    double dot = 0;
+    const double xj = x[j];
+    for (int k = cols[j]; k < cols[j + 1]; ++k) {
+      const double v = values[k];
+      const int i = rows[k];
+      ax[i] += v * xj;
+      dot += v * z[i];
+    }
+    atz[j] = dot;
+  }
+}
 } // namespace
 template <>
 DefaultSolver<double>::DefaultSolver(
@@ -40,6 +58,7 @@ DefaultSolver<double>::DefaultSolver(
     throw std::invalid_argument("QP dimensions");
   if (q.size() > std::numeric_limits<int>::max() - b.size())
     throw std::invalid_argument("KKT dimension exceeds sparse index range");
+  inequality.reserve(b.size());
   for (const auto &cone : cones) {
     validate_cone(cone);
     if (cone.dim && cone.kind != ConeKind::Zero &&
@@ -177,13 +196,6 @@ template <> void DefaultSolver<double>::solve() {
   int degree = 1;
   if (conic)
     cones.setup(cone_specs, B, f, sc.e, h, degree);
-  else {
-    for (int i = 0; i < m; ++i)
-      if (inequality[i]) {
-        h[i] = 1;
-        ++degree;
-      }
-  }
   constant << -g, f;
   KKT kkt(H, B, o, I, cones.pattern);
   x.setZero();
@@ -191,17 +203,22 @@ template <> void DefaultSolver<double>::solve() {
   z.setZero();
   const double normb = m ? b.lpNorm<Eigen::Infinity>() : 0,
                normq = q.lpNorm<Eigen::Infinity>();
-  // Consecutive nonnegative constraints can be processed as vectors.
+  // Read whole runs from the cone list, including adjacent linear blocks.
   std::vector<std::pair<int, int>> ranges;
-  for (int i = 0; i < m;) {
-    if (!inequality[i]) {
-      ++i;
-      continue;
+  int row = 0;
+  for (const auto &cone : cone_specs) {
+    const int count = static_cast<int>(cone.dim);
+    if (count && cone.kind == ConeKind::Nonnegative) {
+      if (!ranges.empty() && ranges.back().first + ranges.back().second == row)
+        ranges.back().second += count;
+      else
+        ranges.emplace_back(row, count);
+      if (!conic) {
+        h.segment(row, count).setOnes();
+        degree += count;
+      }
     }
-    int first = i++;
-    while (i < m && inequality[i])
-      ++i;
-    ranges.emplace_back(first, i - first);
+    row += count;
   }
   double objectiveScale = 1;
   I.sigma = 1;
@@ -227,19 +244,17 @@ template <> void DefaultSolver<double>::solve() {
       V init = kkt.solve(constant);
       X = init.head(n);
       Z = init.tail(m);
-      S = -Z;
+      S.setZero();
       double shiftS = 0, shiftZ = 0;
-      for (int i = 0; i < m; ++i)
-        if (inequality[i]) {
-          shiftS = std::max(shiftS, 1 - S[i]);
-          shiftZ = std::max(shiftZ, 1 - Z[i]);
-        }
-      for (int i = 0; i < m; ++i)
-        if (inequality[i]) {
-          S[i] += shiftS;
-          Z[i] += shiftZ;
-        } else
-          S[i] = 0;
+      for (auto [i, count] : ranges) {
+        const auto part = Z.segment(i, count);
+        shiftS = std::max(shiftS, 1 + part.maxCoeff());
+        shiftZ = std::max(shiftZ, 1 - part.minCoeff());
+      }
+      for (auto [i, count] : ranges) {
+        S.segment(i, count).array() = shiftS - Z.segment(i, count).array();
+        Z.segment(i, count).array() += shiftZ;
+      }
     }
     // Keep heap allocations out of the polyhedral iteration. Reuse the
     // residual vectors after the original-unit termination tests.
@@ -255,9 +270,8 @@ template <> void DefaultSolver<double>::solve() {
       s = S.cwiseQuotient(sc.e) / tau;
       z = sc.e.cwiseProduct(Z) / (tau * sc.cost);
       px.noalias() = P * x;
-      ax.noalias() = A * x;
+      constraintProducts(A, x, z, ax, atz);
       ax += s;
-      atz.noalias() = A.transpose() * z;
       double quad = .5 * x.dot(px), qx = q.dot(x), bz = b.dot(z);
       I.cost_primal = quad + qx;
       I.cost_dual = -quad - bz;
@@ -330,15 +344,17 @@ template <> void DefaultSolver<double>::solve() {
       if (conic)
         cones.scale(S, Z, h, I.mu);
       kkt.factor(h, cones.values);
-      kkt.solve(constant, w);
-      auto wx = w.head(n), wz = w.tail(m);
       V &HX = px;
       V &rz = ax;
       HX.noalias() = H * X;
-      atz.noalias() = B.transpose() * Z;
+      constraintProducts(B, X, Z, rz, atz);
       rx = -HX - atz - tau * g;
-      rz.noalias() = B * X;
       rz = rz + S - tau * f;
+      // The affine RHS is known before the homogeneous scalar step.
+      // Solve it alongside the constant RHS in one traversal of L.
+      rhs << rx, S - rz;
+      kkt.solvePair(constant, w, rhs, v);
+      auto wx = w.head(n), wz = w.tail(m);
       double rt = g.dot(X) + f.dot(Z) + kappa + X.dot(HX) / tau;
       double mu = I.mu;
       // Eliminate the homogeneous scalar via the Schur complement.
@@ -362,9 +378,9 @@ template <> void DefaultSolver<double>::solve() {
                 Z.segment(i, count).array();
           if (conic)
             cones.correct(offset, Z, pred->s, pred->z, weight, sigma * mu);
+          rhs << (1 - sigma) * rx, offset - (1 - sigma) * rz;
+          kkt.solve(rhs, v);
         }
-        rhs << (1 - sigma) * rx, offset - (1 - sigma) * rz;
-        kkt.solve(rhs, v);
         d.tau = ((1 - sigma) * rt - tk / tau + g.dot(v.head(n)) +
                  f.dot(v.tail(m)) + 2 * HX.dot(v.head(n)) / tau) /
                 den;
@@ -375,7 +391,9 @@ template <> void DefaultSolver<double>::solve() {
         if (conic) {
           // The primal Newton equation gives the same slack step without
           // subtracting nearly equal terms in H*dz near a cone boundary.
-          V ds = d.tau * f - (1 - sigma) * rz - B * d.x;
+          auto ds = rhs.tail(m);
+          ds.noalias() = B * d.x;
+          ds = d.tau * f - (1 - sigma) * rz - ds;
           for (const auto &block : cones.blocks)
             d.s.segment(block.row, block.n) = ds.segment(block.row, block.n);
         }
@@ -383,17 +401,22 @@ template <> void DefaultSolver<double>::solve() {
             !d.s.allFinite() || !d.z.allFinite())
           throw Failure{};
         d.alpha = 1;
-        auto limit = [&](double val, double delta) {
-          if (delta < 0)
-            d.alpha = std::min(d.alpha, -val / delta);
+        if (d.tau < -tau)
+          d.alpha = -tau / d.tau;
+        if (d.kappa < -kappa)
+          d.alpha = std::min(d.alpha, -kappa / d.kappa);
+        // For each strictly positive entry v the largest step in [0,1]
+        // is v / max(v, -dv). This form vectorizes without dividing by
+        // zero or forming an unbounded ratio for nonlimiting entries.
+        auto limit = [&](const V &v, const V &dv, int i, int count) {
+          const auto part = v.segment(i, count);
+          const auto denom = part.cwiseMax(-dv.segment(i, count));
+          d.alpha = std::min(d.alpha, part.cwiseQuotient(denom).minCoeff());
         };
-        limit(tau, d.tau);
-        limit(kappa, d.kappa);
-        for (auto [first, count] : ranges)
-          for (int i = first; i < first + count; ++i) {
-            limit(S[i], d.s[i]);
-            limit(Z[i], d.z[i]);
-          }
+        for (auto [i, count] : ranges) {
+          limit(S, d.s, i, count);
+          limit(Z, d.z, i, count);
+        }
         if (conic)
           d.alpha =
               cones.limit(S, Z, d.s, d.z, d.alpha, o.linesearch_backtrack_step);

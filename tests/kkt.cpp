@@ -1,0 +1,63 @@
+#include "../src/kkt.hpp"
+#include <stdexcept>
+
+using namespace clarabel;
+using namespace clarabel::detail;
+
+namespace {
+// Compare the paired constant and predictor directions against two separate
+// solves. A large static shift makes the refinement stopping points differ.
+void checkPair(int n, unsigned refinements, bool expanded) {
+  M P(n, n), A(n, n);
+  P.setIdentity();
+  A.setIdentity();
+  for (int j = 0; j < n - 1; ++j)
+    A.insert(j + 1, j) = -.5;
+  A.makeCompressed();
+  DefaultSettings<> settings;
+  settings.static_regularization_constant = 1e-3;
+  settings.iterative_refinement_max_iter = refinements;
+  DefaultInfo<> info;
+  std::vector<KKTBlock> pattern;
+  std::vector<Eigen::MatrixXd> updates;
+  if (expanded) {
+    pattern.push_back({0, n, true, 0});
+    updates.emplace_back(Eigen::MatrixXd::Zero(n, 2));
+    updates[0](0, 1) = .5;
+  }
+  KKT kkt(P, A, settings, info, pattern);
+  kkt.factor(V::Ones(n), updates);
+  const V b = V::LinSpaced(2 * n, -3., 1.);
+  const V single = kkt.solve(b);
+  for (double scale : {0., 1e-12, 1., 1e8}) {
+    V a = V::Constant(2 * n, scale);
+    const V other = kkt.solve(a);
+    V u, v;
+    for (bool swap : {false, true}) {
+      if (swap)
+        kkt.solvePair(b, v, a, u);
+      else
+        kkt.solvePair(a, u, b, v);
+      if (!((u - other).norm() <= 1e-13 * other.norm() &&
+            (v - single).norm() <= 1e-13 * single.norm()))
+        throw std::runtime_error("paired solve changed an independent direction");
+    }
+  }
+  if (refinements >= 5) {
+    const V x = single.head(n), z = single.tail(n);
+    V residual(2 * n);
+    residual << x + A.transpose() * z, A * x - z;
+    if (expanded)
+      residual[n] -= .25 * z[0];
+    if (!((residual - b).norm() <= 1e-11 * b.norm()))
+      throw std::runtime_error("unregularized system residual too large");
+  }
+}
+} // namespace
+
+int main() {
+  for (int n : {5, 47})
+    for (unsigned steps : {0, 1, 5})
+      for (bool expanded : {false, true})
+        checkPair(n, steps, expanded);
+}

@@ -156,7 +156,11 @@ to 5 and `min_terminate_step_length` to 1e-4. When both regularization
 modes are enabled and the shift is below 1e-8, the first factorization
 caps each inequality shift at 1% of its slack-to-multiplier ratio. This
 keeps the shift small as constraints become active. A nonfinite or
-wrong-sign pivot triggers one retry with a full shift of 1e-8.
+wrong-sign pivot triggers one retry with a full shift of 1e-8. For
+nonpolyhedral problems the retry uses the larger of 1e-8 and 16 times
+machine epsilon times the largest absolute KKT diagonal. This keeps
+the shift representable near cone boundaries. Iterative refinement
+still uses the original unshifted matrix.
 When refinement is enabled, the solver tries one correction even if the initial residual is
 small, subject to the iteration limit. Termination checks complementarity
 as well as the objective gap. Infeasibility certificates must pass residual
@@ -175,9 +179,19 @@ Windows, especially for Win32. Linux and Windows run the
 checks 15 independent objective bounds and the original QBEACONF and BOYD2
 inputs against converged reference solutions. For BOYD2, the reference
 normalizes the equality rows to avoid hitting its iteration limit.
-The same jobs run 276 additional conic problems, including large
+The same jobs run 312 additional conic problems, including large
 second-order and generalized power cones, and report timings by cone family.
 The full 138-problem comparison is available through a manual workflow run.
 Windows and Linux jobs also publish repeated timing measurements against
 single-threaded Rust QDLDL. Both 32-bit and 64-bit C++ programs run as
 separate processes alongside the official 64-bit Python wheel.
+
+The [native performance comparison](benchmarks/README.md#comparing-two-native-builds)
+also measures changes against the base of each solver PR on the same
+runner. The constant and predictor right-hand sides share a traversal
+of the sparse factors, with independent refinement decisions for each.
+This uses four extra doubles per expanded KKT row. Exponential and power
+cones reuse fixed-size workspaces. For PSD blocks the solver uses
+specialized kernels at orders one through three. It first tests a
+conservatively shifted trial matrix by Cholesky factorization and falls
+back to the generalized eigenvalue calculation near a step boundary.

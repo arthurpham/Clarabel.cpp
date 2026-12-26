@@ -1,5 +1,6 @@
 // Fixtures adapted from Clarabel.rs tests/basic_{socp,expcone,powcone,
 // genpowcone,sdp} and mixed_conic. Oxford Control Group, Apache-2.0.
+#include "../src/asymmetric.hpp"
 #include <clarabel.hpp>
 #include <iostream>
 using namespace clarabel;
@@ -36,8 +37,35 @@ V check(const char *name, const D &P, const V &q, const D &A, const V &b,
   }
   return r.x;
 }
+// The fast arithmetic/harmonic bounds must preserve strict membership
+// on both sides of the boundary, including when the bounds coincide.
+void powerInterior() {
+  detail::Barrier barrier;
+  for (double a : {.05, .4, .5, .99}) {
+    PowerConeT<> cone(a);
+    for (bool dual : {false, true})
+      for (double scale : {1e-151, 1., 1e151})
+        for (double ratio : {.25, 1., 3.}) {
+          const double x = ratio * scale, y = scale;
+          const double boundary = scale * std::pow(ratio, a);
+          const double delta = scale == 1. ? 1e-13 : 1e-10;
+          for (double factor : {.01, 1. - delta, 1. + delta, 5.}) {
+            for (double sign : {-1., 1.}) {
+              Eigen::Vector3d point(dual ? a * x : x, dual ? (1 - a) * y : y,
+                                    sign * factor * boundary);
+              if (barrier.interior(cone, point, dual) != (factor < 1.)) {
+                std::cerr << "Power cone interior mismatch at "
+                          << point.transpose() << " dual " << dual << "\n";
+                ++failures;
+              }
+            }
+          }
+        }
+  }
+}
 } // namespace
 int main() {
+  powerInterior();
   D I = D::Identity(3, 3), O = D::Zero(3, 3);
   D P(3, 3), A(9, 3);
   P << 1.4652521089139698, .6137176286085666, -1.1527861771130112,
@@ -80,6 +108,35 @@ int main() {
         {GenPowerConeT<>({.6, .4}, 1), GenPowerConeT<>({.1, .9}, 1),
          ZeroConeT<>(2)},
         Status::Solved, -1.8458, 1e-3);
+  // Independent active exponential and power boundaries in one solve.
+  // The exponential slacks (a,1,x) require x >= exp(a). A power
+  // slack (x,x,r) requires x >= |r| regardless of the exponent.
+  {
+    constexpr int count = 24;
+    Cones cones;
+    D lhs = D::Zero(3 * count, count);
+    V rhs = V::Zero(3 * count), expected(count);
+    for (int i = 0; i < count; ++i) {
+      double a = (i - 12.) / 8;
+      if (i % 2 == 0) {
+        lhs(3 * i + 2, i) = -1;
+        rhs[3 * i] = a;
+        rhs[3 * i + 1] = 1;
+        expected[i] = std::exp(a);
+        cones.emplace_back(ExponentialConeT<>());
+      } else {
+        lhs(3 * i, i) = lhs(3 * i + 1, i) = -1;
+        rhs[3 * i + 2] = a;
+        expected[i] = std::abs(a);
+        cones.emplace_back(PowerConeT<>(double(i) / count));
+      }
+    }
+    auto result = check("alternating cone boundaries", D::Zero(count, count),
+                        V::Ones(count), lhs, rhs, cones, Status::Solved,
+                        expected.sum());
+    if ((result - expected).lpNorm<Eigen::Infinity>() > 1e-6)
+      ++failures;
+  }
   b.resize(6);
   b << -3, 1, 4, 1, 2, 5;
   x = check("SDP", J, V::Zero(6), J, b,
@@ -99,6 +156,41 @@ int main() {
   check("SDP infeasible", J, V::Zero(6), A, b,
         {PSDTriangleConeT<>(3), PSDTriangleConeT<>(3)},
         Status::PrimalInfeasible);
+  // For a unit vector v, xI - vv' and xI + vv' are both PSD iff x >= 1.
+  // The first block reaches the boundary while the second stays interior.
+  // Exercise scalar, fixed-size and dynamic kernels with dense off-diagonals.
+  for (int order = 1; order <= 5; ++order) {
+    const int m = order * (order + 1) / 2;
+    A = D::Zero(2 * m, 1);
+    b.resize(2 * m);
+    int k = 0;
+    for (int j = 0; j < order; ++j)
+      for (int i = 0; i <= j; ++i, ++k) {
+        if (i == j)
+          A(k, 0) = A(k + m, 0) = -1;
+        b[k + m] = (i == j ? 1. : std::sqrt(2.)) / order;
+        b[k] = -b[k + m];
+      }
+    check("PSD boundary", D::Zero(1, 1), V::Ones(1), A, b,
+          {PSDTriangleConeT<>(order), PSDTriangleConeT<>(order)},
+          Status::Solved, 1.);
+  }
+  // xI + (11' - I) has eigenvalues x+5 and x-1 (multiplicity 5).
+  // The optimal slack is rank one. Near the boundary the Hessian can
+  // become large enough for a fixed absolute KKT shift to round away.
+  A = D::Zero(21, 1);
+  const double root2 = std::sqrt(2.);
+  for (double off : {root2, std::nextafter(root2, 0.),
+                     std::nextafter(root2, 2.)}) {
+    b = V::Constant(21, off);
+    for (int i = 0; i < 6; ++i) {
+      const int diagonal = i * (i + 1) / 2 + i;
+      A(diagonal, 0) = -1;
+      b[diagonal] = 0;
+    }
+    check("PSD repeated eigenvalues", D::Zero(1, 1), V::Ones(1), A, b,
+          {PSDTriangleConeT<>(6)}, Status::Solved, off / root2, 1e-8);
+  }
   A.resize(15, 3);
   A << I, I, I, I, I;
   for (double threshold : {.1, .999}) {

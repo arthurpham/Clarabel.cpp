@@ -117,17 +117,20 @@ python benchmarks/maros.py build/benchmark_driver ../maros-data/data --cases BOY
 ## Conic benchmarks
 
 Run `python benchmarks/conic.py build/reference_driver --output conic.csv`
-to compare 36 analytic optima and 240 seeded strictly feasible problems
+to compare 36 analytic optima and 276 seeded strictly feasible problems
 against single-threaded Rust QDLDL. The reference driver is built with
 `CLARABEL_REFERENCE_TESTS=ON`. On Visual Studio use
 `build/Release/reference_driver.exe`. Every native solve must reach
 the requested tolerance. For the analytic cases the driver also checks
-the known objective and measures setup plus solve time with a warmup and
-seven repetitions. The CSV records all status differences. When Rust
-reports Solved, each pair must match the QP cost and residual thresholds.
+the known objective. It times these cases and 36 additional problems
+with shared decision variables and 1, 4, 12 or 24 blocks of different
+exponential, power or PSD constraints. Timings include setup and solve
+with one warmup and seven paired repetitions. The CSV records all status
+differences. When Rust reports Solved, each pair must match the QP
+cost and residual thresholds.
 The timing summaries only use strict matches.
 
-For all 240 generated problems the script independently checks both
+For all 276 generated problems the script independently checks both
 cone vectors and recomputes primal and dual residuals from the input.
 It also computes a dual bound by minimizing the Lagrangian with a dense
 solve, and checks the scaled objective gap against 1e-6. The Rust 0.11.1
@@ -135,3 +138,31 @@ generalized-power solver can panic on a positive-margin assertion. The
 script records this specific failure as `ReferencePanic` and prints the
 problem name. That row cannot count as a strict match or enter timing
 ratios. All native checks still apply, and other exceptions fail the job.
+
+## Comparing two native builds
+
+The **Compare native builds** workflow checks out the base and candidate
+on the same runner and builds both with the same compiler and target.
+It runs on solver-related pull requests and accepts a base revision when
+launched manually. Both revisions need the streaming drivers introduced
+by PR 2. For a local comparison, configure both checkouts in Release mode
+with `CLARABEL_REFERENCE_TESTS=ON` and build `benchmark_driver` and
+`reference_driver`. Pass the two directories containing the executables.
+
+```sh
+python benchmarks/compare_builds.py ../baseline/build build ../maros-data/data
+```
+
+The comparison uses 13 public QPs and all 36 analytic cone problems.
+Persistent processes construct fresh solvers each time. Two warmup pairs
+are discarded. The next 12 pairs alternate execution order. Every solve
+must return Solved with both normalized residuals at most 1e-8. Objectives
+must agree with the base within the same 1e-6 scaled threshold as the
+reference suite. For cones the script also checks both objectives and x
+against the known optimum. The CSV includes iteration counts, the largest
+residual and the maximum scaled objective change for each problem.
+
+The reported ratios divide the median candidate time by the median base
+time. A value below one indicates improvement. Short solves and shared
+hardware can make differences of a few percent noisy. The separate
+**Compare with official Clarabel** workflow measures C++ against Rust.
