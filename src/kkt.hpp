@@ -40,7 +40,7 @@ class KKT {
     }
     // Two interleaved right-hand sides share each workspace. Check
     // both the element count and the byte count on 32-bit targets.
-    if (size > std::numeric_limits<Eigen::Index>::max() / 2 ||
+    if (int64_t(size) > std::numeric_limits<Eigen::Index>::max() / 2 ||
         size_t(size) >
             std::numeric_limits<size_t>::max() / (2 * sizeof(double)))
       throw std::length_error("KKT workspace exceeds addressable size");
@@ -314,16 +314,14 @@ public:
     const bool retry = opt.static_regularization_enable &&
                        opt.dynamic_regularization_enable && reg < retryShift;
     if (!factorNumeric(reg, retry)) {
-      try {
-        factorNumeric(retryShift, false);
-      } catch (const Failure &) {
-        // A nearly singular cone Hessian can dwarf the nominal retry.
-        // Recover only if that retry failed and the rounding scale is larger.
-        const double floor = 16 * std::numeric_limits<double>::epsilon() * norm;
-        if (blocks.empty() || !(floor > retryShift) || !std::isfinite(floor))
-          throw;
-        factorNumeric(floor, false);
-      }
+      // A dense cone Hessian can dwarf the nominal shift. Use a representable
+      // shift on the retry, before dynamic pivot replacements can hide a
+      // failed factorization. Leave the initial factor and QP retry unchanged.
+      const double floor = 16 * std::numeric_limits<double>::epsilon() * norm;
+      const double shift = !blocks.empty() && std::isfinite(floor)
+                               ? std::max(retryShift, floor)
+                               : retryShift;
+      factorNumeric(shift, false);
     }
   }
 

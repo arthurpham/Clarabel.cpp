@@ -408,14 +408,14 @@ template <> void DefaultSolver<double>::solve() {
         // For each strictly positive entry v the largest step in [0,1]
         // is v / max(v, -dv). This form vectorizes without dividing by
         // zero or forming an unbounded ratio for nonlimiting entries.
+        auto limit = [&](const V &v, const V &dv, int i, int count) {
+          const auto part = v.segment(i, count);
+          const auto denom = part.cwiseMax(-dv.segment(i, count));
+          d.alpha = std::min(d.alpha, part.cwiseQuotient(denom).minCoeff());
+        };
         for (auto [i, count] : ranges) {
-          auto limit = [&](const V &v, const V &dv) {
-            const auto part = v.segment(i, count);
-            const auto denom = part.cwiseMax(-dv.segment(i, count));
-            d.alpha = std::min(d.alpha, part.cwiseQuotient(denom).minCoeff());
-          };
-          limit(S, d.s);
-          limit(Z, d.z);
+          limit(S, d.s, i, count);
+          limit(Z, d.z, i, count);
         }
         if (conic)
           d.alpha =

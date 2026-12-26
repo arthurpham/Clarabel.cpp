@@ -151,14 +151,18 @@ int main() {
   // The optimal slack is rank one. Near the boundary the Hessian can
   // become large enough for a fixed absolute KKT shift to round away.
   A = D::Zero(21, 1);
-  b = V::Constant(21, std::sqrt(2.));
-  for (int i = 0; i < 6; ++i) {
-    const int diagonal = i * (i + 1) / 2 + i;
-    A(diagonal, 0) = -1;
-    b[diagonal] = 0;
+  const double root2 = std::sqrt(2.);
+  for (double off : {root2, std::nextafter(root2, 0.),
+                     std::nextafter(root2, 2.)}) {
+    b = V::Constant(21, off);
+    for (int i = 0; i < 6; ++i) {
+      const int diagonal = i * (i + 1) / 2 + i;
+      A(diagonal, 0) = -1;
+      b[diagonal] = 0;
+    }
+    check("PSD repeated eigenvalues", D::Zero(1, 1), V::Ones(1), A, b,
+          {PSDTriangleConeT<>(6)}, Status::Solved, off / root2, 1e-8);
   }
-  check("PSD repeated eigenvalues", D::Zero(1, 1), V::Ones(1), A, b,
-        {PSDTriangleConeT<>(6)}, Status::Solved, 1., 1e-8);
   A.resize(15, 3);
   A << I, I, I, I, I;
   for (double threshold : {.1, .999}) {
