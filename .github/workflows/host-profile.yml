@@ -9,46 +9,13 @@ env:
   OPENBLAS_NUM_THREADS: 1
   PYTHONUTF8: '1'
 jobs:
-  build:
-    runs-on: windows-2022
-    timeout-minutes: 18
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: 51997022130
-          name: solvers
-          path: bin
-      - name: Build the Release library for 32-bit Windows
-        shell: bash
-        run: |
-          python -m pip install cmeel-eigen==3.4.1
-          prefix=$(python -c 'import sysconfig, pathlib; print((pathlib.Path(sysconfig.get_path("purelib")) / "cmeel.prefix").as_posix())')
-          cmake -S . -B build -A Win32 -DCMAKE_PREFIX_PATH="$prefix" -DCLARABEL_EXPECTED_BITS=32 -DCLARABEL_REFERENCE_TESTS=ON
-          cmake --build build --config Release --parallel 3 --target benchmark_driver reference_driver qp_tests
-          build/Release/qp_tests.exe
-          mv bin/benchmark_driver.exe bin/baseline.exe
-          cp build/Release/{benchmark_driver,reference_driver}.exe bin/
-          cp benchmarks/paired20.py bin/
-      - uses: actions/upload-artifact@v4
-        with:
-          name: solvers
-          path: bin/
-          retention-days: 7
   measure:
-    needs: build
     runs-on: windows-2022
     strategy:
       fail-fast: false
       matrix:
-        sample: [1, 2, 3, 4, 5, 6, 7, 8]
-        size: [large, standard]
+        sample: [1,2,3,4,5,6,7,8,9,10,11,12]
+        size: [standard]
     timeout-minutes: 55
     steps:
       - name: Identify CPU before installing or running
@@ -60,6 +27,8 @@ jobs:
         if: env.TARGET == 'true'
         with:
           name: solvers
+          github-token: ${{ github.token }}
+          run-id: 51999870553
       - uses: actions/setup-python@v5
         if: env.TARGET == 'true'
         with:
