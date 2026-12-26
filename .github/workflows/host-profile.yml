@@ -1,20 +1,56 @@
-name: Verify paired medians • Verify 138 QPs and 318 cones on EPYC 9V74 with MSVC Win32 and native Clarabel.rs
+name: Collect Win32 phase timings from 9V74 with MSVC Win32 and native Clarabel.rs
 on:
   push:
     branches: [perf/win32-full-profile]
 permissions:
   contents: read
-  actions: read
 env:
   OPENBLAS_NUM_THREADS: 1
   PYTHONUTF8: '1'
 jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: qpsolvers/maros_meszaros_qpbenchmark
+          ref: afa738d9a66aca7f5ae223034c72f2e9c6866aff
+          path: maros-data
+          sparse-checkout: data
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Profile MSVC sparse solves
+        run: |
+          mkdir -p bin/data
+          python -m pip install cmeel-eigen==3.4.1 clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
+          prefix=$(python -c 'import sysconfig, pathlib; print((pathlib.Path(sysconfig.get_path("purelib")) / "cmeel.prefix").as_posix())')
+          python benchmarks/phase_probe.py
+          cmake -S . -B build -A Win32 -DCMAKE_PREFIX_PATH="$prefix" -DCLARABEL_EXPECTED_BITS=32 -DCLARABEL_REFERENCE_TESTS=ON
+          cmake --build build --config Release --parallel 3 --target benchmark_driver
+          cp build/Release/benchmark_driver.exe bin/
+          cp benchmarks/*.py bin/
+          cp maros-data/data/*.mat bin/data/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: solvers
+          path: bin/
+          retention-days: 1
   measure:
+    needs: build
     runs-on: windows-2022
     strategy:
       fail-fast: false
       matrix:
-        sample: [15, 16, 17, 18, 19, 20, 21, 22]
+        sample: [1, 2, 3, 4, 5, 6, 7, 8]
     timeout-minutes: 55
     steps:
       - name: Identify CPU before installing or running
@@ -26,8 +62,6 @@ jobs:
         if: env.TARGET == 'true'
         with:
           name: solvers
-          github-token: ${{ github.token }}
-          run-id: 51994004449
       - uses: actions/setup-python@v5
         if: env.TARGET == 'true'
         with:
@@ -35,34 +69,6 @@ jobs:
       - name: Install comparison tools
         if: env.TARGET == 'true'
         run: python -m pip install clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
-      - name: Native Win32 paired benchmarks
+      - name: Profile remaining cases
         if: env.TARGET == 'true'
-        run: |
-          python native32.py official.exe benchmark_driver.exe reference_driver.exe data timings.csv --compiler MSVC
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          Get-Content timings.csv
-      - name: Compare native Win32 cones
-        if: always() && env.TARGET == 'true'
-        run: python fullcone.py
-      - name: Check independent QP bounds
-        if: always() && env.TARGET == 'true'
-        run: |
-          python optimality.py benchmark_driver.exe data --output bounds.csv
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          Get-Content bounds.csv
-          python singular.py reference_driver.exe --output singular.csv
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          python scaling.py benchmark_driver.exe data
-      - name: Compare all QPs
-        if: always() && env.TARGET == 'true'
-        run: |
-          python fullqp.py standard
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          Move-Item extended.csv standard.csv
-          python fullqp.py large
-      - uses: actions/upload-artifact@v4
-        if: always() && env.TARGET == 'true'
-        with:
-          name: timings-${{ matrix.sample }}
-          path: '*.csv'
-          retention-days: 30
+        run: python phase_probe.py ./benchmark_driver.exe data
