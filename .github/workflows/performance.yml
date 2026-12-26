@@ -83,8 +83,24 @@ jobs:
           dir=build
           if [[ "$RUNNER_OS" == Windows ]]; then dir=build/Release; fi
           python benchmarks/compare_builds.py "baseline/$dir" "$dir" maros-data/data
+      - name: Identify the Win32 processor
+        if: matrix.toolchain == 'Win32-MSVC'
+        shell: pwsh
+        run: Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores
+      - name: Compare both Win32 MSVC builds with the 32-bit Rust solver
+        if: matrix.toolchain == 'Win32-MSVC'
+        run: |
+          target=i686-pc-windows-msvc
+          rustup target add "$target"
+          cargo build --manifest-path benchmarks/rust32/Cargo.toml --target-dir build-rust \
+            --release --target "$target"
+          python benchmarks/compare_qp32.py baseline/build/Release/benchmark_driver.exe \
+            build/Release/benchmark_driver.exe "build-rust/$target/release/clarabel-reference32.exe" \
+            maros-data/data
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: paired-${{ matrix.toolchain }}
-          path: comparison.csv
+          path: |
+            comparison.csv
+            qp32.csv

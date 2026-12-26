@@ -150,22 +150,33 @@ class KKT {
   }
 
   template <int Width>
-  void computeResidual(Panel<Width> sol, Panel<Width> rhs,
-                       Panel<Width> res) const {
+  Eigen::Array<double, Width, 1>
+  computeResidual(Panel<Width> sol, Panel<Width> rhs, Panel<Width> res) const {
     const auto *col = K.outerIndexPtr();
     const auto *r = K.innerIndexPtr();
     const auto *a = K.valuePtr();
     if (!hasDenseBlocks) {
       // In polyhedral and expanded KKT matrices both triangles are
       // identical. Gather each row from its sorted CSC column.
+      Eigen::Array<double, Width, 1> norm;
+      norm.setZero();
       for (int j = 0; j < N; ++j) {
         Eigen::Array<double, Width, 1> t;
         t.setZero();
-        for (int p = col[j]; p < col[j + 1]; ++p)
+        // Each column contains its diagonal, including explicit zeros.
+        int p = col[j];
+        const int end = col[j + 1];
+        do {
           t += a[p] * sol.col(r[p]);
+        } while (++p < end);
         res.col(j) = rhs.col(j) - t;
+        // For paired directions reduce both residuals in registers.
+        if constexpr (Width == 2)
+          norm = norm.max(res.col(j).abs());
       }
-      return;
+      if constexpr (Width == 2)
+        return norm;
+      return residualNorm<Width>(res);
     }
     // Cone Hessians can be asymmetric at machine precision. Retain the
     // original column traversal and evaluate both products together.
@@ -176,6 +187,7 @@ class KKT {
         res.col(r[p]) += a[p] * v;
     }
     res = rhs - res;
+    return residualNorm<Width>(res);
   }
 
 public:
@@ -371,12 +383,23 @@ public:
 private:
   bool factorNumeric(double reg, bool retry, bool localFloor = false) {
     next = colPtr;
-    V &y = work;
-    y.head(N).setZero();
+    work.head(N).setZero();
+    // Cache the sparse buffers across the numeric sweep. In particular
+    // writes to the insertion offsets must not force reloads of the
+    // read-only row and reach tables on each dependency.
+    double *const y = work.data();
+    const int *const outer = K.outerIndexPtr(), *const inner = K.innerIndexPtr();
+    const double *const a = K.valuePtr();
+    const int *const permuted = perm.indices().data();
+    const size_t *const rp = reachPtr.data(), *const col = colPtr.data();
+    const int *const dep = reach.data(), *const r = row.data();
+    double *const values = value.data(), *const dval = D.data();
+    auto *const offsets = next.data();
+    const auto *const diagIndex = diag.data();
     for (int k = 0; k < N; ++k) {
-      for (int p = K.outerIndexPtr()[k]; p < diag[k]; ++p)
-        y[K.innerIndexPtr()[p]] = K.valuePtr()[p];
-      int index = perm.indices()[k];
+      for (int p = outer[k]; p < diagIndex[k]; ++p)
+        y[inner[p]] = a[p];
+      int index = permuted[k];
       int sign = index < n          ? 1
                  : index < original ? -1
                                     : auxSign[index - original];
@@ -384,7 +407,7 @@ private:
       // and prevent refinement from recovering the unshifted solution.
       // Limit the first shift to 1% of s/z. Keep the full shift on zero
       // (equality) diagonals and on the safety retry.
-      double d = K.valuePtr()[diag[k]];
+      double d = a[diagIndex[k]];
       double shift = reg;
       if (retry && sign < 0 && d < 0)
         shift = std::min(reg, -0.01 * d);
@@ -395,31 +418,33 @@ private:
         shift = std::max(shift, 16 * std::numeric_limits<double>::epsilon() *
                                    std::abs(d));
       d += sign * shift;
-      for (size_t p = reachPtr[k]; p < reachPtr[k + 1]; ++p) {
-        int i = reach[p];
+      for (size_t p = rp[k]; p < rp[k + 1]; ++p) {
+        int i = dep[p];
         double v = y[i];
+        // The column update below is independent of this division.
+        const double l = v / dval[i];
         y[i] = 0;
-        const size_t start = colPtr[i], end = next[i];
+        const size_t start = col[i], end = offsets[i];
         size_t t = start;
 #ifdef EIGEN_VECTORIZE_SSE2
         // Rows strictly increase in each column of L. If the two ends
         // span exactly the active length, there are no gaps. Update two
         // distinct entries at a time without changing accumulation order.
         const size_t length = end - start;
-        if (length >= 8 && row[end - 1] - row[start] == int(length - 1)) {
-          auto *out = y.data() + row[start];
+        if (length >= 8 && r[end - 1] - r[start] == int(length - 1)) {
+          auto *out = y + r[start];
           const auto scale = _mm_set1_pd(v);
           for (; t + 1 < end; t += 2, out += 2) {
-            const auto update = _mm_mul_pd(_mm_loadu_pd(value.data() + t), scale);
+            const auto update = _mm_mul_pd(_mm_loadu_pd(values + t), scale);
             _mm_storeu_pd(out, _mm_sub_pd(_mm_loadu_pd(out), update));
           }
         }
 #endif
         for (; t < end; ++t)
-          y[row[t]] -= value[t] * v;
-        double l = v / D[i];
+          y[r[t]] -= values[t] * v;
         d -= v * l;
-        value[next[i]++] = l;
+        values[end] = l;
+        offsets[i] = end + 1;
       }
       // Compare once per pivot. An unordered comparison also fails.
       if (!(std::abs(d) <= std::numeric_limits<double>::max())) {
@@ -434,7 +459,7 @@ private:
         d = sign * opt.dynamic_regularization_delta;
       if (sign * d <= 0)
         throw Failure{};
-      D[k] = d;
+      dval[k] = d;
     }
     return true;
   }
@@ -463,8 +488,7 @@ private:
     }
     substitute<Width>(sol);
     if (opt.iterative_refinement_enable && opt.iterative_refinement_max_iter) {
-      computeResidual<Width>(sol, base, res);
-      auto norm = residualNorm<Width>(res);
+      auto norm = computeResidual<Width>(sol, base, res);
       std::array<double, Width> tol;
       tol.fill(opt.iterative_refinement_abstol);
       // Try the first correction even below tolerance. Refine each RHS
@@ -473,10 +497,9 @@ private:
       for (unsigned i = 0; i < opt.iterative_refinement_max_iter; ++i) {
         substitute<Width>(res);
         tmp = sol + res;
-        computeResidual<Width>(tmp, base, res);
+        const auto nextNorm = computeResidual<Width>(tmp, base, res);
         bool more = false;
         std::array<bool, Width> accept{};
-        const auto nextNorm = residualNorm<Width>(res);
         const bool finite = finiteEntries(res.data(), res.size());
         for (int c = 0; c < Width; ++c) {
           const double candidate = nextNorm[c];

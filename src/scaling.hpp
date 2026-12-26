@@ -42,7 +42,11 @@ struct Scaling {
     auto scale = [&](V &delta, const V &previous) {
       // Handle empty rows and columns as unit norms before taking roots.
       auto x = delta.array();
-      x = (previous.array() / (x > 0.).select(x, 1.).sqrt())
+      // Keep Eigen's scalar select out of the vectorized square roots
+      // and divisions. Most matrices have no empty rows or columns.
+      if (x.size() && !(x.minCoeff() > 0.))
+        x = (x > 0.).select(x, 1.);
+      x = (previous.array() / x.sqrt())
               .max(opt.equilibrate_min_scaling)
               .min(opt.equilibrate_max_scaling) /
           previous.array();

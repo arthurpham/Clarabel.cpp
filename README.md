@@ -176,7 +176,7 @@ GitHub Actions builds the native and reference suites on Linux, Windows
 the Visual Studio generator. ClangCL is recommended for performance on
 Windows, especially for Win32. Linux and Windows run the
 [Maros–Mészáros regression cases](benchmarks/README.md). Linux x64 also
-checks 15 independent objective bounds and the original QBEACONF and BOYD2
+checks 20 independent objective bounds and the original QBEACONF and BOYD2
 inputs against converged reference solutions. For BOYD2, the reference
 normalizes the equality rows to avoid hitting its iteration limit.
 The same jobs run 318 additional conic problems, including large
