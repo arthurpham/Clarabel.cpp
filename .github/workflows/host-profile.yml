@@ -50,7 +50,7 @@ jobs:
           target=i686-pc-windows-msvc
           rustup target add "$target"
           manifest=benchmarks/rust32/Cargo.toml
-          cargo rustc --manifest-path "$manifest" --target-dir build-rust --features clarabel/sdp,clarabel/blas-src,clarabel/lapack-src --release --target "$target" -- -L "native=$(pwd -W)" -l dylib=openblas
+          RUSTFLAGS="-Lnative=$(pwd -W) -ldylib=openblas" cargo build --manifest-path "$manifest" --target-dir build-rust --features clarabel/sdp,clarabel/blas-src,clarabel/lapack-src --release --target "$target"
           cp "build-rust/$target/release/clarabel-reference32.exe" bin/sdp.exe
           bin/sdp.exe < /dev/null
       - name: Build native drivers
