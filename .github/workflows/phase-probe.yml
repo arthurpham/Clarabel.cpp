@@ -22,16 +22,21 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - uses: actions/checkout@v4
+        with:
+          ref: 1c4ef81b6300676ea7763a4df1bb9751885e9e1f
+          path: candidate-src
+          persist-credentials: false
       - name: Identify processor
         run: Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores
-      - name: Build the instrumented driver and collect exclusive timings
+      - name: Measure substitution variants and verify exact outputs
         shell: bash
         env:
           OPENBLAS_NUM_THREADS: 1
         run: |
           python -m pip install cmeel-eigen==3.4.1 clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
-          python benchmarks/phase_probe.py
+          python benchmarks/phase_variants.py
           prefix=$(python -c 'import sysconfig, pathlib; print((pathlib.Path(sysconfig.get_path("purelib")) / "cmeel.prefix").as_posix())')
           cmake -S . -B build -A Win32 -DCMAKE_PREFIX_PATH="$prefix" -DCLARABEL_EXPECTED_BITS=32 -DCLARABEL_REFERENCE_TESTS=ON
-          cmake --build build --config Release --parallel 3 --target benchmark_driver
-          python benchmarks/phase_probe.py build/Release/benchmark_driver.exe maros-data/data
+          cmake --build build --config Release --parallel 2 --target benchmark_driver candidate local back mapback mat both scan
+          python benchmarks/phase_variants.py run
