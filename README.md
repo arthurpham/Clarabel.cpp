@@ -144,6 +144,13 @@ Callbacks and verbose output keep the original iteration sequence. Set
 `presolve_enable = false` to skip presolve. The linear solver statistics
 and internal iteration diagnostics describe the system actually factored.
 
+For equality-only problems with at most 64 variables and no more equations
+than variables, presolve also attempts a direct solution. It factors a small
+dense basis with pivoted LU and minimizes over the null space when necessary.
+It checks the original equations, stationarity and objective gap. On success
+the reported iteration count is zero and `linsolver.name` is `"lu"`.
+If the checks fail, the regular sparse solver runs.
+
 ## Implementation
 
 The homogeneous embedding and Mehrotra steps in src/solver.cpp adapt the
@@ -192,7 +199,14 @@ by the actual matrix products. This prevents a large unpenalized variable
 from hiding a stationarity error. With equilibration enabled, stalled or
 inaccurate solves can restart once with row scaling only. Both attempts
 share the configured iteration and time limits. Callback iteration counts
-include the new initialization.
+include the new initialization. If the gap stalls with a small persistent
+primal residual above the dual residual, recovery can start with the
+stronger signed shift used by the KKT retry.
+
+When a pure equality problem stalls with presolve enabled, the solver
+checks whether its two largest multipliers identify contradictory
+equations. It requires identical or opposite coefficient rows and checks
+the normalized certificate before reporting primal infeasibility.
 
 ## Portability and public benchmarks
 
@@ -207,7 +221,9 @@ normalizes the equality rows to avoid hitting its iteration limit.
 The same jobs run 318 additional conic problems, including large
 second-order and generalized power cones, and report timings by cone family.
 The regression workflow also checks 2,970 singular QPs with known optima
-and records independent errors for C++ and the official Rust solver.
+and 2,011 nearly dependent equality systems. It independently checks both
+solvers against the original data. For the nearly dependent systems, it
+also checks the variables fixed by the perturbed equations at 1e-8.
 Run `python benchmarks/singular.py build/reference_driver` to repeat it.
 The full 138-problem comparison is available through a manual workflow run.
 Windows and Linux jobs also publish repeated timing measurements against

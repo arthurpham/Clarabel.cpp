@@ -231,6 +231,66 @@ void singularEquality() {
         "singular equality solution in original units");
 }
 
+void largeEqualitySolutions() {
+  const double eps = std::ldexp(1., -40);
+  for (int n : {2, 3}) {
+    M P(n, n), A(2, n);
+    P.setIdentity();
+    A.insert(0, 0) = 1;
+    A.insert(0, 1) = 1;
+    A.insert(1, 0) = 1;
+    A.insert(1, 1) = n == 2 ? 1 + eps : 1;
+    if (n == 3)
+      A.insert(1, 2) = eps;
+    V q = V::Zero(n), b(2), expected(n);
+    b << 0, 1;
+    if (n == 2)
+      expected << -1 / eps, 1 / eps;
+    else {
+      q << -1, 1, 0;
+      expected << 1, -1, 1 / eps;
+    }
+    DefaultSolver<> solver(P, q, A, b, {ZeroConeT<>(2)});
+    solved(solver);
+    const auto r = solver.solution();
+    check((r.x - expected).norm() < 1e-8 && (A * r.x - b).norm() <= 1e-8 &&
+              (P * r.x + q + A.transpose() * r.z).norm() <= 1e-8 &&
+              r.s.isZero(0),
+          "large solution to nearly parallel equations");
+  }
+}
+void contradictoryEqualities() {
+  // The nearly parallel middle row obscures an exact contradiction.
+  // Changing the last row by a tiny amount restores feasibility at a
+  // large x. A small normalized residual alone cannot tell them apart.
+  V b(3);
+  b << 0, 0, 1;
+  DefaultSettings<> opt;
+  opt.max_iter = 10;
+  for (double sign : {1., -1.}) {
+    M P(3, 3), A(3, 3);
+    P.insert(1, 1) = 1;
+    P.insert(2, 2) = 1;
+    for (int j = 0; j < 2; ++j) {
+      A.insert(0, j) = 1;
+      A.insert(1, j) = j ? 1 + 1. / 65536 : 1;
+      A.insert(2, j) = sign;
+    }
+    DefaultSolver<> bad(P, V::Zero(3), A, b, {ZeroConeT<>(3)}, opt);
+    bad.solve();
+    auto r = bad.solution();
+    check(r.status == Status::PrimalInfeasible &&
+              (A.transpose() * r.z).norm() <= opt.tol_infeas_rel &&
+              std::abs(1 + b.dot(r.z)) <= opt.tol_infeas_rel,
+          "contradictory equalities");
+    A.insert(2, 2) = std::ldexp(1., -32);
+    DefaultSolver<> large(P, V::Zero(3), A, b, {ZeroConeT<>(3)}, opt);
+    large.solve();
+    check(large.info().status != Status::PrimalInfeasible,
+          "feasible nearly dependent equalities");
+  }
+}
+
 void extremeEqualities() {
   // The first coefficient cannot be equilibrated with bounded row and
   // column factors alone. Both z and residuals must use input units.
@@ -394,7 +454,35 @@ void homogeneousPresolve() {
             (A.transpose() * ray.z).norm() <= 1e-8,
         "fixed-variable contradiction");
 }
+
+void nearlyDependentEqualities() {
+  // Generate q and b from an exact complementary primal-dual pair.
+  const double eps = std::ldexp(1., -23);
+  Eigen::MatrixXd rows(6, 4);
+  rows.row(0) << 1, -1, 2, -2;
+  rows.row(1) << 1 + 3 * eps, -1 - 3 * eps, 2 + eps, -2 - eps;
+  rows.bottomRows(4).setIdentity();
+  M A = rows.sparseView(), P(4, 4);
+  P.insert(0, 0) = .125;
+  P.insert(1, 1) = 2;
+  V x(4), z(6), s(6);
+  x << -.5, -.375, -.25, 1.75;
+  z << 1, .25, 0, 0, 0, 1;
+  s << 0, 0, .125, 4, 32, 0;
+  V q = -(P * x + A.transpose() * z), b = A * x + s;
+  DefaultSolver<> solver(P, q, A, b, {ZeroConeT<>(2), NonnegativeConeT<>(4)});
+  solved(solver);
+  const auto r = solver.solution();
+  check(std::abs(r.obj_val - x.dot(.5 * (P * x) + q)) <= 1e-7 &&
+            (A * r.x + r.s - b).norm() <= 1e-7 &&
+            (P * r.x + q + A.transpose() * r.z).norm() <= 1e-7,
+        "nearly dependent equality rows");
+}
+
 int main() {
+  largeEqualitySolutions();
+  contradictoryEqualities();
+  nearlyDependentEqualities();
   homogeneousPresolve();
   unpenalizedDirection();
   singularEquality();

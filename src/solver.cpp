@@ -10,6 +10,7 @@ namespace clarabel {
 using namespace detail;
 using Status = SolverStatus;
 namespace {
+constexpr unsigned stallThreshold = 32;
 bool finite(const M &a) { return finiteEntries(a.valuePtr(), a.nonZeros()); }
 template <class Derived> double norm2(const Eigen::MatrixBase<Derived> &a) {
   const double n = a.norm();
@@ -117,7 +118,8 @@ void detail::validate_settings(const DefaultSettings<> &opt) {
         std::isfinite(opt.equilibrate_max_scaling)))
     throw std::invalid_argument("invalid scaling or kappa/tau tolerance");
 }
-template <> void DefaultSolver<double>::solve_ipm(bool, double);
+template <>
+void DefaultSolver<double>::solve_ipm(bool, double, const DefaultSettings<> &);
 template <> void DefaultSolver<double>::solve() {
   auto start = std::chrono::steady_clock::now();
   auto elapsed = [&] {
@@ -194,7 +196,15 @@ template <> void DefaultSolver<double>::solve() {
     I.solve_time = elapsed();
     return;
   }
-  solve_ipm(false, elapsed());
+  if (!conic && o.presolve_enable && m > 0 && m <= n && n <= 64 &&
+      !termination_callback && !o.verbose && o.max_iter &&
+      elapsed() < o.time_limit &&
+      std::find(inequality.begin(), inequality.end(), true) == inequality.end() &&
+      solve_small_equalities()) {
+    I.solve_time = elapsed();
+    return;
+  }
+  solve_ipm(false, elapsed(), o);
   if (!conic && o.equilibrate_enable && o.equilibrate_max_iter &&
       (I.status == Status::NumericalError ||
        I.status == Status::InsufficientProgress ||
@@ -212,7 +222,17 @@ template <> void DefaultSolver<double>::solve() {
     }
     I = {};
     I.iterations = previous.iterations + 1;
-    solve_ipm(true, elapsed());
+    auto retry = o;
+    // When the gap stalls with a small but persistent primal residual,
+    // nearly dependent equations can cause cancellation in the Newton
+    // step. Use the signed retry shift from the first recovery factor.
+    if (previous.iterations >= stallThreshold &&
+        previous.res_primal <= o.tol_feas &&
+        previous.res_dual < previous.res_primal &&
+        o.static_regularization_enable && o.dynamic_regularization_enable)
+      retry.static_regularization_constant =
+          std::max(o.static_regularization_constant, KKT::retryShift);
+    solve_ipm(true, elapsed(), retry);
     if (previous.status == Status::AlmostSolved &&
         (I.status == Status::NumericalError ||
          I.status == Status::InsufficientProgress ||
@@ -229,7 +249,8 @@ template <> void DefaultSolver<double>::solve() {
 }
 
 template <>
-void DefaultSolver<double>::solve_ipm(bool rowOnly, double alreadyElapsed) {
+void DefaultSolver<double>::solve_ipm(bool rowOnly, double alreadyElapsed,
+                                      const DefaultSettings<> &o) {
   const auto start = std::chrono::steady_clock::now();
   auto elapsed = [&] {
     return alreadyElapsed +
@@ -238,7 +259,6 @@ void DefaultSolver<double>::solve_ipm(bool rowOnly, double alreadyElapsed) {
   };
   auto &I = stats;
   const auto first = I.iterations;
-  const auto &o = settings;
   const int n = q.size(), m = b.size();
   M H = P, B = A;
   V g = q, f = b;
@@ -425,7 +445,8 @@ void DefaultSolver<double>::solve_ipm(bool rowOnly, double alreadyElapsed) {
         if (merit < .5 * best) {
           best = merit;
           lastProgress = I.iterations;
-        } else if (I.iterations >= 32 && I.iterations - lastProgress >= 12) {
+        } else if (I.iterations >= stallThreshold &&
+                   I.iterations - lastProgress >= 12) {
           I.status = Status::InsufficientProgress;
           break;
         }
@@ -557,6 +578,39 @@ void DefaultSolver<double>::solve_ipm(bool rowOnly, double alreadyElapsed) {
       I.status = Status::AlmostPrimalInfeasible;
     else if (reducedStatus == Status::DualInfeasible)
       I.status = Status::AlmostDualInfeasible;
+  }
+  // Large multipliers on contradictory equations can stall the embedding.
+  // Check whether the two dominant entries alone give an exact Farkas
+  // witness. Require identical or opposite rows in the input matrix.
+  // Accepting nearly dependent rows can reject a feasible large solution.
+  if (!conic && ranges.empty() && m >= 2 && o.presolve_enable &&
+      validIterate && I.iterations && elapsed() < o.time_limit &&
+      (I.status == Status::AlmostSolved || I.status == Status::MaxIterations ||
+       I.status == Status::InsufficientProgress ||
+       I.status == Status::NumericalError)) {
+    Eigen::Index i, j;
+    V ray = z.cwiseAbs();
+    ray.maxCoeff(&i);
+    ray[i] = 0;
+    ray.maxCoeff(&j);
+    ray.setZero();
+    ray[i] = 1;
+    ray[j] = std::signbit(z[i]) == std::signbit(z[j]) ? 1 : -1;
+    const double gap = -b.dot(ray);
+    if (i != j && std::isfinite(gap) && std::abs(gap) > o.tol_infeas_abs &&
+        (A.transpose() * ray).cwiseAbs().maxCoeff() == 0) {
+      const V normalized = ray / gap;
+      const V scaled = normalized.cwiseQuotient(sc.e);
+      const double fz = f.dot(scaled);
+      if (fz < -o.tol_infeas_abs && std::isfinite(fz) &&
+          std::abs(1 + b.dot(normalized)) <= o.tol_infeas_rel &&
+          norm2(B.transpose() * scaled) <= -fz * o.tol_infeas_rel &&
+          norm2(A.transpose() * normalized) == 0) {
+        z = ray;
+        I.res_primal_inf = 0;
+        I.status = Status::PrimalInfeasible;
+      }
+    }
   }
   if (I.status == Status::AlmostPrimalInfeasible ||
       I.status == Status::PrimalInfeasible) {
