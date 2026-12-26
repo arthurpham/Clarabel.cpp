@@ -115,9 +115,9 @@ jobs:
             python benchmarks/native32.py "$rust" build-clang/Release/benchmark_driver.exe \
               build-clang/Release/reference_driver.exe maros-data/data native32-clang.csv --compiler ClangCL
           fi
-      - name: Check independent objective bounds on 15 difficult problems
+      - name: Check independent objective bounds on 20 difficult problems
         if: runner.os == 'Linux' && matrix.bits == 64
-        run: python benchmarks/optimality.py "$DRIVER" maros-data/data
+        run: python benchmarks/optimality.py "$DRIVER" maros-data/data --reference --output bounds.csv
       - name: Check original QBEACONF and BOYD2 against converged references
         if: runner.os == 'Linux' && matrix.bits == 64
         run: python benchmarks/scaling.py "$DRIVER" maros-data/data
@@ -129,6 +129,7 @@ jobs:
         with:
           name: maros-meszaros-${{ matrix.os }}-${{ matrix.bits }}
           path: |
+            bounds.csv
             smoke.csv
             timing.csv
             timing-clang.csv
