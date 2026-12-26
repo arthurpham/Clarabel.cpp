@@ -92,7 +92,8 @@ def main():
         for group, label, c, r, ci, ri in compare(args, rust, cpp):
             ratios.setdefault(group, []).append(c / r)
             writer.writerow([group, label, c, r, ci, ri, c / r])
-            print(f"{label} C++ {c*1000:.4f} ms, Rust {r*1000:.4f} ms, ratio {c/r:.4f}")
+            print(f"{label} C++ {c*1000:.4f} ms, Rust {r*1000:.4f} ms, ratio {c/r:.4f}, "
+                  f"C++ iterations {ci}, Rust iterations {ri}")
     if rust.returncode or cpp.returncode:
         raise RuntimeError("Benchmark driver exited unsuccessfully")
     lines = [f"### 32-bit C++ vs 32-bit Rust 0.11.1 ({args.compiler})",

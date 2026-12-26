@@ -188,7 +188,8 @@ public:
         trial(work.size()) {
     // Assemble only the lower triangle. Include all diagonal slots so that
     // the sparsity pattern is independent of the numerical cone scaling.
-    uint64_t count = uint64_t(N) + P.nonZeros() + 2 * uint64_t(A.nonZeros());
+    const uint64_t fixed = uint64_t(N) + P.nonZeros() + 2 * uint64_t(A.nonZeros());
+    uint64_t count = fixed;
     int end = 0;
     for (auto [start, length, expanded, split] : blocks) {
       if (start < end || length < (expanded ? 2 : 1) ||
@@ -251,6 +252,9 @@ public:
       const int r = inverse.indices()[i], c = inverse.indices()[j];
       blockIndex.push_back(int(&K.coeffRef(r, c) - K.valuePtr()));
     };
+    // Include a slot for each auxiliary diagonal in addition to the
+    // cone off-diagonals counted above.
+    blockIndex.reserve(size_t(count - fixed) + (N - original));
     aux = original;
     for (auto [start, length, expanded, cut] : blocks) {
       if (expanded) {
@@ -329,6 +333,12 @@ public:
           }
         for (int j = 0; j < pattern[k].rank(); ++j)
           K.valuePtr()[blockIndex[pos++]] = auxSign[aux++] * scale;
+      } else if (length == 3) {
+        // Exponential, power and other small blocks dominate many
+        // mixed problems. Skip loop/diagonal checks in the 3x3 case.
+        auto *data = K.valuePtr();
+        for (int i : {1, 2, 3, 5, 6, 7})
+          data[blockIndex[pos++]] = -block.data()[i];
       } else {
         for (int j = 0; j < length; ++j)
           for (int i = 0; i < length; ++i)
@@ -395,10 +405,14 @@ private:
         d -= v * l;
         value[next[i]++] = l;
       }
-      if (retry && (!std::isfinite(d) || sign * d <= 0))
-        return false;
-      if (!std::isfinite(d))
+      // Compare once per pivot. An unordered comparison also fails.
+      if (!(std::abs(d) <= std::numeric_limits<double>::max())) {
+        if (retry)
+          return false;
         throw Failure{};
+      }
+      if (retry && sign * d <= 0)
+        return false;
       if (opt.dynamic_regularization_enable &&
           sign * d < opt.dynamic_regularization_eps)
         d = sign * opt.dynamic_regularization_delta;

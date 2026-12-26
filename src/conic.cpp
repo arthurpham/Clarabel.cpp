@@ -35,6 +35,7 @@ void ConeSystem::setup(const std::vector<SupportedConeT<>> &specs, M &A, V &b,
       degree += n;
     } else if (c.kind != Kind::Zero) {
       blocks.emplace_back(c, row);
+      onlyExponential &= c.kind == Kind::Exponential;
       int split = c.kind == Kind::GenPower ? int(c.alpha.size()) : 0;
       pattern.push_back(
           {row, n, split != 0 || blocks.back().expanded(), split});
@@ -245,6 +246,27 @@ void ConeSystem::correct(V &offset, Eigen::Ref<const V> z,
 double ConeSystem::limit(Eigen::Ref<const V> s, Eigen::Ref<const V> z,
                          Eigen::Ref<const V> ds, Eigen::Ref<const V> dz,
                          double step, double backtrack) const {
+  if (asymmetric && onlyExponential) {
+    // All nonlinear cones have three rows. Use the compact row map
+    // instead of traversing each block's full scaling workspace twice.
+    step = std::min(step, 1 - std::sqrt(std::numeric_limits<double>::epsilon()));
+    for (const auto &b : pattern) {
+      auto search = [&](const Eigen::Ref<const V> &p,
+                        const Eigen::Ref<const V> &dp,
+                        bool dual) {
+        for (int k = 0; k < 256 && step > 1e-15; ++k) {
+          if (Barrier::exponentialInterior(
+                  p.segment<3>(b.start) + step * dp.segment<3>(b.start), dual))
+            return;
+          step *= backtrack;
+        }
+        step = 0;
+      };
+      search(z, dz, true);
+      search(s, ds, false);
+    }
+    return step;
+  }
   for (bool sym : {true, false}) {
     if (!sym && asymmetric)
       step =

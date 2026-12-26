@@ -371,9 +371,9 @@ template <> void DefaultSolver<double>::solve() {
       temp.noalias() = H * wx;
       den -= wx.dot(temp);
       auto direction = [&](Step &d, double sigma, const Step *pred) {
-        offset = S;
         double tk = tau * kappa;
         if (pred) {
+          offset = S;
           double weight = I.iterations ? 1 : pred->alpha;
           tk += weight * pred->tau * pred->kappa - sigma * mu;
           for (auto [i, count] : ranges)
@@ -393,6 +393,7 @@ template <> void DefaultSolver<double>::solve() {
         d.kappa = -(tk + kappa * d.tau) / tau;
         d.x = v.head(n) + d.tau * wx;
         d.z = v.tail(m) + d.tau * wz;
+        const V &shifted = pred ? offset : S;
         if (conic) {
           // Form the primal Newton step directly for every nonlinear cone.
           // This avoids cancellation in H*dz near the boundary and a
@@ -400,10 +401,10 @@ template <> void DefaultSolver<double>::solve() {
           d.s.noalias() = B * d.x;
           d.s = d.tau * f - (1 - sigma) * rz - d.s;
           for (auto [i, count] : linearRows)
-            d.s.segment(i, count) = -offset.segment(i, count) -
+            d.s.segment(i, count) = -shifted.segment(i, count) -
                 h.segment(i, count).cwiseProduct(d.z.segment(i, count));
         } else {
-          d.s = -offset - h.cwiseProduct(d.z);
+          d.s = -shifted - h.cwiseProduct(d.z);
         }
         if (!std::isfinite(d.tau + d.kappa) ||
             !finiteEntries(d.x.data(), d.x.size()) ||

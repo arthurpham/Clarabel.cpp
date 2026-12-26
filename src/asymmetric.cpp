@@ -7,10 +7,43 @@ namespace clarabel::detail {
 using V = Eigen::VectorXd;
 using D = Eigen::MatrixXd;
 using Cone = SupportedConeT<>;
-namespace {
-double expMargin(const Eigen::Vector3d &z) {
-  return z[1] - z[0] + z[0] * std::log(-z[0] / z[2]);
+// Compute omega(1 + p) - 1 directly. Near the boundary adding 1
+// would round a small positive primal margin to zero.
+double Barrier::omega_delta(double p) {
+  if (p >= 0 && p <= 2) {
+    // Approximate (u-p/2)/p^2 as a polynomial in x=p-1. To
+    // reproduce the coefficients use x_k=cos(pi*(k+.5)/16),
+    // u_k=W_0(exp(2+x_k))-1, and interpolate at these 16 nodes
+    // with e.g. 75 decimal digits before rounding to binary64.
+    constexpr double coeff[16] = {
+        0.057145598997611416, -0.005352231200369664,
+        0.00012099533785588731, 9.18380245350072e-05,
+        -2.4169508790460418e-05, 3.0213675967692564e-06,
+        4.895267112908436e-08, -1.2087990226367902e-07,
+        3.044625254780013e-08, -3.581846317121659e-09,
+        -2.2984574956497476e-10, 2.1131011585196345e-10,
+        -5.0597964096645565e-11, 5.2861907322871326e-12,
+        1.0085679246845976e-12, -4.4446322153166027e-13};
+    const double x = p - 1, y = x * x;
+    double even = coeff[14], odd = coeff[15];
+    for (int i = 12; i >= 0; i -= 2) {
+      even = even * y + coeff[i];
+      odd = odd * y + coeff[i + 1];
+    }
+    return p * (.5 + p * (even + x * odd));
+  }
+  // Beyond the interpolation interval Newton converges quickly.
+  const double t = 1 + p;
+  double w = t;
+  for (int i = 0; i < 20; ++i) {
+    double dw = (w + std::log(w) - t) * w / (w + 1);
+    w -= dw;
+    if (std::abs(dw) < 1e-15 * w)
+      break;
+  }
+  return w - 1;
 }
+namespace {
 double powerProduct(const Cone &c, double x, double y) {
   return std::exp(2 * (c.alpha[0] * std::log(x) + c.alpha[1] * std::log(y)));
 }
@@ -23,24 +56,22 @@ double genPowerProduct(const Cone &c, Eigen::Ref<const V> z, bool dual) {
 Eigen::Vector3d primalGradient(const Cone &c, const Eigen::Vector3d &s) {
   Eigen::Vector3d g;
   if (c.kind == ConeKind::Exponential) {
-    // Wright omega on [1,infinity), solving w + log(w) = t.
-    const double t = 1 - s[0] / s[1] + std::log(s[2] / s[1]);
-    // Near t = 1 seed Newton with the Taylor series for w - 1.
-    // The same Newton iteration and stopping test apply on both paths.
-    const double p = t - 1;
-    double w = t;
-    if (p >= 0 && p < 2)
-      w = 1 + p * (.5 + p * (1. / 16 + p * (-1. / 192 +
-                         p * (-1. / 3072 + p * (13. / 61440)))));
-    for (int i = 0; i < 20; ++i) {
-      double dw = (w + std::log(w) - t) * w / (w + 1);
-      w -= dw;
-      if (std::abs(dw) < 1e-15 * w)
-        break;
-    }
-    g[0] = 1 / ((w - 1) * s[1]);
-    g[1] = g[0] * (1 + std::log(w * s[1] / s[2])) - 1 / s[1];
-    g[2] = w / ((1 - w) * s[2]);
+    // u = omega(1+p) - 1 solves u + log(1+u) = p. Form the
+    // margin before dividing to limit cancellation near p = 0.
+    const double ratio = std::log(s[2] / s[1]);
+    // Use the same margin as the interior test unless the product
+    // or subtraction could overflow at extreme scales.
+    const double p = s[1] < 1e300 && std::abs(s[0]) < 1e300
+                         ? (s[1] * ratio - s[0]) / s[1]
+                         : ratio - s[0] / s[1];
+    const double u = Barrier::omega_delta(p);
+    g[0] = 1 / (u * s[1]);
+    // log((1+u) s1/s2) = p - u - ratio. Keep the logarithm for
+    // large p where p - u can lose precision.
+    const double logterm = p <= 2 ? p - u - ratio
+                                  : std::log((1 + u) * s[1] / s[2]);
+    g[1] = g[0] * (1 + logterm) - 1 / s[1];
+    g[2] = -(1 + u) / (u * s[2]);
   } else {
     double a = c.alpha[0], b = c.alpha[1], r = std::abs(s[2]);
     double x = 0;
@@ -72,12 +103,8 @@ Eigen::Vector3d primalGradient(const Cone &c, const Eigen::Vector3d &s) {
 } // namespace
 bool Barrier::interior(const Cone &c, const Eigen::Vector3d &p,
                        bool dual) const {
-  if (c.kind == ConeKind::Exponential) {
-    if (!(p[2] > 0))
-      return false;
-    return dual ? (p[0] < 0 && expMargin(p) > 0)
-                : (p[1] > 0 && p[1] * std::log(p[2] / p[1]) > p[0]);
-  }
+  if (c.kind == ConeKind::Exponential)
+    return exponentialInterior(p, dual);
   if (!(p[0] > 0 && p[1] > 0))
     return false;
   // Bound the weighted geometric mean by the weighted harmonic and
@@ -181,6 +208,26 @@ Eigen::Matrix3d Barrier::scale(const Cone &c, const Eigen::Vector3d &s,
   const double denom = gp.dot(hgp) - 3 * mt * mt, dsdz = ds.dot(dz);
   if (std::abs(local * mt - 1) > 1.49e-8 && std::abs(denom) > 2.22e-16 &&
       sz > 0 && dsdz > 0) {
+    if (c.kind == ConeKind::Exponential) {
+      // Projecting H away from span(z, gp) leaves rank one. With
+      // axis orthogonal to that span, the remainder is exactly
+      // axis * axis' / (axis' * inv(H) * axis). Evaluate the inverse
+      // quadratic form as a sum of squares in the scaled coordinates
+      // used by correction() to avoid subtracting large matrices.
+      const Eigen::Vector3d axis = z.cross(gp);
+      const double a = z[0] * (axis[0] - dpsi[0] * axis[1]);
+      const double b = z[2] * (axis[2] - dpsi[2] * axis[1]);
+      const double middle = psi * axis[1];
+      const double sum = a + b, diff = a - b;
+      const double quadratic = middle * middle +
+          .5 * (sum * sum + diff * diff * (psi / (psi - 2 * z[0])));
+      if (quadratic > 0 && std::isfinite(quadratic)) {
+        const double weight = local / quadratic;
+        if (weight > 0 && std::isfinite(weight))
+          return s * s.transpose() / sz + ds * ds.transpose() / dsdz +
+                 weight * axis * axis.transpose();
+      }
+    }
     Eigen::Vector3d tmp = mt * grad - hgp;
     double t = local * (hess - grad * grad.transpose() / 3 -
                         tmp * tmp.transpose() / denom)
