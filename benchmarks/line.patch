@@ -1,0 +1,148 @@
+--- a/src/conic.cpp
++++ b/src/conic.cpp
+@@ -36,6 +36,7 @@
+     } else if (c.kind != Kind::Zero) {
+       blocks.emplace_back(c, row);
+       onlyExponential &= c.kind == Kind::Exponential;
++      onlyPower &= c.kind == Kind::Power;
+       int split = c.kind == Kind::GenPower ? int(c.alpha.size()) : 0;
+       pattern.push_back(
+           {row, n, split != 0 || blocks.back().expanded(), split});
+@@ -245,19 +246,43 @@
+ }
+ double ConeSystem::limit(Eigen::Ref<const V> s, Eigen::Ref<const V> z,
+                          Eigen::Ref<const V> ds, Eigen::Ref<const V> dz,
+-                         double step, double backtrack) const {
+-  if (asymmetric && onlyExponential) {
++                         double step, double backtrack, bool refine) const {
++  if (asymmetric && (onlyExponential || onlyPower)) {
+     // All nonlinear cones have three rows. Use the compact row map
+     // instead of traversing each block's full scaling workspace twice.
+-    step = std::min(step, 1 - std::sqrt(std::numeric_limits<double>::epsilon()));
+-    for (const auto &b : pattern) {
++    step =
++        std::min(step, 1 - std::sqrt(std::numeric_limits<double>::epsilon()));
++    for (size_t i = 0; i < pattern.size(); ++i) {
++      const int row = pattern[i].start;
+       auto search = [&](const Eigen::Ref<const V> &p,
+-                        const Eigen::Ref<const V> &dp,
+-                        bool dual) {
++                        const Eigen::Ref<const V> &dp, bool dual) {
++        auto accepts = [&](double alpha) {
++          const Eigen::Vector3d v =
++              p.segment<3>(row) + alpha * dp.segment<3>(row);
++          return onlyExponential
++                     ? Barrier::exponentialInterior(v, dual)
++                     : blocks[i].barrier.interior(blocks[i].cone, v, dual);
++        };
++        double upper = step;
+         for (int k = 0; k < 256 && step > 1e-15; ++k) {
+-          if (Barrier::exponentialInterior(
+-                  p.segment<3>(b.start) + step * dp.segment<3>(b.start), dual))
++          if (accepts(step)) {
++            // Recover some of the distance lost to geometric backtracking
++            // when many cones compete to limit the step. The previous trial
++            // is infeasible. Retain the feasible endpoint of the bracket.
++            // Each search only decreases the incoming step, so convexity
++            // keeps earlier blocks feasible. Skip extra probes on tiny jobs.
++            if (refine && k && pattern.size() >= 4) {
++              for (int j = 0; j < 5; ++j) {
++                const double trial = .5 * (step + upper);
++                if (accepts(trial))
++                  step = trial;
++                else
++                  upper = trial;
++              }
++            }
+             return;
++          }
++          upper = step;
+           step *= backtrack;
+         }
+         step = 0;
+--- a/src/conic.hpp
++++ b/src/conic.hpp
+@@ -31,6 +31,7 @@
+   std::vector<KKTBlock> pattern;
+   std::vector<Eigen::MatrixXd> values;
+   bool asymmetric = false, dual = false, onlyExponential = true;
++  bool onlyPower = true;
+   void setup(const std::vector<SupportedConeT<>> &, M &A, V &b, V &e, V &h,
+              int &degree);
+   void initialize(V &s, V &z) const;
+@@ -39,6 +40,6 @@
+                Eigen::Ref<const V> dz, double weight, double target) const;
+   double limit(Eigen::Ref<const V> s, Eigen::Ref<const V> z,
+                Eigen::Ref<const V> ds, Eigen::Ref<const V> dz, double step,
+-               double backtrack) const;
++               double backtrack, bool refine = false) const;
+ };
+ } // namespace clarabel::detail
+--- a/src/solver.cpp
++++ b/src/solver.cpp
+@@ -550,9 +550,11 @@
+           limit(S, d.s, i, count);
+           limit(Z, d.z, i, count);
+         }
++        // Preserve the affine step used to determine centering. Refine
++        // only the corrector step that advances the actual iterates.
+         if (conic)
+-          d.alpha =
+-              cones.limit(S, Z, d.s, d.z, d.alpha, o.linesearch_backtrack_step);
++          d.alpha = cones.limit(S, Z, d.s, d.z, d.alpha,
++                                o.linesearch_backtrack_step, pred != nullptr);
+       };
+       direction(affine, 0, nullptr);
+       I.sigma = std::pow(1 - affine.alpha, 3);
+--- a/tests/conic.cpp
++++ b/tests/conic.cpp
+@@ -252,6 +252,41 @@
+     std::cerr << "Exponential step bound mismatch\n";
+   }
+ }
++// Strict primal and dual limits interspersed with linear rows. With
++// enough blocks the geometric search should refine its first safe step.
++void refinedLimits() {
++  for (bool power : {true, false}) {
++    Cones specs;
++    for (int k = 0; k < 4; ++k) {
++      specs.emplace_back(ZeroConeT<>(1));
++      if (power)
++        specs.emplace_back(PowerConeT<>(.5));
++      else
++        specs.emplace_back(ExponentialConeT<>());
++    }
++    detail::ConeSystem cones;
++    Eigen::SparseMatrix<double> A(16, 1);
++    V s = V::Zero(16), z = s, ds = s, dz = s, b = s, h = s, e = V::Ones(16);
++    int degree = 1;
++    cones.setup(specs, A, b, e, h, degree);
++    for (int i : {1, 5, 9, 13}) {
++      if (power) {
++        s.segment<3>(i) << 1., 1., 0.;
++        z.segment<3>(i) << .5, .5, 0.;
++      } else {
++        s.segment<3>(i) << 0., 1., 2.;
++        z.segment<3>(i) << -1., 0., 1.;
++      }
++    }
++    ds[power ? 3 : 1] = 2.;
++    dz[power ? 15 : 14] = power ? 4. : -4.;
++    const double a = cones.limit(s, z, ds, dz, .75, .8, true);
++    if (!(a > .247 && a < .25)) {
++      ++failures;
++      std::cerr << "Refined asymmetric step bound mismatch\n";
++    }
++  }
++}
+ // The fast arithmetic/harmonic bounds must preserve strict membership
+ // on both sides of the boundary, including when the bounds coincide.
+ void powerInterior() {
+@@ -285,6 +320,7 @@
+   exponentialScaling();
+   exponentialCorrection();
+   exponentialLimits();
++  refinedLimits();
+   powerInterior();
+   D I = D::Identity(3, 3), O = D::Zero(3, 3);
+   D P(3, 3), A(9, 3);

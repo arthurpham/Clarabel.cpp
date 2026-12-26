@@ -78,6 +78,25 @@ class KKT {
   std::vector<int> reach, row;
   std::vector<double> value;
   V D, work, x, residual, trial;
+  bool denseTriples = false;
+  Eigen::MatrixXd schur;
+  bool hasDenseTriples() const {
+    const int m = N - n;
+    if (N <= 32 || n < 4 || n > 64 || n > m || m % 3 ||
+        pattern.size() != size_t(m / 3))
+      return false;
+    for (int j = 0; j < m; ++j) {
+      const auto &block = pattern[j / 3];
+      if (block.length != 3 || block.expanded || perm.indices()[j] != n + j ||
+          K.outerIndexPtr()[j+1] - K.outerIndexPtr()[j] != n + 3)
+        return false;
+    }
+    for (int j = m; j < N; ++j)
+      if (K.outerIndexPtr()[j+1] - K.outerIndexPtr()[j] != N)
+        return false;
+    return true;
+  }
+
 
   // On small systems exact degrees fit in one bit mask per column.
   // This avoids the fill introduced by approximate supernode merging.
@@ -127,9 +146,94 @@ class KKT {
     return norm;
   }
 
+  // Apply a contiguous column segment to one or two interleaved vectors.
+  // Vectorize across rows for one RHS and across lanes for a pair.
+  template <int Width>
+  static void addRun(double *out, const double *a, int count,
+                     const double *v) {
+    if constexpr (Width == 2) {
+      auto scale = _mm_loadu_pd(v);
+      for (int k = 0; k < count; ++k) {
+        auto vec = _mm_loadu_pd(out + 2*k);
+        _mm_storeu_pd(out + 2*k, _mm_add_pd(vec, _mm_mul_pd(scale, _mm_set1_pd(a[k]))));
+      }
+    } else {
+      auto scale = _mm_set1_pd(*v);
+      int k = 0;
+      for (; k + 1 < count; k += 2)
+        _mm_storeu_pd(out+k, _mm_add_pd(_mm_loadu_pd(out+k), _mm_mul_pd(scale, _mm_loadu_pd(a+k))));
+      if (k < count)
+        out[k] += *v * a[k];
+    }
+  }
+
+  template <int Width>
+  void denseResidual(const double *sol, const double *base, double *out) const {
+    const auto *col = K.outerIndexPtr();
+    const auto *a = K.valuePtr();
+    const int m = N - n;
+    std::fill_n(out, N * Width, 0.);
+    for (int i = 0; i < m; i += 3) {
+      for (int j = i; j < i + 3; ++j) {
+        addRun<Width>(out + Width*i, a + col[j], 3, sol + Width*j);
+        addRun<Width>(out + Width*m, a + col[j] + 3, n, sol + Width*j);
+      }
+    }
+    for (int j = m; j < N; ++j)
+      addRun<Width>(out, a + col[j], N, sol + Width*j);
+  }
+
+  template <int Width> void denseSubstitute(double *data) const {
+    const double *pivot = D.data();
+    const double *l = value.data();
+    const auto *col = colPtr.data();
+    const int m = N - n;
+    for (int i = 0; i < m; i += 3) {
+      for (int j = i; j < i + 3; ++j) {
+        const double *v = data + Width*j;
+        const double *a = l + col[j];
+        const int small = i + 2 - j;
+        for (int k = 0; k < small; ++k)
+          for (int lane = 0; lane < Width; ++lane)
+            data[Width*(j+1+k)+lane] -= a[k]*v[lane];
+        double minus[Width];
+        for (int lane = 0; lane < Width; ++lane)
+          minus[lane] = -v[lane];
+        addRun<Width>(data + Width*m, a + small, n, minus);
+      }
+    }
+    for (int j = m; j < N; ++j) {
+      double minus[Width];
+      for (int lane = 0; lane < Width; ++lane)
+        minus[lane] = -data[Width*j+lane];
+      addRun<Width>(data + Width*(j+1), l + col[j], N-j-1, minus);
+    }
+    for (int j = N-1; j >= 0; --j) {
+      const auto count = int(col[j+1]-col[j]);
+      const auto small = j < m ? count-n : 0;
+      const int first = j < m ? m : j+1;
+      const double *a = l + col[j];
+      if constexpr (Width == 2) {
+        auto x = _mm_div_pd(_mm_loadu_pd(data+2*j),_mm_set1_pd(pivot[j]));
+        for (int k = 0; k < small; ++k)
+          x = _mm_sub_pd(x, _mm_mul_pd(_mm_set1_pd(a[k]),_mm_loadu_pd(data+2*(j+1+k))));
+        for (int k = 0; k < count-small; ++k)
+          x = _mm_sub_pd(x, _mm_mul_pd(_mm_set1_pd(a[k+small]),_mm_loadu_pd(data+2*(first+k))));
+        _mm_storeu_pd(data+2*j,x);
+      } else {
+        double x = data[j]/pivot[j];
+        for (int k = 0; k < small; ++k)
+          x -= a[k]*data[j+1+k];
+        for (int k = 0; k < count-small; ++k)
+          x -= a[small+k]*data[first+k];
+        data[j] = x;
+      }
+    }
+  }
   // Interleave the constant and affine RHS. The two independent
   // substitutions then take one pass through the sparse columns.
   template <int Width> void substitute(double *data) const {
+    if (denseTriples) return denseSubstitute<Width>(data);
     const auto *pivot = D.data();
     const auto *l = value.data();
     const auto *r = row.data();
@@ -195,6 +299,11 @@ class KKT {
     const auto *col = K.outerIndexPtr();
     const auto *r = K.innerIndexPtr();
     const auto *a = K.valuePtr();
+    if (denseTriples) {
+      denseResidual<Width>(sol.data(), rhs.data(), res.data());
+      res = rhs - res;
+      return residualNorm<Width>(res);
+    }
     if (!hasDenseBlocks) {
       // In polyhedral and expanded KKT matrices both triangles are
       // identical. Gather each row from its sorted CSC column.
@@ -398,6 +507,9 @@ public:
     for (int k = 0; k < N; ++k)
       for (size_t p = reachPtr[k]; p < reachPtr[k + 1]; ++p)
         row[next[reach[p]]++] = k;
+    denseTriples = hasDenseTriples();
+    if (denseTriples)
+      schur.resize(n, n);
   }
 
   void factor(const V &h, const std::vector<Eigen::MatrixXd> &blocks = {},
@@ -465,6 +577,72 @@ public:
   }
 
 private:
+  // After eliminating the independent 3x3 blocks, evaluate the remaining
+  // columns of L and form the dense Schur complement. As in the generic
+  // reach, process triples in reverse order but rows within each in
+  // ascending order. Each subtraction contributes in the same order.
+  void formSchur(double reg, bool localFloor) {
+    const int m = N - n;
+    const auto *a = K.valuePtr();
+    const auto *outer = K.outerIndexPtr();
+    for (int j = 0; j < n; ++j) {
+      auto *col = schur.data() + j * n;
+      for (int k = 0; k <= j; ++k)
+        col[k] = a[outer[m + j] + m + k];
+      double shift = reg;
+      if (localFloor)
+        shift = std::max(shift, 16 * std::numeric_limits<double>::epsilon() *
+                                    std::abs(col[j]));
+      col[j] += shift;
+    }
+    double *v1 = x.data(), *v2 = v1 + n;
+    for (int i = m - 3; i >= 0; i -= 3) {
+      const double *v0 = a + outer[i] + 3;
+      const double *b1 = a + outer[i + 1] + 3;
+      const double *b2 = a + outer[i + 2] + 3;
+      double *l0 = value.data() + colPtr[i] + 2;
+      double *l1 = value.data() + colPtr[i + 1] + 1;
+      double *l2 = value.data() + colPtr[i + 2];
+      const auto count = n;
+      int j = 0;
+#ifdef EIGEN_VECTORIZE_SSE2
+      for (; j + 1 < count; j += 2) {
+        const auto z0 = _mm_loadu_pd(v0+j);
+        const auto z1 = _mm_sub_pd(_mm_loadu_pd(b1+j), _mm_mul_pd(z0, _mm_set1_pd(l0[-2])));
+        const auto z2 = _mm_sub_pd(_mm_sub_pd(_mm_loadu_pd(b2+j),_mm_mul_pd(z0, _mm_set1_pd(l0[-1]))),_mm_mul_pd(z1, _mm_set1_pd(l1[-1])));
+        _mm_storeu_pd(v1+j,z1);
+        _mm_storeu_pd(v2+j,z2);
+        _mm_storeu_pd(l0+j,_mm_div_pd(z0,_mm_set1_pd(D[i])));
+        _mm_storeu_pd(l1+j,_mm_div_pd(z1,_mm_set1_pd(D[i+1])));
+        _mm_storeu_pd(l2+j,_mm_div_pd(z2,_mm_set1_pd(D[i+2])));
+      }
+#endif
+      for (; j < count; ++j) {
+        v1[j] = b1[j] - v0[j] * l0[-2];
+        v2[j] = b2[j] - v0[j] * l0[-1] - v1[j] * l1[-1];
+        l0[j] = v0[j] / D[i];
+        l1[j] = v1[j] / D[i+1];
+        l2[j] = v2[j] / D[i+2];
+      }
+      for (j = 0; j < count; ++j) {
+        auto *col = schur.data() + j * count;
+        int k = 0;
+#ifdef EIGEN_VECTORIZE_SSE2
+        auto z0 = _mm_set1_pd(v0[j]), z1 = _mm_set1_pd(v1[j]), z2 = _mm_set1_pd(v2[j]);
+        for (; k < j; k += 2) {
+          auto t = _mm_loadu_pd(col + k);
+          t = _mm_sub_pd(t,_mm_mul_pd(z0,_mm_loadu_pd(l0+k)));
+          t = _mm_sub_pd(t,_mm_mul_pd(z1,_mm_loadu_pd(l1+k)));
+          t = _mm_sub_pd(t,_mm_mul_pd(z2,_mm_loadu_pd(l2+k)));
+          _mm_storeu_pd(col + k,t);
+        }
+#endif
+        for (; k <= j; ++k)
+          col[k] = col[k] - v0[j]*l0[k] - v1[j]*l1[k] - v2[j]*l2[k];
+      }
+    }
+  }
+
   bool factorNumeric(double reg, bool retry, bool localFloor = false) {
     const bool limitShift = retry && reg < retryShift;
     next = colPtr;
@@ -482,8 +660,17 @@ private:
     auto *const offsets = next.data();
     const auto *const diagIndex = diag.data();
     for (int k = 0; k < N; ++k) {
-      for (int p = outer[k]; p < diagIndex[k]; ++p)
-        y[inner[p]] = a[p];
+      const bool tail = denseTriples && k >= N - n;
+      if (tail) {
+        if (k == N - n)
+          formSchur(reg, localFloor);
+        const int j = k - (N - n);
+        for (int p = 0; p < j; ++p)
+          y[N - n + p] = schur(p,j);
+      } else {
+        for (int p = outer[k]; p < diagIndex[k]; ++p)
+          y[inner[p]] = a[p];
+      }
       int index = permuted[k];
       int sign = index < n          ? 1
                  : index < original ? -1
@@ -503,7 +690,9 @@ private:
         shift = std::max(shift, 16 * std::numeric_limits<double>::epsilon() *
                                    std::abs(d));
       d += sign * shift;
-      for (size_t p = rp[k]; p < rp[k + 1]; ++p) {
+      if (tail)
+        d = schur(k - (N - n),k - (N - n));
+      for (size_t p = rp[k] + (tail ? N - n : 0); p < rp[k + 1]; ++p) {
         int i = dep[p];
         double v = y[i];
         // The column update below is independent of this division.

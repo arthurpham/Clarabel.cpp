@@ -1,4 +1,4 @@
-name: Profile small conic problems on MSVC Win32
+name: Compare Win32 power and exponential solves
 on:
   push:
     branches: [perf/win32-cone-profile]
@@ -7,27 +7,48 @@ permissions:
 jobs:
   build:
     runs-on: windows-2022
-    timeout-minutes: 12
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      OPENBLAS_NUM_THREADS: 1
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 10b9a7e6ee67929fbf6cc17f3ba0aa3c499bdca7
+          path: base
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Build instrumented 32-bit solver and inputs
-        shell: bash
-        env:
-          OPENBLAS_NUM_THREADS: 1
+      - name: Build native Win32 reference
+        run: |
+          mkdir bin
+          target=i686-pc-windows-msvc
+          rustup target add "$target"
+          manifest=benchmarks/rust32/Cargo.toml
+          cargo tree --manifest-path "$manifest" --target "$target" -p clarabel@0.11.1 --depth 0
+          cargo build --manifest-path "$manifest" --target-dir build-rust --locked --release --target "$target"
+          cp "build-rust/$target/release/clarabel-reference32.exe" bin/official.exe
+      - name: Build release drivers and check the returned vectors
         run: |
           python -m pip install cmeel-eigen==3.4.1 clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
-          mkdir bin
-          python benchmarks/phase_probe.py
           prefix=$(python -c 'import sysconfig, pathlib; print((pathlib.Path(sysconfig.get_path("purelib")) / "cmeel.prefix").as_posix())')
-          cmake -S . -B build -A Win32 -DCMAKE_PREFIX_PATH="$prefix" -DCLARABEL_EXPECTED_BITS=32 -DCLARABEL_REFERENCE_TESTS=ON
+          for dir in base .; do
+            cmake -S "$dir" -B "$dir/build" -A Win32 -DCMAKE_PREFIX_PATH="$prefix" -DCLARABEL_EXPECTED_BITS=32 -DCLARABEL_REFERENCE_TESTS=ON
+            cmake --build "$dir/build" --config Release --parallel 3 --target reference_driver
+          done
+          cp base/build/Release/reference_driver.exe bin/original.exe
+          cp build/Release/reference_driver.exe bin/direct.exe
+          git apply benchmarks/line.patch
           cmake --build build --config Release --parallel 3 --target reference_driver
-          cp build/Release/reference_driver.exe bin/profile.exe
-          cp benchmarks/phase_probe.py bin/
+          cp build/Release/reference_driver.exe bin/refine.exe
+          cp benchmarks/measure_cones.py bin/
+          python benchmarks/measure_cones.py
       - uses: actions/upload-artifact@v4
         with:
           name: probes
@@ -48,4 +69,4 @@ jobs:
       - name: Measure phases
         run: |
           (Get-CimInstance Win32_Processor).Name
-          python phase_probe.py run
+          python measure_cones.py run
