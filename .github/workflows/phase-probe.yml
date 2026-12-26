@@ -1,0 +1,37 @@
+name: Profile Win32 QP phases
+on:
+  push:
+    branches: [perf/win32-phase-profile]
+permissions:
+  contents: read
+jobs:
+  profile:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: qpsolvers/maros_meszaros_qpbenchmark
+          ref: afa738d9a66aca7f5ae223034c72f2e9c6866aff
+          path: maros-data
+          sparse-checkout: data
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Identify processor
+        run: Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores
+      - name: Build the instrumented driver and collect exclusive timings
+        shell: bash
+        env:
+          OPENBLAS_NUM_THREADS: 1
+        run: |
+          python -m pip install cmeel-eigen==3.4.1 clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
+          python benchmarks/phase_probe.py
+          prefix=$(python -c 'import sysconfig, pathlib; print((pathlib.Path(sysconfig.get_path("purelib")) / "cmeel.prefix").as_posix())')
+          cmake -S . -B build -A Win32 -DCMAKE_PREFIX_PATH="$prefix" -DCLARABEL_EXPECTED_BITS=32 -DCLARABEL_REFERENCE_TESTS=ON
+          cmake --build build --config Release --parallel 3 --target benchmark_driver
+          python benchmarks/phase_probe.py build/Release/benchmark_driver.exe maros-data/data
