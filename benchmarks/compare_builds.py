@@ -121,7 +121,9 @@ def main():
             print(f"base {1e3*row['base_seconds']:.5f} ms, candidate "
                   f"{1e3*row['candidate_seconds']:.5f} ms, ratio {ratio:.4f}, "
                   f"cost change {row['max_scaled_cost_change']:.3g}, "
-                  f"residual {row['max_residual']:.3g}")
+                  f"residual {row['max_residual']:.3g}, "
+                  f"base iterations {row['base_iterations']}, "
+                  f"candidate iterations {row['candidate_iterations']}")
     summary = ["### Native comparison", "", "| Family | Cases | Median candidate / base |",
                "|---|---:|---:|"]
     for group, ratios in groups.items():

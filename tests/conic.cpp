@@ -87,6 +87,37 @@ void repeatedBlocks() {
     }
   }
 }
+// u + log(1+u) = p is well conditioned even when 1+p rounds to 1.
+void exponentialScaling() {
+  auto checkOmega = [](double p) {
+    const double u = detail::Barrier::omega_delta(p);
+    if (!(u > 0 && std::abs(u + std::log1p(u) - p) <= 1e-15 * p)) {
+      ++failures;
+      std::cerr << "Wright omega residual at " << p << "\n";
+    }
+  };
+  for (int i = 1; i <= 4096; ++i)
+    checkOmega(i / 2048.);
+  for (double p : {1e-300, 1e-20, std::nextafter(2., 0.),
+                   std::nextafter(2., 3.), 3., 25., 1e30})
+    checkOmega(p);
+
+  // The scaling sends z to s. Reciprocal rescaling preserves s'z
+  // and exercises the projection across a wide dynamic range.
+  detail::Barrier barrier;
+  ExponentialConeT<> cone;
+  for (double margin : {1e-20, .5, 2., 3.}) {
+    for (double k : {1e-40, 1., 1e40}) {
+      const Eigen::Vector3d s(-k * margin, k, k), z(-1 / k, 2 / k, 1 / k);
+      const auto H = barrier.scale(cone, s, z, s.dot(z) / 3, false);
+      if (!H.allFinite() || !(H * z).isApprox(s, 1e-12)) {
+        ++failures;
+        std::cerr << "Exponential scaling mismatch " << margin << " " << k
+                  << "\n";
+      }
+    }
+  }
+}
 // With 85 decimal digits of working precision, evaluate the correction
 // of -log(z1-z0+z0*log(-z0/z2)) - log(-z0) - log(z2). Differentiate
 // H(z+t*v) at t=0, then multiply by H(z)^-1 ds / 2.
@@ -111,6 +142,44 @@ void exponentialCorrection() {
     ++failures;
     std::cerr << "Exponential correction mismatch " << correction.transpose()
               << "\n";
+  }
+}
+void exponentialLimits() {
+  // Retain the original strict test at and around both boundaries.
+  for (bool dual : {false, true})
+    for (double y : {1e-151, 1e-120, 1., 1e120, 1e151})
+      for (double w : {.25 * y, y, 3 * y}) {
+        const double edge =
+            dual ? y * (std::log(y / w) - 1) : y * std::log(w / y);
+        for (double d : {-1., -1e-13, 0., 1e-13, 1.}) {
+          const double x = edge + d * y;
+          const Eigen::Vector3d p(dual ? -y : x, dual ? x : y, w);
+          const bool expected = dual ? x + y - y * std::log(y / w) > 0
+                                     : x < y * std::log(w / y);
+          if (detail::Barrier::exponentialInterior(p, dual) != expected) {
+            ++failures;
+            std::cerr << "Exponential membership mismatch\n";
+          }
+        }
+      }
+  // The compact map must skip all linear rows. Start at .75 and
+  // halve until the first primal step and the second dual step fit.
+  const Cones specs = {ZeroConeT<>(1), ExponentialConeT<>(),
+                       NonnegativeConeT<>(2), ExponentialConeT<>()};
+  detail::ConeSystem cones;
+  Eigen::SparseMatrix<double> A(9, 1);
+  V s = V::Zero(9), z = s, ds = s, dz = s, b = s, h = s, e = V::Ones(9);
+  int degree = 1;
+  cones.setup(specs, A, b, e, h, degree);
+  for (int i : {1, 6}) {
+    s.segment<3>(i) << 0., 1., 2.;
+    z.segment<3>(i) << -1., 0., 1.;
+  }
+  ds[1] = 2.;
+  dz[7] = -8.;
+  if (cones.limit(s, z, ds, dz, .75, .5) != .09375) {
+    ++failures;
+    std::cerr << "Exponential step bound mismatch\n";
   }
 }
 // The fast arithmetic/harmonic bounds must preserve strict membership
@@ -142,7 +211,9 @@ void powerInterior() {
 } // namespace
 int main() {
   repeatedBlocks();
+  exponentialScaling();
   exponentialCorrection();
+  exponentialLimits();
   powerInterior();
   D I = D::Identity(3, 3), O = D::Zero(3, 3);
   D P(3, 3), A(9, 3);

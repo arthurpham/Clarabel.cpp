@@ -90,7 +90,8 @@ def main():
             writer.writerow([name, c, r, ci, ri, c / r])
             report.append(f"| {name} | {c*1000:.3f} | {r*1000:.3f} | {c/r:.3f} |")
             out.flush()
-            print(f"C++ {c*1000:.3f} ms, Rust {r*1000:.3f} ms, ratio {c/r:.3f}")
+            print(f"C++ {c*1000:.3f} ms, Rust {r*1000:.3f} ms, ratio {c/r:.3f}, "
+                  f"C++ iterations {ci}, Rust iterations {ri}")
     headline = f"Median C++ / Rust time ratio {median(ratios):.3f}"
     print(headline)
     if "GITHUB_STEP_SUMMARY" in os.environ:

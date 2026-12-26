@@ -30,7 +30,7 @@ struct ConeSystem {
   std::vector<Block> blocks;
   std::vector<KKTBlock> pattern;
   std::vector<Eigen::MatrixXd> values;
-  bool asymmetric = false, dual = false;
+  bool asymmetric = false, dual = false, onlyExponential = true;
   void setup(const std::vector<SupportedConeT<>> &, M &A, V &b, V &e, V &h,
              int &degree);
   void initialize(V &s, V &z) const;
