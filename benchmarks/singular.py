@@ -141,7 +141,7 @@ def main():
                 cpp += result[1]
                 rust += result[5]
                 if not result[1]:
-                    missed.append((family, i))
+                    missed.append((family, i, result[:5]))
             print(f"{family} C++ {cpp}/270, Rust {rust}/270")
     if driver.returncode or missed:
         raise RuntimeError(f"Native exit code {driver.returncode}, failed cases {missed}")
