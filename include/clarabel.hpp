@@ -1,8 +1,15 @@
 #pragma once
+#include "cones.hpp"
 #include <Eigen/Sparse>
+#include <atomic>
 #include <cstdint>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <optional>
+#include <sstream>
 #include <type_traits>
-#include <vector>
 namespace clarabel {
 enum class SolverStatus {
   Unsolved,
@@ -15,17 +22,26 @@ enum class SolverStatus {
   MaxIterations,
   MaxTime,
   NumericalError,
-  InsufficientProgress
+  InsufficientProgress,
+  CallbackTerminated
 };
-template <class T = double> struct SupportedConeT {
-  size_t dim;
-  bool equality;
+inline std::atomic<double> infinity_bound{1e20};
+inline double get_infinity() { return infinity_bound.load(); }
+inline void set_infinity(double x) {
+  if (!(x > 0))
+    throw std::invalid_argument("infinity bound");
+  infinity_bound = x;
+}
+inline void default_infinity() { set_infinity(1e20); }
+inline void reset_infinity() { set_infinity(1e20); }
+struct ClarabelDirectSolveMethods : std::string {
+  using std::string::string;
+  static constexpr auto AUTO = "auto", QDLDL = "qdldl";
 };
-template <class T = double> struct ZeroConeT : SupportedConeT<T> {
-  explicit ZeroConeT(size_t n) : SupportedConeT<T>{n, true} {}
-};
-template <class T = double> struct NonnegativeConeT : SupportedConeT<T> {
-  explicit NonnegativeConeT(size_t n) : SupportedConeT<T>{n, false} {}
+struct ClarabelCliqueMergeMethods : std::string {
+  using std::string::string;
+  static constexpr auto CLIQUE_GRAPH = "clique_graph",
+                        PARENT_CHILD = "parent_child", NONE = "none";
 };
 template <class T = double> struct DefaultSettings {
   uint32_t max_iter = 200, max_threads = 1, equilibrate_max_iter = 10,
@@ -43,15 +59,30 @@ template <class T = double> struct DefaultSettings {
     static_regularization_proportional = 5e-32,
     dynamic_regularization_eps = 1e-13, dynamic_regularization_delta = 2e-7;
   T iterative_refinement_abstol = 1e-12, iterative_refinement_reltol = 1e-13;
+  double time_limit = std::numeric_limits<double>::infinity();
+  T reduced_tol_infeas_abs = 5e-12, reduced_tol_infeas_rel = 5e-5,
+    reduced_tol_ktratio = 1e-4, min_terminate_step_length = 1e-4,
+    min_switch_step_length = .1, linesearch_backtrack_step = .8,
+    iterative_refinement_stop_ratio = 1;
+  bool presolve_enable = true, input_sparse_dropzeros = false,
+       direct_kkt_solver = true;
+  bool chordal_decomposition_enable = true,
+       chordal_decomposition_compact = true,
+       chordal_decomposition_complete_dual = true;
+  std::string chordal_decomposition_merge_method = "clique_graph";
+  std::string direct_solve_method = "qdldl";
   static DefaultSettings default_settings() { return {}; }
 };
 template <class T = double> struct DefaultInfo {
   SolverStatus status = SolverStatus::Unsolved;
   T cost_primal = 0, cost_dual = 0, res_primal = 0, res_dual = 0, gap_abs = 0,
     gap_rel = 0, ktratio = 0, solve_time = 0;
+  T mu = 0, sigma = 0, step_length = 0, res_primal_inf = 0, res_dual_inf = 0;
   uint32_t iterations = 0;
   struct {
     int threads = 1;
+    bool direct = true;
+    std::string name = "qdldl";
     size_t nnzA = 0, nnzL = 0;
   } linsolver;
 };
@@ -62,6 +93,9 @@ template <class T = double> struct DefaultSolution {
   uint32_t iterations;
   T r_prim, r_dual;
 };
+namespace detail {
+void validate_settings(const DefaultSettings<> &);
+}
 template <class T = double> class DefaultSolver {
   static_assert(std::is_same_v<T, double>);
   using V = Eigen::VectorX<T>;
@@ -71,12 +105,89 @@ template <class T = double> class DefaultSolver {
   std::vector<bool> inequality;
   DefaultSettings<T> settings;
   DefaultInfo<T> stats;
+  std::vector<SupportedConeT<T>> cone_specs;
+  bool conic = false;
+  bool solve_chordal();
+  bool dropped_zeros = false;
+  std::function<bool(const DefaultInfo<T> &)> termination_callback;
+  std::shared_ptr<std::ostream> owned_output;
+  std::ostream *output = &std::cout;
 
 public:
   DefaultSolver(const M &, const V &, const M &, const V &,
                 const std::vector<SupportedConeT<T>> &,
                 DefaultSettings<T> = {});
   void solve();
+  using Values = Eigen::Ref<const V>;
+  using Indices = Eigen::Ref<const Eigen::VectorX<uintptr_t>>;
+  bool is_data_update_allowed() const;
+  void update_P(const M &matrix);
+  void update_P(Values values);
+  void update_P(const T *values, uintptr_t count);
+  void update_P(Indices index, Values values);
+  void update_P(const uintptr_t *index, const T *values, uintptr_t count);
+  void update_A(const M &matrix);
+  void update_A(Values values);
+  void update_A(const T *values, uintptr_t count);
+  void update_A(Indices index, Values values);
+  void update_A(const uintptr_t *index, const T *values, uintptr_t count);
+  void update_q(Values values);
+  void update_q(const T *values, uintptr_t count);
+  void update_q(Indices index, Values values);
+  void update_q(const uintptr_t *index, const T *values, uintptr_t count);
+  void update_b(Values values);
+  void update_b(const T *values, uintptr_t count);
+  void update_b(Indices index, Values values);
+  void update_b(const uintptr_t *index, const T *values, uintptr_t count);
+  template <class PData, class QData, class AData, class BData>
+  void update_data(const PData &, const QData &, const AData &, const BData &);
+#ifdef FEATURE_SERDE
+  void save_to_file(const std::string &) const;
+  static DefaultSolver load_from_file(
+      const std::string &,
+      std::optional<DefaultSettings<T>> override_settings = std::nullopt);
+#endif
+  void set_termination_callback(
+      std::function<bool(const DefaultInfo<T> &)> callback) {
+    termination_callback = std::move(callback);
+  }
+  void set_termination_callback(int (*callback)(DefaultInfo<T> &, void *),
+                                void *data) {
+    if (!callback)
+      throw std::invalid_argument("null callback");
+    termination_callback = [callback, data](DefaultInfo<T> info) {
+      return callback(info, data) != 0;
+    };
+  }
+  void unset_termination_callback() { termination_callback = {}; }
+  void print_to_stdout() {
+    owned_output.reset();
+    output = &std::cout;
+  }
+  void print_to_buffer() {
+    owned_output = std::make_shared<std::ostringstream>();
+    output = owned_output.get();
+  }
+  void print_to_file(const std::string &path) {
+    auto file = std::make_shared<std::ofstream>(path);
+    if (!*file)
+      throw std::runtime_error("cannot open log file");
+    file->setf(std::ios::unitbuf);
+    owned_output = file;
+    output = file.get();
+  }
+  std::string get_print_buffer() const {
+    auto buf = dynamic_cast<std::ostringstream *>(output);
+    if (!buf)
+      throw std::logic_error("no print buffer");
+    return buf->str();
+  }
+  DefaultSettings<T> get_settings() const { return settings; }
+  void update_settings(const DefaultSettings<T> &value) {
+    detail::validate_settings(value);
+    settings = value;
+  }
+
   DefaultInfo<T> info() const { return stats; }
   DefaultSolution<T> solution() {
     return {{x.data(), x.size()}, {z.data(), z.size()}, {s.data(), s.size()},
@@ -91,4 +202,16 @@ DefaultSolver<double>::DefaultSolver(
     const Eigen::SparseMatrix<double> &, const Eigen::VectorXd &,
     const std::vector<SupportedConeT<double>> &, DefaultSettings<double>);
 template <> void DefaultSolver<double>::solve();
+template <> bool DefaultSolver<double>::solve_chordal();
+#ifdef FEATURE_SERDE
+template <> void DefaultSolver<double>::save_to_file(const std::string &) const;
+template <>
+DefaultSolver<double>
+DefaultSolver<double>::load_from_file(const std::string &,
+                                      std::optional<DefaultSettings<double>>);
+#endif
 } // namespace clarabel
+#include "updates.hpp"
+
+#include "builder.hpp"
+#include "float_solver.hpp"

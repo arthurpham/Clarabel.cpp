@@ -74,6 +74,24 @@ void certificates() {
   check(u.status == Status::DualInfeasible && std::abs(u.x[0] - 1) < 1e-8 &&
             (lower * u.x + u.s).norm() < 1e-8,
         "dual certificate");
+
+  // Force the limit between the full and reduced ray thresholds.
+  DefaultSettings<> opt;
+  opt.max_iter = 5;
+  opt.tol_ktratio = 1e-12;
+  infeasible.update_settings(opt);
+  unbounded.update_settings(opt);
+  infeasible.solve();
+  unbounded.solve();
+  const auto p = infeasible.solution(), d = unbounded.solution();
+  check(p.status == Status::AlmostPrimalInfeasible &&
+            std::abs(b.dot(p.z) + 1) < 1e-8 && std::isnan(p.obj_val) &&
+            (A.transpose() * p.z).norm() < opt.reduced_tol_infeas_rel,
+        "reduced primal certificate");
+  check(d.status == Status::AlmostDualInfeasible &&
+            std::abs(d.x[0] - 1) < 1e-8 && std::isnan(d.obj_val) &&
+            (lower * d.x + d.s).norm() < opt.reduced_tol_infeas_rel,
+        "reduced dual certificate");
 }
 // Weighted least squares with zero weights and total variation regularization.
 // Neighboring rows couple coefficients. No dense matrices are constructed.
@@ -194,7 +212,59 @@ void convexRegression() {
         "convex regression objective");
 }
 
+void extremeEqualities() {
+  // The first coefficient cannot be equilibrated with bounded row and
+  // column factors alone. Both z and residuals must use input units.
+  M P(2, 2), A(3, 2);
+  P.setIdentity();
+  A.insert(0, 0) = 1e12;
+  A.insert(1, 1) = 1e3;
+  // An identically zero row must be left alone.
+  V b = Eigen::Vector3d(2e12, -3e3, 0);
+  DefaultSolver<> solver(P, V::Zero(2), A, b, {ZeroConeT<>(3)});
+  solved(solver);
+  auto result = solver.solution();
+  check((result.x - Eigen::Vector2d(2, -3)).norm() < 1e-8 &&
+            (result.x + A.transpose() * result.z).norm() < 1e-8,
+        "extreme equality unscaling");
+}
+
+void presolve() {
+  M P(3, 3), A(6, 3);
+  P.setIdentity();
+  for (int i = 0; i < 3; ++i) {
+    A.insert(i, i) = 2;
+    A.insert(i + 3, i) = -2;
+  }
+  V q = Eigen::Vector3d(3, -2, 1);
+  V b = V::Ones(6);
+  b.head(3).setConstant(1e30);
+  std::vector<SupportedConeT<>> cones{NonnegativeConeT<>(3),
+                                      NonnegativeConeT<>(3)};
+  DefaultSolver<> solver(P, q, A, b, cones);
+  solved(solver);
+  auto r = solver.solution();
+  check(!solver.is_data_update_allowed() && r.z.head(3).isZero() &&
+            r.s.head(3).isConstant(get_infinity()) &&
+            (r.x - Eigen::Vector3d(-.5, 2, -.5)).norm() < 1e-6,
+        "remove a complete cone");
+  b.setConstant(std::numeric_limits<double>::infinity());
+  DefaultSolver<> free(P, q, A, b, cones);
+  solved(free);
+  check((free.solution().x + q).norm() < 1e-8, "remove all constraints");
+  b.setOnes();
+  b[4] = 1e30;
+  DefaultSolver<> mixed(P, q, A, b, {ZeroConeT<>(2), NonnegativeConeT<>(4)});
+  solved(mixed);
+  check(mixed.solution().s[4] == get_infinity() && mixed.solution().z[4] == 0 &&
+            mixed.solution().s.head(2).isZero() &&
+            mixed.info().linsolver.nnzA == 13,
+        "remove inequality after equality rows");
+}
+
 int main() {
+  extremeEqualities();
+  presolve();
   convexRegression();
   apiChecks();
   scalingSweep();

@@ -1,84 +1,233 @@
 #pragma once
 #include "clarabel.hpp"
+#include <algorithm>
+#include <cmath>
+#include <limits>
 #include <stdexcept>
+#include <utility>
 namespace clarabel::detail {
 using V = Eigen::VectorXd;
 using M = Eigen::SparseMatrix<double>;
 struct Failure {};
+// Large second-order cones and generalized powers use a diagonal plus
+// low-rank representation. A positive split means the negative update
+// consists of two disjoint vectors occupying the head and tail rows.
+struct KKTBlock {
+  int start, length;
+  bool expanded = false;
+  int split = 0;
+  int rank() const { return split ? 3 : expanded ? 2 : 0; }
+};
+
 // Row-oriented QDLDL factorization. Each column of unit L stores only
 // entries below its diagonal. The elimination tree gives the dependency
 // order for each sparse triangular solve, independent of the cone scaling.
 class KKT {
   const DefaultSettings<> &opt;
-  int n, N;
+  int n, original, N;
+  std::vector<KKTBlock> pattern;
+  std::vector<int> auxSign;
+  static int extendedSize(int size, const std::vector<KKTBlock> &blocks) {
+    for (const auto &block : blocks) {
+      if (!block.expanded)
+        continue;
+      if (size > std::numeric_limits<int>::max() - block.rank())
+        throw std::length_error(
+            "expanded KKT dimension exceeds sparse index range");
+      size += block.rank();
+    }
+    return size;
+  }
   M K;
   Eigen::PermutationMatrix<Eigen::Dynamic> perm;
-  std::vector<std::vector<int>> reach;
-  struct Entry {
-    int row;
-    double value;
-  };
-  std::vector<std::vector<Entry>> L;
-  V D;
-  V substitute(const V &rhs) const {
-    V y = perm.inverse() * rhs;
-    for (int j = 0; j < N; ++j)
-      for (auto e : L[j])
-        y[e.row] -= e.value * y[j];
+  std::vector<int> diag, blockIndex;
+  std::vector<size_t> reachPtr, colPtr, next;
+  std::vector<int> reach, row;
+  std::vector<double> value;
+  V D, work, x, residual, trial;
+
+  void substitute(V &y) const {
+    for (int j = 0; j < N; ++j) {
+      double v = y[j];
+      for (size_t p = colPtr[j]; p < colPtr[j + 1]; ++p)
+        y[row[p]] -= value[p] * v;
+    }
     y.array() /= D.array();
-    for (int j = N - 1; j >= 0; --j)
-      for (auto e : L[j])
-        y[j] -= e.value * y[e.row];
-    return perm * y;
+    for (int j = N - 1; j >= 0; --j) {
+      double v = y[j];
+      for (size_t p = colPtr[j]; p < colPtr[j + 1]; ++p)
+        v -= value[p] * y[row[p]];
+      y[j] = v;
+    }
   }
 
 public:
-  KKT(const M &P, const M &A, const DefaultSettings<> &cfg, DefaultInfo<> &info)
-      : opt(cfg), n(P.cols()), N(n + A.rows()), K(N, N), perm(N), reach(N),
-        L(N), D(N) {
-    std::vector<Eigen::Triplet<double>> t;
-    for (int j = 0; j < N; ++j)
-      t.emplace_back(j, j, 0);
+  KKT(const M &P, const M &A, const DefaultSettings<> &cfg, DefaultInfo<> &info,
+      const std::vector<KKTBlock> &blocks = {})
+      : opt(cfg), n(P.cols()), original(n + A.rows()),
+        N(extendedSize(original, blocks)), pattern(blocks), K(N, N), perm(N),
+        diag(N), reachPtr(size_t(N) + 1), colPtr(size_t(N) + 1), D(N), work(N),
+        x(N), residual(N), trial(N) {
+    // Assemble only the lower triangle. Include all diagonal slots so that
+    // the sparsity pattern is independent of the numerical cone scaling.
+    uint64_t count = uint64_t(N) + P.nonZeros() + 2 * uint64_t(A.nonZeros());
+    int end = 0;
+    for (auto [start, length, expanded, split] : blocks) {
+      if (start < end || length < (expanded ? 2 : 1) ||
+          length > A.rows() - start || split < 0 || split >= length ||
+          (split && !expanded))
+        throw std::invalid_argument("invalid KKT block");
+      end = start + length;
+      count += uint64_t(length) * (expanded ? 4 : length - 1);
+    }
+    if (count > uint64_t(std::numeric_limits<int>::max()))
+      throw std::length_error("KKT exceeds sparse index capacity");
+    M lower(N, N);
+    lower.reserve((count + N) / 2);
     for (int j = 0; j < n; ++j) {
-      for (M::InnerIterator it(P, j); it; ++it)
-        t.emplace_back(it.row(), j, it.value());
-      for (M::InnerIterator it(A, j); it; ++it) {
-        t.emplace_back(j, n + it.row(), it.value());
-        t.emplace_back(n + it.row(), j, it.value());
+      lower.startVec(j);
+      M::InnerIterator it(P, j);
+      while (it && it.row() < j)
+        ++it;
+      if (!it || it.row() != j)
+        lower.insertBack(j, j) = 0;
+      for (; it; ++it)
+        lower.insertBack(it.row(), j) = it.value();
+      for (M::InnerIterator a(A, j); a; ++a)
+        lower.insertBack(n + a.row(), j) = a.value();
+    }
+    auto block = blocks.begin();
+    end = n;
+    int aux = original;
+    int split = 0;
+    bool sparse = false;
+    for (int j = n; j < N; ++j) {
+      if (block != blocks.end() && j == n + block->start) {
+        end = j + block->length;
+        sparse = block->expanded;
+        if (sparse) {
+          split = block->split ? j + block->split : 0;
+          aux += block->rank();
+        }
+        ++block;
+      }
+      lower.startVec(j);
+      lower.insertBack(j, j) = 0;
+      if (sparse && j < end) {
+        lower.insertBack(aux - (j < split ? 3 : 2), j) = 0;
+        lower.insertBack(aux - 1, j) = 0;
+      } else {
+        for (int i = j + 1; i < end; ++i)
+          lower.insertBack(i, j) = 0;
       }
     }
-    M full(N, N);
-    full.setFromTriplets(t.begin(), t.end());
-    Eigen::AMDOrdering<int>{}(full, perm);
-    K = perm.inverse() * full * perm;
-    std::vector<int> parent(N, -1), seen(N, -1), path;
+    lower.finalize();
+    auto symmetric = lower.selfadjointView<Eigen::Lower>();
+    Eigen::AMDOrdering<int>{}(symmetric, perm);
+    Eigen::PermutationMatrix<Eigen::Dynamic> inverse(perm.inverse());
+    K = symmetric.twistedBy(inverse);
+    // Cache permuted offsets for the two update vectors per block, their
+    // transposes and the auxiliary pivots. The negative updates share one
+    // column of numerical data when their supports do not overlap.
+    auto remember = [&](int i, int j) {
+      const int r = inverse.indices()[i], c = inverse.indices()[j];
+      blockIndex.push_back(int(&K.coeffRef(r, c) - K.valuePtr()));
+    };
+    aux = original;
+    for (auto [start, length, expanded, cut] : blocks) {
+      if (expanded) {
+        const int last = aux + (cut ? 2 : 1);
+        for (int j = 0; j < 2; ++j)
+          for (int i = 0; i < length; ++i) {
+            const int target = j ? last : last - (i < cut ? 2 : 1);
+            remember(n + start + i, target);
+            remember(target, n + start + i);
+          }
+        for (; aux <= last; ++aux) {
+          remember(aux, aux);
+          auxSign.push_back(aux == last ? 1 : -1);
+        }
+      } else {
+        for (int j = 0; j < length; ++j)
+          for (int i = 0; i < length; ++i)
+            if (i != j)
+              remember(n + start + i, n + start + j);
+      }
+    }
+    // Flatten the symbolic reach and allocate the CSC factor once. Row k
+    // appends one entry to each column touched in the elimination tree.
+    std::vector<int> parent(N, -1), seen(N, -1);
+    reach.reserve(K.nonZeros() / 2);
     for (int k = 0; k < N; ++k) {
       seen[k] = k;
-      for (M::InnerIterator it(K, k); it && it.row() <= k; ++it) {
-        ++info.linsolver.nnzA;
-        path.clear();
-        for (int i = it.row(); seen[i] != k; i = parent[i]) {
+      int p = K.outerIndexPtr()[k];
+      while (K.innerIndexPtr()[p] < k) {
+        size_t begin = reach.size();
+        for (int i = K.innerIndexPtr()[p]; seen[i] != k; i = parent[i]) {
           seen[i] = k;
           if (parent[i] < 0)
             parent[i] = k;
-          path.push_back(i);
+          reach.push_back(i);
+          ++colPtr[i + 1];
         }
-        reach[k].insert(reach[k].end(), path.rbegin(), path.rend());
+        std::reverse(reach.begin() + begin, reach.end());
+        ++p;
       }
-      std::reverse(reach[k].begin(), reach[k].end());
-      info.linsolver.nnzL += reach[k].size();
+      diag[k] = p;
+      info.linsolver.nnzA += p + 1 - K.outerIndexPtr()[k];
+      std::reverse(reach.begin() + reachPtr[k], reach.end());
+      reachPtr[k + 1] = reach.size();
     }
+    info.linsolver.nnzL = reach.size();
+    for (int i = 0; i < N; ++i)
+      colPtr[i + 1] += colPtr[i];
+    row.resize(reach.size());
+    value.resize(reach.size());
+    next = colPtr;
+    for (int k = 0; k < N; ++k)
+      for (size_t p = reachPtr[k]; p < reachPtr[k + 1]; ++p)
+        row[next[reach[p]]++] = k;
   }
-  void factor(const V &h) {
+
+  void factor(const V &h, const std::vector<Eigen::MatrixXd> &blocks = {}) {
+    if (blocks.size() != pattern.size())
+      throw std::invalid_argument("missing KKT block values");
+    size_t pos = 0, aux = 0;
+    for (size_t k = 0; k < blocks.size(); ++k) {
+      const auto &block = blocks[k];
+      const auto &[start, length, expanded, cut] = pattern[k];
+      if (block.rows() != length || block.cols() != (expanded ? 2 : length))
+        throw std::invalid_argument("wrong KKT block shape");
+      if (expanded) {
+        // SOC stores unscaled [v u] with pivots ±eta². Generalized
+        // power stores sqrt(mu)*[q+r p] with normalized pivots ±1.
+        double scale = cut ? 1. : h[start + 1];
+        for (int j = 0; j < 2; ++j)
+          for (int i = 0; i < length; ++i) {
+            double v = -scale * block(i, j);
+            K.valuePtr()[blockIndex[pos++]] = v;
+            K.valuePtr()[blockIndex[pos++]] = v;
+          }
+        for (int j = 0; j < pattern[k].rank(); ++j)
+          K.valuePtr()[blockIndex[pos++]] = auxSign[aux++] * scale;
+      } else {
+        for (int j = 0; j < length; ++j)
+          for (int i = 0; i < length; ++i)
+            if (i != j)
+              K.valuePtr()[blockIndex[pos++]] = -block(i, j);
+      }
+    }
+    double norm = 0;
     for (int j = 0; j < N; ++j) {
       int i = perm.indices()[j];
-      if (i >= n)
-        K.coeffRef(j, j) = -h[i - n];
+      auto &d = K.valuePtr()[diag[j]];
+      if (i >= n && i < original)
+        d = -h[i - n];
+      norm = std::max(norm, std::abs(d));
     }
     double reg = opt.static_regularization_enable
                      ? opt.static_regularization_constant +
-                           opt.static_regularization_proportional *
-                               K.diagonal().lpNorm<Eigen::Infinity>()
+                           opt.static_regularization_proportional * norm
                      : 0;
     // An unexpected pivot sign can signal cancellation in a nearly
     // singular Schur complement. Retry once with a stronger signed shift
@@ -92,30 +241,34 @@ public:
 
 private:
   bool factorNumeric(double reg, bool retry) {
-    for (auto &column : L)
-      column.clear();
-    V y = V::Zero(N);
+    next = colPtr;
+    V &y = work;
+    y.setZero();
     for (int k = 0; k < N; ++k) {
-      for (M::InnerIterator it(K, k); it && it.row() <= k; ++it)
-        y[it.row()] = it.value();
-      int sign = perm.indices()[k] < n ? 1 : -1;
+      for (int p = K.outerIndexPtr()[k]; p < diag[k]; ++p)
+        y[K.innerIndexPtr()[p]] = K.valuePtr()[p];
+      int index = perm.indices()[k];
+      int sign = index < n          ? 1
+                 : index < original ? -1
+                                    : auxSign[index - original];
       // For nearly active inequalities a fixed shift can dominate s/z
       // and prevent refinement from recovering the unshifted solution.
       // Limit the first shift to 1% of s/z. Keep the full shift on zero
       // (equality) diagonals and on the safety retry.
+      double d = K.valuePtr()[diag[k]];
       double shift = reg;
-      if (retry && sign < 0 && y[k] < 0)
-        shift = std::min(reg, -0.01 * y[k]);
-      double d = y[k] + sign * shift;
-      y[k] = 0;
-      for (int i : reach[k]) {
+      if (retry && sign < 0 && d < 0)
+        shift = std::min(reg, -0.01 * d);
+      d += sign * shift;
+      for (size_t p = reachPtr[k]; p < reachPtr[k + 1]; ++p) {
+        int i = reach[p];
         double v = y[i];
         y[i] = 0;
-        for (auto e : L[i])
-          y[e.row] -= e.value * v;
+        for (size_t t = colPtr[i]; t < next[i]; ++t)
+          y[row[t]] -= value[t] * v;
         double l = v / D[i];
         d -= v * l;
-        L[i].push_back({k, l});
+        value[next[i]++] = l;
       }
       if (retry && (!std::isfinite(d) || sign * d <= 0))
         return false;
@@ -132,33 +285,55 @@ private:
   }
 
 public:
-  V solve(const V &rhs) const {
-    V x = substitute(rhs);
-    // Refine against the unregularized matrix in permuted coordinates.
-    if (opt.iterative_refinement_enable) {
-      auto residual = [&](const V &u) -> V {
-        return rhs - perm * (K * (perm.inverse() * u));
-      };
-      V r = residual(x);
+  V solve(const V &rhs) {
+    // Apply the permutation only at entry/exit. All substitutions and
+    // refinement residuals use the same permuted coordinates.
+    if (N == original) {
+      work = perm.inverse() * rhs;
+    } else {
+      for (int j = 0; j < N; ++j) {
+        int i = perm.indices()[j];
+        work[j] = i < original ? rhs[i] : 0;
+      }
+    }
+    x = work;
+    substitute(x);
+    if (opt.iterative_refinement_enable && opt.iterative_refinement_max_iter) {
+      residual.noalias() = K * x;
+      residual = work - residual;
+      double norm = residual.lpNorm<Eigen::Infinity>();
       double tol =
           opt.iterative_refinement_abstol +
           opt.iterative_refinement_reltol * rhs.lpNorm<Eigen::Infinity>();
       // Try one correction even for small residuals. The global RHS norm
       // can mask a regularization error in a much smaller equation.
-      for (unsigned i = 0; i < opt.iterative_refinement_max_iter &&
-                           (i == 0 || r.lpNorm<Eigen::Infinity>() > tol);
+      for (unsigned i = 0;
+           i < opt.iterative_refinement_max_iter && (i == 0 || norm > tol);
            ++i) {
-        V trial = x + substitute(r), next = residual(trial);
-        if (!next.allFinite() ||
-            next.lpNorm<Eigen::Infinity>() >= r.lpNorm<Eigen::Infinity>())
+        substitute(residual);
+        trial = x + residual;
+        residual.noalias() = K * trial;
+        residual = work - residual;
+        double candidate = residual.lpNorm<Eigen::Infinity>();
+        if (!residual.allFinite() || candidate >= norm)
           break;
         x.swap(trial);
-        r.swap(next);
+        if (norm < opt.iterative_refinement_stop_ratio * candidate)
+          break;
+        norm = candidate;
       }
     }
     if (!x.allFinite())
       throw Failure{};
-    return x;
+    if (N == original)
+      return perm * x;
+    V result(original);
+    for (int j = 0; j < N; ++j) {
+      int i = perm.indices()[j];
+      if (i < original)
+        result[i] = x[j];
+    }
+    return result;
   }
 };
 } // namespace clarabel::detail

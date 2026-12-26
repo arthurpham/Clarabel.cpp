@@ -1,10 +1,10 @@
 # Maros–Mészáros benchmark
 
 The public [Maros–Mészáros collection](https://github.com/qpsolvers/maros_meszaros_qpbenchmark/tree/afa738d9a66aca7f5ae223034c72f2e9c6866aff/data)
-contains 138 convex QPs. GitHub Actions checks ten of them on Linux for each
-PR and push to main. Running **Compare with official Clarabel** manually
-from the Actions tab also benchmarks all 138. Download the
-`maros-meszaros` artifact for per-problem results.
+contains 138 convex QPs. GitHub Actions checks ten of them on Linux and
+Windows for both 32-bit and 64-bit C++ builds on each PR and push to main. Running **Compare with official Clarabel** manually
+from the Actions tab also benchmarks all 138 on 64-bit Linux. Download the
+corresponding `maros-meszaros-<os>-<bits>` artifact for per-problem results.
 
 ## Reproduce locally
 
@@ -36,12 +36,34 @@ invalid input fails either run.
   A mismatch can reflect a problem in either solver. The comparison does
   not establish an independent optimum.
 - Both use one thread and sparse LDLᵀ. The Rust reference uses Clarabel
-  0.11.1 with QDLDL. Times are single observations from each solver's
-  internal timer. Setup boundaries differ, so ratios are indicative only.
+  0.11.1 with QDLDL. The C++ driver times solver construction through
+  solution retrieval. Rust reports its internal setup and solve time through
+  its Python binding. Parsing, process startup, and binding conversions are
+  excluded. Single observations are sensitive to runner load.
 - `--timeout SECONDS` defaults to 120. It limits the native subprocess
   (including input transfer and parsing) and sets the Rust solver's internal
   time limit, which can be exceeded during an iteration. Timed-out runs
   are excluded from the median time ratio.
+
+## Repeated timing comparison
+
+Use a Release build on a quiet machine. The following commands time the
+ten smoke problems and a larger sample separately.
+
+```sh
+python benchmarks/timing.py build/benchmark_driver ../maros-data/data --output timing.csv
+python benchmarks/timing.py build/benchmark_driver ../maros-data/data --cases AUG2D AUG2DQP CONT-050 CVXQP2_M DTOC3 HUES-MOD LISWET3 QPILOTNO QSHIP04L STADAT2 --output larger.csv
+```
+
+Each problem uses one discarded warmup pair and seven measured pairs
+(change with `--repeats`). Execution order alternates. Each run constructs a
+fresh solver using that implementation's default numerical settings and
+must pass the same numerical checks as the smoke suite. The CSV gives the
+median time for each solver per problem and the ratio of those medians. A
+ratio below 1 means the C++ run was faster. The summary gives each problem
+equal weight. CI reports timings without a hard time threshold because
+contention can change results, especially on shared runners. In 32-bit C++
+jobs the reference still uses the 64-bit Python wheel.
 
 ## Independent checks
 

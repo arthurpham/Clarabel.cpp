@@ -1,0 +1,179 @@
+// Fixtures adapted from Clarabel.rs tests/basic_{socp,expcone,powcone,
+// genpowcone,sdp} and mixed_conic. Oxford Control Group, Apache-2.0.
+#include <clarabel.hpp>
+#include <iostream>
+using namespace clarabel;
+using D = Eigen::MatrixXd;
+using V = Eigen::VectorXd;
+using Cones = std::vector<SupportedConeT<>>;
+using Status = SolverStatus;
+namespace {
+int failures = 0;
+V check(const char *name, const D &P, const V &q, const D &A, const V &b,
+        Cones cones, Status expected, double objective = 0, double tol = 1e-6,
+        DefaultSettings<> opt = {}) {
+  DefaultSolver<> solver(P.sparseView(), q, A.sparseView(), b, cones, opt);
+  solver.solve();
+  auto r = solver.solution();
+  bool ok = r.status == expected;
+  if (expected == Status::Solved) {
+    ok &= std::abs(r.obj_val - objective) < tol &&
+          std::abs(r.obj_val_dual - objective) < tol &&
+          r.r_prim <= opt.tol_feas && r.r_dual <= opt.tol_feas;
+  } else if (expected == Status::PrimalInfeasible) {
+    ok &= std::isnan(r.obj_val) && std::abs(b.dot(r.z) + 1) < 1e-8 &&
+          (A.transpose() * r.z).lpNorm<Eigen::Infinity>() < 1e-8;
+  } else if (expected == Status::DualInfeasible) {
+    ok &= std::isnan(r.obj_val) && std::abs(q.dot(r.x) + 1) < 1e-8 &&
+          (A * r.x + r.s).lpNorm<Eigen::Infinity>() < 1e-8 &&
+          (P * r.x).lpNorm<Eigen::Infinity>() < 1e-8;
+  }
+  if (!ok) {
+    ++failures;
+    std::cerr << name << " status " << int(r.status) << " obj " << r.obj_val
+              << " dual " << r.obj_val_dual << " residuals " << r.r_prim << " "
+              << r.r_dual << " iter " << r.iterations << "\n";
+  }
+  return r.x;
+}
+} // namespace
+int main() {
+  D I = D::Identity(3, 3), O = D::Zero(3, 3);
+  D P(3, 3), A(9, 3);
+  P << 1.4652521089139698, .6137176286085666, -1.1527861771130112,
+      .6137176286085666, 2.219109946678485, -1.4400420548730628,
+      -1.1527861771130112, -1.4400420548730628, 1.6014483534926371;
+  A << 2 * I, -2 * I, I;
+  V b(9), q(3);
+  q << .1, -2, 1;
+  b << V::Ones(6), V::Zero(3);
+  Cones soc{NonnegativeConeT<>(6), SecondOrderConeT<>(3)};
+  V x = check("SOC", P, q, A, b, soc, Status::Solved, -.84590, 1e-4);
+  if ((x - Eigen::Vector3d(-.5, .435603, -.245459)).norm() > 1e-4)
+    ++failures;
+  b[6] = -10;
+  check("SOC infeasible", P, q, A, b, soc, Status::PrimalInfeasible);
+  A.resize(5, 3);
+  A << -I, I.bottomRows(2);
+  q << -1, 0, 0;
+  b.resize(5);
+  b << 0, 0, 0, 1, std::exp(5.);
+  Cones exp{ExponentialConeT<>(), ZeroConeT<>(2)};
+  x = check("exp", O, q, A, b, exp, Status::Solved, -5);
+  if ((x - Eigen::Vector3d(5., 1., std::exp(5.))).norm() > 1e-6)
+    ++failures;
+  b[4] = -1;
+  check("exp infeasible", O, q, A, b, exp, Status::PrimalInfeasible);
+  check("exp unbounded", O, q, -I, V::Zero(3), {ExponentialConeT<>()},
+        Status::DualInfeasible);
+  D J = D::Identity(6, 6);
+  A.resize(8, 6);
+  A << -J, 1, 2, 0, 3, 0, 0, 0, 0, 0, 0, 1, 0;
+  b.resize(8);
+  b << V::Zero(6), 3, 1;
+  q.resize(6);
+  q << 0, 0, -1, 0, 0, -1;
+  check("power", D::Zero(6, 6), q, A, b,
+        {PowerConeT<>(.6), PowerConeT<>(.1), ZeroConeT<>(2)}, Status::Solved,
+        -1.8458, 1e-3);
+  check("generalized power", D::Zero(6, 6), q, A, b,
+        {GenPowerConeT<>({.6, .4}, 1), GenPowerConeT<>({.1, .9}, 1),
+         ZeroConeT<>(2)},
+        Status::Solved, -1.8458, 1e-3);
+  b.resize(6);
+  b << -3, 1, 4, 1, 2, 5;
+  x = check("SDP", J, V::Zero(6), J, b,
+            {PSDTriangleConeT<>(3), PSDTriangleConeT<>(0)}, Status::Solved,
+            4.840076866013861);
+  V ref(6);
+  ref << -3.0729833267361095, .3696004167288786, -.022226685581313674,
+      .31441213129613066, -.026739700851545107, -.016084530571308823;
+  if ((x - ref).norm() > 1e-6) {
+    ++failures;
+    std::cerr << "SDP x error " << (x - ref).norm() << "\n";
+  }
+  A.resize(12, 6);
+  A << J, -J;
+  b.conservativeResize(12);
+  b.tail(6).setZero();
+  check("SDP infeasible", J, V::Zero(6), A, b,
+        {PSDTriangleConeT<>(3), PSDTriangleConeT<>(3)},
+        Status::PrimalInfeasible);
+  A.resize(15, 3);
+  A << I, I, I, I, I;
+  for (double threshold : {.1, .999}) {
+    DefaultSettings<> opt;
+    opt.min_switch_step_length = threshold;
+    check("mixed", I, V::Ones(3), A, V::Zero(15),
+          {ZeroConeT<>(3), NonnegativeConeT<>(3), SecondOrderConeT<>(3),
+           PowerConeT<>(.5), ExponentialConeT<>()},
+          Status::Solved, 0, 1e-8, opt);
+  }
+  for (auto cone : Cones{PowerConeT<>(1.), GenPowerConeT<>({.1, .2}, 1),
+                         GenPowerConeT<>({-.5, 1.5}, 1)}) {
+    try {
+      DefaultSolver<> invalid(I.sparseView(), V::Zero(3), I.sparseView(),
+                              V::Zero(3), {cone});
+      ++failures;
+    } catch (const std::invalid_argument &) {
+    }
+  }
+  // An expanded SOC uses two auxiliary rows, keeping storage linear.
+  const int n = 2049;
+  Eigen::SparseMatrix<double> lhs(n, 1), zero(1, 1);
+  lhs.insert(0, 0) = -1;
+  V rhs = V::Ones(n);
+  rhs[0] = 0;
+  DefaultSolver<> large(zero, V::Ones(1), lhs, rhs, {SecondOrderConeT<>(n)});
+  large.solve();
+  if (large.info().status != Status::Solved ||
+      std::abs(large.info().cost_primal - std::sqrt(n - 1.)) > 1e-6 ||
+      large.info().linsolver.nnzA >= 4 * n) {
+    std::cerr << "large SOC " << int(large.info().status) << " "
+              << large.info().cost_primal << " " << large.info().linsolver.nnzA
+              << "\n";
+    ++failures;
+  }
+  // Rust sdp_chordal fixture with the same optimum for all decompositions.
+  const double t = std::sqrt(2.);
+  int outer[] = {0, 1, 4, 5, 8, 9, 10, 13, 16},
+      inner[] = {24, 7, 10, 22, 8, 12, 15, 25, 9, 13, 18, 21, 26, 0, 23, 27};
+  double data[] = {-1, -t, -1, -1, -t, -t, -1, -1,
+                   -t, -t, -t, -1, -1, -1, -1, -1};
+  A = Eigen::Map<Eigen::SparseMatrix<double>>(28, 8, 16, outer, inner, data);
+  b = V::Zero(28);
+  b.head(7) << 0, 3, 2 * t, 2, t, t, 3;
+  q = V::Zero(8);
+  q[0] = -1;
+  for (bool compact : {false, true})
+    for (bool complete : {false, true})
+      for (auto merge : {"clique_graph", "parent_child", "none"}) {
+        DefaultSettings<> opt;
+        opt.chordal_decomposition_compact = compact;
+        opt.chordal_decomposition_complete_dual = complete;
+        opt.chordal_decomposition_merge_method = merge;
+        opt.max_iter = 50;
+        check("chordal", D::Zero(8, 8), q, A, b,
+              {NonnegativeConeT<>(1), PSDTriangleConeT<>(6),
+               PowerConeT<>(1. / 3), PowerConeT<>(.5)},
+              Status::Solved, -std::cbrt(5.), 1e-6, opt);
+      }
+  // The norm of 1024 ones is 32.
+  Eigen::SparseMatrix<double> gp(1026, 1);
+  gp.insert(0, 0) = -1;
+  gp.insert(1, 0) = -1;
+  V gb = V::Ones(1026);
+  gb.head(2).setZero();
+  DefaultSolver<> gen(zero, V::Ones(1), gp, gb,
+                      {GenPowerConeT<>({.4, .6}, 1024)});
+  gen.solve();
+  if (gen.info().status != Status::Solved ||
+      std::abs(gen.info().cost_primal - 32) > 1e-6 ||
+      gen.info().linsolver.nnzA >= 5000) {
+    std::cerr << "large generalized power " << int(gen.info().status) << " "
+              << gen.info().cost_primal << " " << gen.info().linsolver.nnzA
+              << "\n";
+    ++failures;
+  }
+  return failures != 0;
+}

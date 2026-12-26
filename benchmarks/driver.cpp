@@ -1,4 +1,5 @@
 // Read one sparse QP in coordinate form. Keep parsing outside the solver timer.
+#include <chrono>
 #include <clarabel.hpp>
 #include <iomanip>
 #include <iostream>
@@ -35,14 +36,18 @@ int main(int argc, char **argv) {
     std::cin >> v;
   for (auto &v : b)
     std::cin >> v;
-  clarabel::DefaultSolver<> solver(
-      P, q, A, b,
-      {clarabel::ZeroConeT<>(e), clarabel::NonnegativeConeT<>(m - e)});
+  std::vector<clarabel::SupportedConeT<>> cones{
+      clarabel::ZeroConeT<>(e), clarabel::NonnegativeConeT<>(m - e)};
+  // Match Clarabel.rs's setup + solve timer. Exclude parsing and formatting.
+  using Clock = std::chrono::steady_clock;
+  auto start = Clock::now();
+  clarabel::DefaultSolver<> solver(P, q, A, b, cones);
   solver.solve();
   const auto r = solver.solution();
+  const auto seconds = std::chrono::duration<double>(Clock::now() - start);
   std::cout << std::setprecision(17) << int(r.status) << ' ' << r.obj_val << ' '
             << r.r_prim << ' ' << r.r_dual << ' ' << r.iterations << ' '
-            << r.solve_time << '\n';
+            << seconds.count() << '\n';
   if (argc == 2 && std::string_view(argv[1]) == "--vectors") {
     for (auto value : r.x)
       std::cout << value << ' ';
