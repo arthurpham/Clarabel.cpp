@@ -1,0 +1,42 @@
+name: Profile Win32 QP changes against PR 19 and Rust i686
+on:
+  push:
+    branches: [perf/win32-qp-probes]
+permissions:
+  contents: read
+  actions: read
+env:
+  OPENBLAS_NUM_THREADS: 1
+  PYTHONUTF8: '1'
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51994004449
+          name: solvers
+          path: bin
+      - name: Build the Release library for 32-bit Windows
+        shell: bash
+        run: |
+          python -m pip install cmeel-eigen==3.4.1
+          prefix=$(python -c 'import sysconfig, pathlib; print((pathlib.Path(sysconfig.get_path("purelib")) / "cmeel.prefix").as_posix())')
+          cmake -S . -B build -A Win32 -DCMAKE_PREFIX_PATH="$prefix" -DCLARABEL_EXPECTED_BITS=32 -DCLARABEL_REFERENCE_TESTS=ON
+          cmake --build build --config Release --parallel 3 --target benchmark_driver
+          cp build/Release/clarabel.lib bin/
+          cp build/Release/benchmark_driver.exe bin/check.exe
+          cp benchmarks/paired20.py bin/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: solvers
+          path: bin/
+          retention-days: 7
