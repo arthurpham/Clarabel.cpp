@@ -273,9 +273,10 @@ template <> void DefaultSolver<double>::solve() {
       // Leave a larger margin from the boundary on the recovery pass.
       retry.max_step_fraction = std::min(o.max_step_fraction, .95);
     }
-    solve_ipm(!conic, elapsed(), retry);
+    solve_ipm(true, elapsed(), retry);
     if (preserve && (I.status == Status::NumericalError ||
                      I.status == Status::InsufficientProgress ||
+                     I.status == Status::MaxTime ||
                      I.status == Status::MaxIterations)) {
       const auto count = I.iterations;
       I = previous;
@@ -291,7 +292,7 @@ template <> void DefaultSolver<double>::solve() {
 }
 
 template <>
-bool DefaultSolver<double>::solve_ipm(bool rowOnly, double alreadyElapsed,
+bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
                                       const DefaultSettings<> &o) {
   const auto start = std::chrono::steady_clock::now();
   auto elapsed = [&] {
@@ -300,7 +301,10 @@ bool DefaultSolver<double>::solve_ipm(bool rowOnly, double alreadyElapsed,
                .count();
   };
   auto &I = stats;
+  // An unsuccessful presolve can consume iterations before the first
+  // full solve. Only explicit restarts change the IPM strategy.
   const auto first = I.iterations;
+  const bool rowOnly = restart && !conic;
   const int n = q.size(), m = b.size();
   M H = P, B = A;
   V g = q, f = b;
@@ -318,7 +322,7 @@ bool DefaultSolver<double>::solve_ipm(bool rowOnly, double alreadyElapsed,
   // Only a certificate retry keeps equilibration enabled. Shorter
   // geometric steps can help when the homogeneous scale tends to zero.
   const bool refineCorrector =
-      denseAsymmetric && (!first || !o.equilibrate_enable);
+      denseAsymmetric && (!restart || !o.equilibrate_enable);
   x.setZero();
   s.setZero();
   z.setZero();
@@ -349,7 +353,7 @@ bool DefaultSolver<double>::solve_ipm(bool rowOnly, double alreadyElapsed,
     row += count;
   }
   const bool mixed = !conic && !ranges.empty();
-  const bool canRestart = !first && (mixed || denseAsymmetric) && !rowOnly &&
+  const bool canRestart = !restart && (mixed || denseAsymmetric) &&
                           o.equilibrate_enable && o.equilibrate_max_iter;
   double best = std::numeric_limits<double>::infinity();
   unsigned lastProgress = 0;
