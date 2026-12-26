@@ -1,14 +1,25 @@
 # Clarabel.cpp
 
-Clarabel.cpp is a native C++17 solver for sparse convex quadratic programs
-with linear equality and inequality constraints. It uses Eigen 3.4 and
+Clarabel.cpp is a native C++17 solver for sparse convex conic programs
+with linear or quadratic objectives. It uses Eigen 3.4 and
 requires no Rust runtime.
 
 Minimize `0.5 xᵀPx + qᵀx` subject to `Ax + s = b`.
 Rows in a zero cone impose equality. Rows in a nonnegative cone impose
 `Ax <= b`. Cone sizes must cover the rows in order. Supply a symmetric
 positive semidefinite Hessian or just its upper triangle. Only the upper
-triangle is read. Convexity is assumed. Inputs must be finite.
+triangle is read. Convexity is assumed. Use finite data except for unbounded
+upper inequalities, where positive infinity is supported.
+
+| Cone in row order | Slack condition |
+| --- | --- |
+| `ZeroConeT<>(n)` | All n entries equal zero |
+| `NonnegativeConeT<>(n)` | All n entries are nonnegative |
+| `SecondOrderConeT<>(n)` | First entry bounds the Euclidean norm of the rest |
+| `ExponentialConeT<>()` | Closure of y exp(x/y) ≤ z for y > 0 |
+| `PowerConeT<>(a)` | xᵃ y¹⁻ᵃ ≥ abs(z) with nonnegative x and y, 0 < a < 1 |
+| `GenPowerConeT<>({.2,.3,.5}, k)` | Weighted geometric mean of the first three nonnegative entries bounds the norm of the last k. Supply any positive weights summing to one |
+| `PSDTriangleConeT<>(n)` | n(n+1)/2 entries of a positive semidefinite matrix, packed by upper column with off-diagonals multiplied by √2 |
 
 ## Build and test
 
@@ -19,6 +30,17 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 (cd build && ctest --output-on-failure)
 ```
+
+For Windows Visual Studio builds select `-A Win32` or `-A x64` when
+configuring, then build with `--config Release` and run CTest with
+`-C Release`. On x86-64 Linux use the default toolchain for 64 bits. For
+32 bits install the multilib C++ toolchain and configure a separate build
+with `-DCMAKE_CXX_FLAGS="-m32 -msse2 -mfpmath=sse"`. CI checks the target
+pointer size with `-DCLARABEL_EXPECTED_BITS=32` or `64`.
+
+Set `-DCLARABEL_JSON=ON` to enable `save_to_file` and static
+`load_from_file`. This option uses nlohmann_json 3.10+ or downloads a
+pinned release at configure time.
 
 The GitHub Actions workflow compares both objective values against the official
 Rust solver through its Python bindings on 100 rank-deficient QPs and 20
@@ -34,6 +56,15 @@ summary reports the maximum scaled errors. To reproduce locally, install
 `clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3` with Python 3.12 and add
 `-DCLARABEL_REFERENCE_TESTS=ON` to the configure command.
 
+A separate workflow builds the 50 unmodified tests from the
+[official C++ wrapper](https://github.com/oxfordcontrol/Clarabel.cpp/tree/0de6259a3edfd5cc041ec42b2148599ce63e73cb/tests)
+against this library on Linux.
+
+The comparison also includes 42 seeded problems with individual and mixed
+cones. It checks statuses, primal and dual objectives, residuals and the
+unique optimizer. The native tests exercise conic infeasibility, sparse
+cone expansions, chordal PSD decompositions and solver controls.
+
 The native suite checks 360 scalar LPs and QPs against analytic optima across
 different coefficient scales. It also includes a synthetic weighted least-squares problem with 2,100 variables,
 10,500 linear constraints, a singular Hessian, and total variation regularization.
@@ -41,7 +72,7 @@ different coefficient scales. It also includes a synthetic weighted least-square
 ## Use
 
 Add this directory with CMake's `add_subdirectory` and link
-`clarabel::clarabel`. The double-precision API follows the
+`clarabel::clarabel`. The API follows the
 [official wrapper](https://github.com/oxfordcontrol/Clarabel.cpp) for the
 supported subset.
 
@@ -69,25 +100,59 @@ int main() {
 
 Solution vectors are views into the solver. Copy them before another solve
 or solver destruction. Inspect `info()` for original-unit costs, normalized
-infinity-norm residuals, absolute and relative gap, and factor statistics.
+Euclidean residuals, absolute and relative gap, and factor statistics.
 The default feasibility tolerance is 1e-8. Either gap tolerance may pass.
 `AlmostSolved` uses relaxed tolerances. For primal infeasibility, z is
 normalized to bᵀz = -1. For dual infeasibility, x and s are normalized to
 qᵀx = -1. Objectives are NaN for certificates. On an iteration limit or
 numerical error, the iterate has no optimality guarantee.
 
+## Solver controls
+
+- Change tolerances, iteration and time limits using `DefaultSettings<>` or
+  `DefaultSettingsBuilder<>::default_settings().max_iter(50).build()`.
+  Call `update_settings` to change settings on a solver.
+- Each solver keeps the value of `get_infinity()` from construction for
+  presolve and data updates. Use `set_infinity(value)` or
+  `default_infinity()` to change the threshold for future solvers.
+- Register a predicate with `set_termination_callback`. It receives a
+  `const DefaultInfo<>&` each iteration. Returning true stops the solve with
+  `CallbackTerminated`. The two-argument callback and userdata API also works.
+- Use `print_to_buffer()`, `get_print_buffer()`, `print_to_file(path)` and
+  `print_to_stdout()` with `verbose = true`.
+- Check `is_data_update_allowed()` before calling `update_P`, `update_q`,
+  `update_A`, `update_b` or `update_data`. Matrix updates preserve CSC
+  sparsity. Value indices are zero-based and count only the upper triangle
+  of P. Call `solve()` again to recompute scaling and factorization.
+- `DefaultSolver<float>` accepts float data and returns float vectors. It
+  widens inputs to double for the solve. Diagnostics describe the iterate
+  before rounding to float.
+
 ## Implementation
 
 The homogeneous embedding and Mehrotra steps in src/solver.cpp adapt the
 [Clarabel.rs default solver](https://github.com/oxfordcontrol/Clarabel.rs/tree/b6aa0421ec818a31c7f26ada8f6cef2558c768bf/src/solver/implementations/default)
-to polyhedral cones. Ruiz scaling is undone for termination and output.
+to C++. Ruiz scaling is undone for termination and output. The QP path
+pre-normalizes large equality rows when their magnitudes exceed the
+combined row and column scaling range. Conic blocks use a common row
+scale to preserve cone membership. Large second-order and generalized
+power blocks use low-rank sparse expansions. Sparse PSD blocks support
+compact and separate linking equations and optional dual completion.
+Clique ordering and merging heuristics can differ from upstream.
 src/kkt.hpp implements a single-threaded QDLDL-style sparse LDLᵀ method
 with Eigen CSC and AMD, signed static and dynamic regularization, and
 refinement against the original KKT matrix. Each solve starts fresh.
-The solver supports double precision and 32-bit sparse indices. It omits
-nonpolyhedral cones, presolve, alternative backends and incremental updates.
+Both target architectures use 32-bit sparse indices. Large problems must
+fit the index range and process address space. The native backend accepts
+`"auto"` or `"qdldl"` and runs on one thread. The optional Rust faer and
+PARDISO backends are unavailable. The C++ implementation has its own ABI.
 Numerical behavior and settings can differ from upstream.
-The default static regularization constant is 1e-10. When both regularization
+The default static regularization constant is 1e-10. The refinement stop
+ratio defaults to 1 to accept any improvement. The minimum step length
+defaults to zero because tiny positive steps can precede recovery on
+ill-conditioned problems. To use the corresponding Rust defaults, set
+`static_regularization_constant` to 1e-8, `iterative_refinement_stop_ratio`
+to 5 and `min_terminate_step_length` to 1e-4. When both regularization
 modes are enabled and the shift is below 1e-8, the first factorization
 caps each inequality shift at 1% of its slack-to-multiplier ratio. This
 keeps the shift small as constraints become active. A nonfinite or
@@ -103,5 +168,16 @@ See LICENSE.md for Apache 2.0 terms.
 ## Portability and public benchmarks
 
 GitHub Actions builds the native and reference suites on Linux, Windows
-(MSVC) and macOS. Linux also runs the [Maros–Mészáros regression cases](benchmarks/README.md).
+(MSVC and ClangCL) and macOS. Use `-T ClangCL` to select ClangCL with
+the Visual Studio generator. ClangCL is recommended for performance on
+Windows, especially for Win32. Linux and Windows run the
+[Maros–Mészáros regression cases](benchmarks/README.md). Linux x64 also
+checks 15 independent objective bounds and the original QBEACONF and BOYD2
+inputs against converged reference solutions. For BOYD2, the reference
+normalizes the equality rows to avoid hitting its iteration limit.
+The same jobs run 276 additional conic problems, including large
+second-order and generalized power cones, and report timings by cone family.
 The full 138-problem comparison is available through a manual workflow run.
+Windows and Linux jobs also publish repeated timing measurements against
+single-threaded Rust QDLDL. Both 32-bit and 64-bit C++ programs run as
+separate processes alongside the official 64-bit Python wheel.

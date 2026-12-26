@@ -1,6 +1,7 @@
 // Adapted from Clarabel.rs default solver, Copyright 2022 University of
-// Oxford Control Group, Apache-2.0. Specialized to polyhedral cones in C++.
-#include "kkt.hpp"
+// Oxford Control Group, Apache-2.0.
+#include "conic.hpp"
+#include "scaling.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -12,61 +13,10 @@ namespace {
 bool finite(const M &a) {
   return Eigen::Map<const V>(a.valuePtr(), a.nonZeros()).allFinite();
 }
-double inf(const V &a) { return a.size() ? a.lpNorm<Eigen::Infinity>() : 0; }
-struct Scaling {
-  V d, e;
-  double cost = 1;
-  Scaling(M &P, V &q, M &A, V &b, const DefaultSettings<> &opt)
-      : d(V::Ones(q.size())), e(V::Ones(b.size())) {
-    if (!opt.equilibrate_enable)
-      return;
-    auto scale = [&](double norm, double previous) {
-      return std::clamp(previous / std::sqrt(norm > 0 ? norm : 1),
-                        opt.equilibrate_min_scaling,
-                        opt.equilibrate_max_scaling) /
-             previous;
-    };
-    for (unsigned k = 0; k < opt.equilibrate_max_iter; ++k) {
-      V dx = V::Zero(d.size()), de = V::Zero(e.size());
-      for (int j = 0; j < A.cols(); ++j) {
-        for (M::InnerIterator it(P, j); it; ++it)
-          dx[j] = std::max(dx[j], std::abs(it.value()));
-        for (M::InnerIterator it(A, j); it; ++it) {
-          dx[j] = std::max(dx[j], std::abs(it.value()));
-          de[it.row()] = std::max(de[it.row()], std::abs(it.value()));
-        }
-      }
-      for (int i = 0; i < dx.size(); ++i)
-        dx[i] = scale(dx[i], d[i]);
-      for (int i = 0; i < de.size(); ++i)
-        de[i] = scale(de[i], e[i]);
-      d.array() *= dx.array();
-      e.array() *= de.array();
-      q.array() *= dx.array();
-      b.array() *= de.array();
-      double total = 0;
-      for (int j = 0; j < A.cols(); ++j) {
-        double norm = 0;
-        for (M::InnerIterator it(P, j); it; ++it) {
-          it.valueRef() *= dx[j] * dx[it.row()];
-          norm = std::max(norm, std::abs(it.value()));
-        }
-        total += norm;
-        for (M::InnerIterator it(A, j); it; ++it)
-          it.valueRef() *= dx[j] * de[it.row()];
-      }
-      double norm = std::max(total / q.size(), inf(q));
-      if (norm > 0) {
-        double c = std::clamp(cost / norm, opt.equilibrate_min_scaling,
-                              opt.equilibrate_max_scaling) /
-                   cost;
-        P *= c;
-        q *= c;
-        cost *= c;
-      }
-    }
-  }
-};
+template <class Derived> double norm2(const Eigen::MatrixBase<Derived> &a) {
+  const double n = a.norm();
+  return std::isfinite(n) && n > 0 ? n : (a.size() ? a.stableNorm() : 0);
+}
 struct Step {
   V x, z, s;
   double tau, kappa, alpha;
@@ -76,62 +26,185 @@ template <>
 DefaultSolver<double>::DefaultSolver(
     const M &p, const V &linear, const M &a, const V &rhs,
     const std::vector<SupportedConeT<double>> &cones, DefaultSettings<> opt)
+    : DefaultSolver(p, linear, a, rhs, cones, std::move(opt), get_infinity()) {}
+
+template <>
+DefaultSolver<double>::DefaultSolver(
+    const M &p, const V &linear, const M &a, const V &rhs,
+    const std::vector<SupportedConeT<double>> &cones, DefaultSettings<> opt,
+    double bound)
     : A(a), q(linear), b(rhs), x(V::Zero(q.size())), z(V::Zero(b.size())), s(z),
-      settings(opt) {
+      settings(opt), infinity_limit(bound), cone_specs(cones) {
   if (!q.size() || p.cols() != q.size() || p.rows() != q.size() ||
       A.cols() != q.size() || A.rows() != b.size())
     throw std::invalid_argument("QP dimensions");
-  for (auto cone : cones) {
+  if (q.size() > std::numeric_limits<int>::max() - b.size())
+    throw std::invalid_argument("KKT dimension exceeds sparse index range");
+  for (const auto &cone : cones) {
+    validate_cone(cone);
+    if (cone.dim && cone.kind != ConeKind::Zero &&
+        cone.kind != ConeKind::Nonnegative)
+      conic = true;
     if (cone.dim > size_t(b.size()) - inequality.size())
       throw std::invalid_argument("cone size");
-    inequality.insert(inequality.end(), cone.dim, !cone.equality);
+    inequality.insert(inequality.end(), cone.dim,
+                      cone.kind == ConeKind::Nonnegative);
   }
   if (inequality.size() != size_t(b.size()))
     throw std::invalid_argument("cone coverage");
   A.makeCompressed();
   P = p.selfadjointView<Eigen::Upper>();
+  if (opt.input_sparse_dropzeros) {
+    const auto oldP = P.nonZeros(), oldA = A.nonZeros();
+    P.prune(0.);
+    A.prune(0.);
+    dropped_zeros = P.nonZeros() != oldP || A.nonZeros() != oldA;
+  }
+  for (double &v : b)
+    v = std::min(v, bound);
   if (!finite(P) || !finite(A) || !q.allFinite() || !b.allFinite())
     throw std::invalid_argument("nonfinite QP data");
+  validate_settings(opt);
+}
+
+void detail::validate_settings(const DefaultSettings<> &opt) {
+  if (opt.chordal_decomposition_merge_method != "clique_graph" &&
+      opt.chordal_decomposition_merge_method != "parent_child" &&
+      opt.chordal_decomposition_merge_method != "none")
+    throw std::invalid_argument("invalid clique merge method");
+  if (!opt.direct_kkt_solver ||
+      (opt.direct_solve_method != "qdldl" && opt.direct_solve_method != "auto"))
+    throw std::invalid_argument("unsupported linear solver");
   if (!(opt.max_step_fraction > 0 && opt.max_step_fraction < 1 &&
         opt.equilibrate_min_scaling > 0 && opt.equilibrate_min_scaling <= 1 &&
-        opt.equilibrate_max_scaling >= 1 && opt.max_threads <= 1))
+        opt.equilibrate_max_scaling >= 1 && opt.time_limit >= 0 &&
+        opt.linesearch_backtrack_step > 0 &&
+        opt.linesearch_backtrack_step < 1 && opt.min_switch_step_length >= 0 &&
+        opt.min_switch_step_length <= 1 && opt.min_terminate_step_length >= 0 &&
+        opt.min_terminate_step_length <= 1))
     throw std::invalid_argument("invalid solver settings");
   for (double value :
        {opt.tol_feas, opt.tol_gap_abs, opt.tol_gap_rel, opt.tol_infeas_abs,
         opt.tol_infeas_rel, opt.reduced_tol_feas, opt.reduced_tol_gap_abs,
-        opt.reduced_tol_gap_rel, opt.static_regularization_constant,
+        opt.reduced_tol_gap_rel, opt.reduced_tol_infeas_abs,
+        opt.reduced_tol_infeas_rel, opt.static_regularization_constant,
         opt.static_regularization_proportional, opt.dynamic_regularization_eps,
         opt.dynamic_regularization_delta, opt.iterative_refinement_abstol,
-        opt.iterative_refinement_reltol}) {
+        opt.iterative_refinement_reltol, opt.iterative_refinement_stop_ratio}) {
     if (!std::isfinite(value) || value < 0)
       throw std::invalid_argument("invalid tolerance or regularization");
   }
   if (!(opt.tol_ktratio > 0 && opt.tol_ktratio < 1 &&
+        opt.reduced_tol_ktratio > 0 && opt.reduced_tol_ktratio < 1 &&
         std::isfinite(opt.equilibrate_max_scaling)))
     throw std::invalid_argument("invalid scaling or kappa/tau tolerance");
 }
 template <> void DefaultSolver<double>::solve() {
   auto start = std::chrono::steady_clock::now();
+  auto elapsed = [&] {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                         start)
+        .count();
+  };
   stats = {};
   auto &I = stats;
   const auto &o = settings;
   const int n = q.size(), m = b.size();
+  // Eliminate only unbounded nonnegative rows. Retain the original data
+  // for repeated solves and restore solution vectors in input row order.
+  const double bound = infinity_limit;
+  const double cutoff =
+      bound * (1 - 10 * std::numeric_limits<double>::epsilon());
+  if (o.presolve_enable && m && b.maxCoeff() > cutoff) {
+    auto cones = cone_specs;
+    std::vector<int> index(m);
+    int row = 0, kept = 0;
+    for (auto &cone : cones) {
+      const size_t end = row + cone.dim;
+      for (; size_t(row) < end; ++row) {
+        if (cone.kind == ConeKind::Nonnegative && b[row] > cutoff) {
+          index[row] = -1;
+          --cone.dim;
+        } else {
+          index[row] = kept++;
+        }
+      }
+    }
+    if (kept != m) {
+      M reduced(kept, n);
+      reduced.reserve(A.nonZeros());
+      for (int j = 0; j < n; ++j) {
+        reduced.startVec(j);
+        for (M::InnerIterator it(A, j); it; ++it)
+          if (index[it.row()] >= 0)
+            reduced.insertBack(index[it.row()], j) = it.value();
+      }
+      reduced.finalize();
+      V rhs(kept);
+      for (int i = 0; i < m; ++i)
+        if (index[i] >= 0)
+          rhs[index[i]] = b[i];
+      DefaultSolver<> sub(P, q, reduced, rhs, cones, o, bound);
+      sub.settings.presolve_enable = false;
+      sub.settings.time_limit = std::max(0., o.time_limit - elapsed());
+      if (termination_callback)
+        sub.termination_callback = std::ref(termination_callback);
+      sub.output = output;
+      sub.solve();
+      I = sub.stats;
+      x = sub.x;
+      for (int i = 0; i < m; ++i) {
+        s[i] = index[i] < 0 ? bound : sub.s[index[i]];
+        z[i] = index[i] < 0 ? 0 : sub.z[index[i]];
+      }
+      I.solve_time = elapsed();
+      return;
+    }
+  }
+  if (conic && o.chordal_decomposition_enable &&
+      std::any_of(cone_specs.begin(), cone_specs.end(),
+                  [](const auto &c) {
+                    return c.kind == ConeKind::PSDTriangle && c.order > 1;
+                  }) &&
+      solve_chordal())
+    return;
   M H = P, B = A;
   V g = q, f = b;
-  Scaling sc(H, g, B, f, o);
-  KKT kkt(H, B, o, I);
+  const std::vector<bool> noFlags;
+  Scaling sc(H, g, B, f, o, conic ? noFlags : inequality);
+  ConeSystem cones;
   V h = V::Zero(m), constant(n + m);
-  constant << -g, f;
   int degree = 1;
-  for (int i = 0; i < m; ++i)
-    if (inequality[i]) {
-      h[i] = 1;
-      ++degree;
-    }
+  if (conic)
+    cones.setup(cone_specs, B, f, sc.e, h, degree);
+  else {
+    for (int i = 0; i < m; ++i)
+      if (inequality[i]) {
+        h[i] = 1;
+        ++degree;
+      }
+  }
+  constant << -g, f;
+  KKT kkt(H, B, o, I, cones.pattern);
   x.setZero();
   s.setZero();
   z.setZero();
+  const double normb = m ? b.lpNorm<Eigen::Infinity>() : 0,
+               normq = q.lpNorm<Eigen::Infinity>();
+  // Consecutive nonnegative constraints can be processed as vectors.
+  std::vector<std::pair<int, int>> ranges;
+  for (int i = 0; i < m;) {
+    if (!inequality[i]) {
+      ++i;
+      continue;
+    }
+    int first = i++;
+    while (i < m && inequality[i])
+      ++i;
+    ranges.emplace_back(first, i - first);
+  }
   double objectiveScale = 1;
+  I.sigma = 1;
   auto meetsTolerance = [&](double feasibility, double absolute,
                             double relative) {
     // A small gap can hide a large slack-multiplier product when the
@@ -141,30 +214,50 @@ template <> void DefaultSolver<double>::solve() {
            std::max(I.gap_abs, s.dot(z)) <=
                std::max(absolute, relative * objectiveScale);
   };
+  auto reducedStatus = Status::Unsolved;
+  bool validIterate = false;
   try {
-    kkt.factor(h);
-    V init = kkt.solve(constant);
-    V X = init.head(n), Z = init.tail(m), S = -Z;
-    double shiftS = 0, shiftZ = 0;
-    for (int i = 0; i < m; ++i)
-      if (inequality[i]) {
-        shiftS = std::max(shiftS, 1 - S[i]);
-        shiftZ = std::max(shiftZ, 1 - Z[i]);
-      }
-    for (int i = 0; i < m; ++i)
-      if (inequality[i]) {
-        S[i] += shiftS;
-        Z[i] += shiftZ;
-      } else
-        S[i] = 0;
+    V X(n), Z(m), S(m);
+    if (conic) {
+      X.setZero();
+      S = h;
+      cones.initialize(S, Z);
+    } else {
+      kkt.factor(h);
+      V init = kkt.solve(constant);
+      X = init.head(n);
+      Z = init.tail(m);
+      S = -Z;
+      double shiftS = 0, shiftZ = 0;
+      for (int i = 0; i < m; ++i)
+        if (inequality[i]) {
+          shiftS = std::max(shiftS, 1 - S[i]);
+          shiftZ = std::max(shiftZ, 1 - Z[i]);
+        }
+      for (int i = 0; i < m; ++i)
+        if (inequality[i]) {
+          S[i] += shiftS;
+          Z[i] += shiftZ;
+        } else
+          S[i] = 0;
+    }
+    // Keep heap allocations out of the polyhedral iteration. Reuse the
+    // residual vectors after the original-unit termination tests.
+    V px(n), ax(m), atz(n), w(n + m), rx(n), diff(n), temp(n);
+    V offset(m), rhs(n + m), v(n + m);
+    Step affine, d;
     double tau = 1, kappa = 1;
     for (;; ++I.iterations) {
+      validIterate = false;
       if (!(tau > 0 && kappa > 0))
         throw Failure{};
       x = sc.d.cwiseProduct(X) / tau;
       s = S.cwiseQuotient(sc.e) / tau;
       z = sc.e.cwiseProduct(Z) / (tau * sc.cost);
-      V px = P * x, ax = A * x + s, atz = A.transpose() * z;
+      px.noalias() = P * x;
+      ax.noalias() = A * x;
+      ax += s;
+      atz.noalias() = A.transpose() * z;
       double quad = .5 * x.dot(px), qx = q.dot(x), bz = b.dot(z);
       I.cost_primal = quad + qx;
       I.cost_dual = -quad - bz;
@@ -172,14 +265,27 @@ template <> void DefaultSolver<double>::solve() {
       objectiveScale = std::max(
           1., std::min(std::abs(I.cost_primal), std::abs(I.cost_dual)));
       I.gap_rel = I.gap_abs / objectiveScale;
-      I.res_primal = inf(ax - b) / std::max(1., inf(b) + inf(x) + inf(s));
-      I.res_dual = inf(px + q + atz) / std::max(1., inf(q) + inf(x) + inf(z));
+      const double nx = norm2(x), ns = norm2(s), nz = norm2(z);
+      const double npx = norm2(px), nax = norm2(ax), natz = norm2(atz);
+      I.res_primal = norm2(ax - b) / std::max(1., normb + nx + ns);
+      I.res_dual = norm2(px + q + atz) / std::max(1., normq + nx + nz);
+      // Undo equilibration, keeping the homogeneous scale for ray residuals.
+      I.res_primal_inf = natz * tau / std::max(1., nz * tau);
+      I.res_dual_inf = std::max(npx * tau * sc.cost / std::max(1., nx * tau),
+                                nax * tau / std::max(1., (nx + ns) * tau));
+      I.mu = (S.dot(Z) + tau * kappa) / degree;
+      I.solve_time = elapsed();
       I.ktratio = kappa / tau;
-      if (!std::isfinite(I.res_primal + I.res_dual + I.gap_abs + I.ktratio))
+      if (!std::isfinite(I.res_primal + I.res_dual + I.gap_abs + I.ktratio +
+                         I.mu + I.res_primal_inf + I.res_dual_inf))
         throw Failure{};
       if (o.verbose)
-        std::cout << I.iterations << " primal " << I.res_primal << " dual "
-                  << I.res_dual << " gap " << I.gap_abs << '\n';
+        *output << I.iterations << " primal " << I.res_primal << " dual "
+                << I.res_dual << " gap " << I.gap_abs << '\n';
+      if (termination_callback && termination_callback(I)) {
+        I.status = Status::CallbackTerminated;
+        break;
+      }
       if (meetsTolerance(o.tol_feas, o.tol_gap_abs, o.tol_gap_rel)) {
         I.status = Status::Solved;
         break;
@@ -188,65 +294,77 @@ template <> void DefaultSolver<double>::solve() {
       // As in Clarabel.rs, allow transient large ratios during convergence.
       // Check rays in both equilibrated and original coordinates. A large
       // linear cost can mask nonzero curvature after normalizing by -q'x.
-      if (I.ktratio > 1000 / o.tol_ktratio) {
+      auto certificate = [&](double kt, double absolute, double relative) {
+        if (I.ktratio <= 1000 / kt)
+          return Status::Unsolved;
         const double fz = f.dot(Z), gx = g.dot(X);
-        if (fz < -o.tol_infeas_abs &&
-            inf(B.transpose() * Z) <= -fz * o.tol_infeas_rel &&
-            inf(atz) <= -bz * o.tol_infeas_rel) {
-          I.status = Status::PrimalInfeasible;
-          z /= -bz;
-          x.setZero();
-          s.setZero();
-        } else if (gx < -o.tol_infeas_abs &&
-                   std::max(inf(H * X), inf(B * X + S)) <=
-                       -gx * o.tol_infeas_rel &&
-                   std::max(inf(px), inf(ax)) <= -qx * o.tol_infeas_rel) {
-          I.status = Status::DualInfeasible;
-          x /= -qx;
-          s /= -qx;
-          z.setZero();
-        }
-        if (I.status != Status::Unsolved) {
-          I.cost_primal = I.cost_dual = NAN;
-          break;
-        }
-      }
+        if (fz < -absolute && bz < 0 && natz <= -bz * relative &&
+            norm2(B.transpose() * Z) <= -fz * relative)
+          return Status::PrimalInfeasible;
+        if (gx < -absolute && qx < 0 && std::max(npx, nax) <= -qx * relative &&
+            std::max(norm2(H * X), norm2(B * X + S)) <= -gx * relative)
+          return Status::DualInfeasible;
+        return Status::Unsolved;
+      };
+      I.status = certificate(o.tol_ktratio, o.tol_infeas_abs, o.tol_infeas_rel);
+      if (I.status != Status::Unsolved)
+        break;
+      reducedStatus =
+          certificate(o.reduced_tol_ktratio, o.reduced_tol_infeas_abs,
+                      o.reduced_tol_infeas_rel);
+      validIterate = true;
       if (I.iterations >= o.max_iter) {
         I.status = Status::MaxIterations;
         break;
       }
-      for (int i = 0; i < m; ++i)
-        if (inequality[i]) {
-          if (!(S[i] > 0 && Z[i] > 0))
-            throw Failure{};
-          h[i] = S[i] / Z[i];
-        }
-      kkt.factor(h);
-      V w = kkt.solve(constant), wx = w.head(n), wz = w.tail(m);
-      V HX = H * X, rx = -HX - B.transpose() * Z - tau * g,
-        rz = B * X + S - tau * f;
+      if (I.solve_time >= o.time_limit) {
+        I.status = Status::MaxTime;
+        break;
+      }
+      for (auto [i, count] : ranges) {
+        auto sl = S.segment(i, count), zl = Z.segment(i, count);
+        if (!(sl.minCoeff() > 0 && zl.minCoeff() > 0))
+          throw Failure{};
+        h.segment(i, count) = sl.cwiseQuotient(zl);
+      }
+      if (conic)
+        cones.scale(S, Z, h, I.mu);
+      kkt.factor(h, cones.values);
+      kkt.solve(constant, w);
+      auto wx = w.head(n), wz = w.tail(m);
+      V &HX = px;
+      V &rz = ax;
+      HX.noalias() = H * X;
+      atz.noalias() = B.transpose() * Z;
+      rx = -HX - atz - tau * g;
+      rz.noalias() = B * X;
+      rz = rz + S - tau * f;
       double rt = g.dot(X) + f.dot(Z) + kappa + X.dot(HX) / tau;
-      double mu = (S.dot(Z) + tau * kappa) / degree;
+      double mu = I.mu;
       // Eliminate the homogeneous scalar via the Schur complement.
       // Both Newton steps share the constant solve and denominator.
-      V diff = X / tau - wx;
-      double den = kappa / tau - g.dot(wx) - f.dot(wz) + diff.dot(H * diff) -
-                   wx.dot(H * wx);
-      auto direction = [&](double sigma, const Step *pred) {
-        V offset = S;
+      diff = X / tau - wx;
+      temp.noalias() = H * diff;
+      double den = kappa / tau - g.dot(wx) - f.dot(wz) + diff.dot(temp);
+      temp.noalias() = H * wx;
+      den -= wx.dot(temp);
+      auto direction = [&](Step &d, double sigma, const Step *pred) {
+        offset = S;
         double tk = tau * kappa;
         if (pred) {
           double weight = I.iterations ? 1 : pred->alpha;
           tk += weight * pred->tau * pred->kappa - sigma * mu;
-          for (int i = 0; i < m; ++i)
-            if (inequality[i])
-              offset[i] +=
-                  (weight * pred->s[i] * pred->z[i] - sigma * mu) / Z[i];
+          for (auto [i, count] : ranges)
+            offset.segment(i, count).array() +=
+                (weight * pred->s.segment(i, count).array() *
+                     pred->z.segment(i, count).array() -
+                 sigma * mu) /
+                Z.segment(i, count).array();
+          if (conic)
+            cones.correct(offset, Z, pred->s, pred->z, weight, sigma * mu);
         }
-        V rhs(n + m);
         rhs << (1 - sigma) * rx, offset - (1 - sigma) * rz;
-        V v = kkt.solve(rhs);
-        Step d;
+        kkt.solve(rhs, v);
         d.tau = ((1 - sigma) * rt - tk / tau + g.dot(v.head(n)) +
                  f.dot(v.tail(m)) + 2 * HX.dot(v.head(n)) / tau) /
                 den;
@@ -254,6 +372,13 @@ template <> void DefaultSolver<double>::solve() {
         d.x = v.head(n) + d.tau * wx;
         d.z = v.tail(m) + d.tau * wz;
         d.s = -offset - h.cwiseProduct(d.z);
+        if (conic) {
+          // The primal Newton equation gives the same slack step without
+          // subtracting nearly equal terms in H*dz near a cone boundary.
+          V ds = d.tau * f - (1 - sigma) * rz - B * d.x;
+          for (const auto &block : cones.blocks)
+            d.s.segment(block.row, block.n) = ds.segment(block.row, block.n);
+        }
         if (!std::isfinite(d.tau + d.kappa) || !d.x.allFinite() ||
             !d.s.allFinite() || !d.z.allFinite())
           throw Failure{};
@@ -264,16 +389,30 @@ template <> void DefaultSolver<double>::solve() {
         };
         limit(tau, d.tau);
         limit(kappa, d.kappa);
-        for (int i = 0; i < m; ++i)
-          if (inequality[i]) {
+        for (auto [first, count] : ranges)
+          for (int i = first; i < first + count; ++i) {
             limit(S[i], d.s[i]);
             limit(Z[i], d.z[i]);
           }
-        return d;
+        if (conic)
+          d.alpha =
+              cones.limit(S, Z, d.s, d.z, d.alpha, o.linesearch_backtrack_step);
       };
-      Step affine = direction(0, nullptr);
-      Step d = direction(std::pow(1 - affine.alpha, 3), &affine);
+      direction(affine, 0, nullptr);
+      I.sigma = std::pow(1 - affine.alpha, 3);
+      direction(d, I.sigma, &affine);
       double a = o.max_step_fraction * d.alpha;
+      if (cones.asymmetric && !cones.dual && a < o.min_switch_step_length) {
+        cones.dual = true;
+        I.step_length = 0;
+        continue;
+      }
+      if (a <= o.min_terminate_step_length) {
+        I.status = Status::InsufficientProgress;
+        I.step_length = 0;
+        break;
+      }
+      I.step_length = a;
       X += a * d.x;
       Z += a * d.z;
       S += a * d.s;
@@ -283,14 +422,32 @@ template <> void DefaultSolver<double>::solve() {
   } catch (Failure &) {
     I.status = Status::NumericalError;
   }
-  if ((I.status == Status::MaxIterations ||
+  if ((I.status == Status::MaxIterations || I.status == Status::MaxTime ||
+       I.status == Status::InsufficientProgress ||
        I.status == Status::NumericalError) &&
-      I.iterations > 0 &&
-      meetsTolerance(o.reduced_tol_feas, o.reduced_tol_gap_abs,
-                     o.reduced_tol_gap_rel))
-    I.status = Status::AlmostSolved;
-  I.solve_time =
-      std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
-          .count();
+      validIterate && I.iterations > 0) {
+    if (meetsTolerance(o.reduced_tol_feas, o.reduced_tol_gap_abs,
+                       o.reduced_tol_gap_rel))
+      I.status = Status::AlmostSolved;
+    else if (reducedStatus == Status::PrimalInfeasible)
+      I.status = Status::AlmostPrimalInfeasible;
+    else if (reducedStatus == Status::DualInfeasible)
+      I.status = Status::AlmostDualInfeasible;
+  }
+  if (I.status == Status::AlmostPrimalInfeasible ||
+      I.status == Status::PrimalInfeasible) {
+    z /= -b.dot(z);
+    x.setZero();
+    s.setZero();
+    I.cost_primal = I.cost_dual = NAN;
+  } else if (I.status == Status::AlmostDualInfeasible ||
+             I.status == Status::DualInfeasible) {
+    const double scale = -q.dot(x);
+    x /= scale;
+    s /= scale;
+    z.setZero();
+    I.cost_primal = I.cost_dual = NAN;
+  }
+  I.solve_time = elapsed();
 }
 } // namespace clarabel

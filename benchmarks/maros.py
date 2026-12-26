@@ -30,7 +30,7 @@ def load(path):
     return p, q, rows, np.r_[hi[eq], hi[upper], -lo[lower]], int(eq.sum())
 
 
-def native(executable, timeout, p, q, a, b, e, *, vectors=False):
+def encode(p, q, a, b, e):
     stream = io.StringIO()
     print(q.size, b.size, e, file=stream)
     for matrix in (p, a):
@@ -39,19 +39,28 @@ def native(executable, timeout, p, q, a, b, e, *, vectors=False):
         np.savetxt(stream, np.column_stack((coo.row, coo.col, coo.data)),
                    fmt="%d %d %.17g")
     np.savetxt(stream, np.r_[q, b], fmt="%.17g")
+    return stream.getvalue()
+
+
+def parse_result(header):
+    code, obj, primal, dual, iters, seconds = header.split()
+    return STATUS[int(code)], float(obj), float(primal), float(dual), int(iters), float(seconds)
+
+
+def native(executable, timeout, p, q, a, b, e, *, vectors=False):
     command = [executable, "--vectors"] if vectors else [executable]
-    result = subprocess.run(command, input=stream.getvalue(), text=True,
+    result = subprocess.run(command, input=encode(p, q, a, b, e), text=True,
                             stdout=subprocess.PIPE, timeout=timeout, check=True)
     header, _, values = result.stdout.partition("\n")
-    code, obj, primal, dual, iters, seconds = header.split()
+    answer = parse_result(header)
     if vectors:
-        if STATUS[int(code)] != "Solved":
-            raise RuntimeError(f"Expected Solved, got {STATUS[int(code)]}")
+        if answer[0] != "Solved":
+            raise RuntimeError(f"Expected Solved, got {answer[0]}")
         solution = np.fromstring(values, sep=" ")
         if solution.size != q.size + b.size or not np.isfinite(solution).all():
             raise RuntimeError("Invalid solution vectors")
-        return float(obj), solution[:q.size], solution[q.size:]
-    return STATUS[int(code)], float(obj), float(primal), float(dual), int(iters), float(seconds)
+        return answer[1], solution[:q.size], solution[q.size:]
+    return answer
 
 
 def reference(timeout, p, q, a, b, e, *, regularization=None):

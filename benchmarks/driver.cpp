@@ -1,4 +1,5 @@
 // Read one sparse QP in coordinate form. Keep parsing outside the solver timer.
+#include <chrono>
 #include <clarabel.hpp>
 #include <iomanip>
 #include <iostream>
@@ -35,19 +36,34 @@ int main(int argc, char **argv) {
     std::cin >> v;
   for (auto &v : b)
     std::cin >> v;
-  clarabel::DefaultSolver<> solver(
-      P, q, A, b,
-      {clarabel::ZeroConeT<>(e), clarabel::NonnegativeConeT<>(m - e)});
-  solver.solve();
-  const auto r = solver.solution();
-  std::cout << std::setprecision(17) << int(r.status) << ' ' << r.obj_val << ' '
-            << r.r_prim << ' ' << r.r_dual << ' ' << r.iterations << ' '
-            << r.solve_time << '\n';
-  if (argc == 2 && std::string_view(argv[1]) == "--vectors") {
-    for (auto value : r.x)
-      std::cout << value << ' ';
-    for (auto value : r.z)
-      std::cout << value << ' ';
-    std::cout << '\n';
-  }
+  std::vector<clarabel::SupportedConeT<>> cones{
+      clarabel::ZeroConeT<>(e), clarabel::NonnegativeConeT<>(m - e)};
+  // In streaming mode each line after the problem requests a fresh solver
+  // with the specified time limit. EOF closes the session.
+  const bool stream = argc == 2 && std::string_view(argv[1]) == "--stream";
+  if (stream)
+    std::cin.exceptions(std::ios::badbit);
+  clarabel::DefaultSettings<> options;
+  do {
+    if (stream && !(std::cin >> options.time_limit))
+      return std::cin.eof() ? 0 : 1;
+    // Match Clarabel.rs's setup + solve timer. Exclude parsing and formatting.
+    using Clock = std::chrono::steady_clock;
+    auto start = Clock::now();
+    clarabel::DefaultSolver<> solver(P, q, A, b, cones, options);
+    solver.solve();
+    const auto r = solver.solution();
+    const auto seconds = std::chrono::duration<double>(Clock::now() - start);
+    std::cout << std::setprecision(17) << int(r.status) << ' ' << r.obj_val
+              << ' ' << r.r_prim << ' ' << r.r_dual << ' ' << r.iterations
+              << ' ' << seconds.count() << '\n';
+    if (argc == 2 && std::string_view(argv[1]) == "--vectors") {
+      for (auto value : r.x)
+        std::cout << value << ' ';
+      for (auto value : r.z)
+        std::cout << value << ' ';
+      std::cout << '\n';
+    }
+    std::cout.flush();
+  } while (stream);
 }

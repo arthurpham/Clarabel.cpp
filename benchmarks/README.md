@@ -1,10 +1,11 @@
 # Maros–Mészáros benchmark
 
 The public [Maros–Mészáros collection](https://github.com/qpsolvers/maros_meszaros_qpbenchmark/tree/afa738d9a66aca7f5ae223034c72f2e9c6866aff/data)
-contains 138 convex QPs. GitHub Actions checks ten of them on Linux for each
-PR and push to main. Running **Compare with official Clarabel** manually
-from the Actions tab also benchmarks all 138. Download the
-`maros-meszaros` artifact for per-problem results.
+contains 138 convex QPs. GitHub Actions checks ten of them on Linux and
+Windows for both 32-bit and 64-bit C++ builds on each PR and push to main.
+Running **Compare with official Clarabel** manually
+from the Actions tab also benchmarks all 138 on 64-bit Linux. Download the
+corresponding `maros-meszaros-<os>-<bits>` artifact for per-problem results.
 
 ## Reproduce locally
 
@@ -36,12 +37,36 @@ invalid input fails either run.
   A mismatch can reflect a problem in either solver. The comparison does
   not establish an independent optimum.
 - Both use one thread and sparse LDLᵀ. The Rust reference uses Clarabel
-  0.11.1 with QDLDL. Times are single observations from each solver's
-  internal timer. Setup boundaries differ, so ratios are indicative only.
-- `--timeout SECONDS` defaults to 120. It limits the native subprocess
+  0.11.1 with QDLDL. The C++ driver times solver construction through
+  solution retrieval. Rust reports its internal setup and solve time through
+  its Python binding. Parsing, process startup, and binding conversions are
+  excluded. Single observations are sensitive to runner load.
+- For `maros.py`, `--timeout SECONDS` defaults to 120. It limits the native subprocess
   (including input transfer and parsing) and sets the Rust solver's internal
   time limit, which can be exceeded during an iteration. Timed-out runs
   are excluded from the median time ratio.
+
+## Repeated timing comparison
+
+Use a Release build on a quiet machine. The following commands time the
+ten smoke problems and a larger sample separately.
+
+```sh
+python benchmarks/timing.py build/benchmark_driver ../maros-data/data --output timing.csv
+python benchmarks/timing.py build/benchmark_driver ../maros-data/data --cases AUG2D AUG2DQP CONT-050 CVXQP2_M DTOC3 HUES-MOD LISWET3 QPILOTNO QSHIP04L STADAT2 --output larger.csv
+```
+
+Each problem uses one discarded warmup pair and seven measured pairs
+(change with `--repeats`). Execution order alternates. For each problem both
+processes stay open across repetitions, keeping their allocators warm. Each
+run constructs a fresh solver using that implementation's default numerical settings and
+must pass the same numerical checks as the smoke suite. The CSV gives the
+median time for each solver per problem and the ratio of those medians. A
+ratio below 1 means the C++ run was faster. In this script `--timeout` sets
+the internal time limit for each solver. The summary gives each problem
+equal weight. CI reports timings without a hard time threshold because
+contention can change results, especially on shared runners. In 32-bit C++
+jobs the reference still uses the 64-bit Python wheel.
 
 ## Independent checks
 
@@ -88,3 +113,25 @@ python benchmarks/maros.py build/benchmark_driver ../maros-data/data --cases BOY
   constant and tightens its feasibility and gap tolerances to 1e-10 and
   its κ/τ tolerance to 1e-12. A smaller shift can also reduce stability.
   Use these results to investigate sensitivity separately from default parity.
+
+## Conic benchmarks
+
+Run `python benchmarks/conic.py build/reference_driver --output conic.csv`
+to compare 36 analytic optima and 240 seeded strictly feasible problems
+against single-threaded Rust QDLDL. The reference driver is built with
+`CLARABEL_REFERENCE_TESTS=ON`. On Visual Studio use
+`build/Release/reference_driver.exe`. Every native solve must reach
+the requested tolerance. For the analytic cases the driver also checks
+the known objective and measures setup plus solve time with a warmup and
+seven repetitions. The CSV records all status differences. When Rust
+reports Solved, each pair must match the QP cost and residual thresholds.
+The timing summaries only use strict matches.
+
+For all 240 generated problems the script independently checks both
+cone vectors and recomputes primal and dual residuals from the input.
+It also computes a dual bound by minimizing the Lagrangian with a dense
+solve, and checks the scaled objective gap against 1e-6. The Rust 0.11.1
+generalized-power solver can panic on a positive-margin assertion. The
+script records this specific failure as `ReferencePanic` and prints the
+problem name. That row cannot count as a strict match or enter timing
+ratios. All native checks still apply, and other exceptions fail the job.
