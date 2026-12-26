@@ -43,6 +43,30 @@ void checkRetryScale() {
     throw std::runtime_error("cone retry contaminated an independent pivot");
 }
 
+// An inactive inequality can dominate the matrix norm. Its diagonal
+// must not allow a large residual on a separate, weak primal pivot.
+void checkRefinementScale() {
+  M P(2, 2), A(2, 2);
+  P.insert(0, 0) = 1.;
+  P.insert(1, 1) = .01;
+  DefaultSettings<> settings;
+  settings.static_regularization_constant = 1e-4;
+  DefaultInfo<> info;
+  KKT kkt(P, A, settings, info);
+  const V h = (V(2) << 0., 1e12).finished();
+  const V a = V::Unit(4, 0), b = V::Unit(4, 1);
+  V u, v;
+  for (bool early : {true, false}) {
+    kkt.factor(h, {}, false, early);
+    kkt.solvePair(a, u, b, v);
+    const double limit = early ? settings.tol_feas : 2e-12;
+    if (!u.isApprox(kkt.solve(a), 1e-14) ||
+        !v.isApprox(kkt.solve(b), 1e-14) ||
+        !((u - a).norm() <= limit && (.01 * v - b).norm() <= limit))
+      throw std::runtime_error("unrelated KKT diagonal masked a residual");
+  }
+}
+
 // The residual gather visits at least one entry per column. Include an
 // empty equality row, whose only structural entry is its zero diagonal.
 void checkDiagonalColumns() {
@@ -235,6 +259,7 @@ void checkPair(int n, unsigned refinements, bool expanded) {
 int main() {
   checkEquilibrationBounds();
   checkRetryScale();
+  checkRefinementScale();
   checkFactorColumns();
   checkDenseTriples();
   checkDiagonalColumns();
