@@ -203,8 +203,9 @@ template <> void DefaultSolver<double>::solve() {
       return;
     }
   }
-  if (!conic && o.presolve_enable && n >= 64 && !termination_callback &&
-      !o.verbose && o.max_iter && solve_reduced(elapsed())) {
+  if (!conic && o.presolve_enable && (n >= 64 || m >= 64) &&
+      !termination_callback && !o.verbose && o.max_iter &&
+      elapsed() < o.time_limit && solve_reduced(elapsed())) {
     I.solve_time = elapsed();
     return;
   }
@@ -377,6 +378,17 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
       X.setZero();
       S = h;
       cones.initialize(S, Z);
+    } else if (!restart && mixed && ranges.size() == 1 &&
+               ranges.front().second == m && f.minCoeff() >= 0 &&
+               H.nonZeros() && H.coeffs().abs().maxCoeff() <
+                   std::sqrt(std::numeric_limits<double>::epsilon()) *
+                       g.lpNorm<Eigen::Infinity>()) {
+      // If the scaled objective is almost linear and zero is feasible,
+      // the initial least-squares solve can move far along nearly flat
+      // directions. Start at the origin with strictly positive slacks.
+      X.setZero();
+      S = f.array() + 1;
+      Z.setOnes();
     } else {
       kkt.factor(h, {}, rowOnly);
       V init = kkt.solve(constant);

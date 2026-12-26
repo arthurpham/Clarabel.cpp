@@ -159,14 +159,15 @@ void checkFactorColumns() {
   DefaultSettings<> settings;
   settings.iterative_refinement_enable = false;
   settings.static_regularization_enable = false;
-  for (int n : {9, 10, 11, 31, 48}) {
+  for (int n : {9, 10, 11, 31, 34, 35, 36, 48, 127}) {
     for (bool dense : {false, true}) {
       M P(n, n), A(0, n);
       for (int j = 0; j < n; ++j)
         for (int i = 0; i < n; ++i) {
           if (i == j)
             P.insert(i, j) = 4 * n;
-          else if (dense || (i + j) % 4 == 0 || std::abs(i - j) == 1)
+          else if (dense || (i + j) % 4 == 0 || (i - j) % 11 == 0 ||
+                   std::abs(i - j) == 1)
             P.insert(i, j) = (i + j) % 7 - 3.5;
         }
       P.makeCompressed();

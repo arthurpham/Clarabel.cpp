@@ -1,5 +1,6 @@
 #include "clarabel.hpp"
 #include <Eigen/LU>
+#include <Eigen/QR>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -132,6 +133,54 @@ struct Projection {
     return true;
   }
 
+  // If x[j] >= 0 and increasing x[j] can only increase the cost
+  // and tighten inequalities, an optimum with x[j] = 0 exists.
+  // Treat its lower bound as the pivot for dual reconstruction.
+  bool fixMonotone(const M &P, const V &q, const M &A, const M &rows,
+                   const V &b, std::vector<bool> &drop) {
+    const int n = q.size();
+    std::vector<bool> fixed(n);
+    for (int j = 0; j < n; ++j) {
+      if (q[j] < 0)
+        continue;
+      M::InnerIterator p(P, j);
+      if (p && (p.row() != j || p.value() < 0 || ++p))
+        continue;
+      int bound = -1;
+      double pivot = 0;
+      for (M::InnerIterator a(A, j); a; ++a) {
+        if (a.value() >= 0)
+          continue;
+        const int i = a.row();
+        if (bound >= 0 || b[i] != 0 || rows.innerVector(i).nonZeros() != 1) {
+          bound = -1;
+          break;
+        }
+        bound = i;
+        pivot = a.value();
+      }
+      if (bound >= 0) {
+        steps.push_back({bound, j, -1, pivot, 0, 0, 0});
+        fixed[j] = true;
+      }
+    }
+    const int kept = n - int(steps.size());
+    if (!kept || kept > n / 2)
+      return false;
+    transpose.resize(kept, n);
+    transpose.reserve(kept);
+    int k = 0;
+    for (int j = 0; j < n; ++j) {
+      transpose.startVec(j);
+      if (!fixed[j])
+        transpose.insertBack(k++, j) = 1;
+    }
+    transpose.finalize();
+    for (const auto &step : steps)
+      drop[step.row] = true;
+    return true;
+  }
+
   void recoverDual(V &gradient, V &z) const {
     // First apply each substitution to the Lagrangian gradient, then
     // recover the multiplier for its pivot in reverse elimination order.
@@ -215,6 +264,22 @@ bool removeLooseBounds(const M &rows, const V &b,
         nonnegative[j] = true;
     }
   }
+  // A nonpositive row over nonnegative variables is redundant
+  // whenever its RHS is nonnegative. Preserve the singleton bounds
+  // themselves as witnesses for every such removal.
+  int removed = 0;
+  for (int i = 0; i < rows.cols(); ++i) {
+    if (!inequality[i] || b[i] < 0 || rows.innerVector(i).nonZeros() < 2)
+      continue;
+    M::InnerIterator it(rows, i);
+    for (; it; ++it)
+      if (it.value() > 0 || !nonnegative[it.row()])
+        break;
+    if (!it) {
+      drop[i] = true;
+      ++removed;
+    }
+  }
   V upper = V::Constant(rows.rows(), std::numeric_limits<double>::infinity());
   for (int i = 0; i < rows.cols(); ++i) {
     if (inequality[i] || b[i] <= 0)
@@ -230,7 +295,6 @@ bool removeLooseBounds(const M &rows, const V &b,
       u = std::min(u, b[i] / it.value());
     }
   }
-  int removed = 0;
   for (int i = 0; i < rows.cols(); ++i) {
     if (!inequality[i] || b[i] <= 0)
       continue;
@@ -244,7 +308,7 @@ bool removeLooseBounds(const M &rows, const V &b,
       ++removed;
     }
   }
-  return removed >= rows.rows() / 8;
+  return removed >= std::max<Eigen::Index>(1, rows.rows() / 8);
 }
 } // namespace
 
@@ -390,12 +454,117 @@ bool DefaultSolver<double>::run_reduced(DefaultSolver &sub, double elapsed) {
   return sub.stats.status == SolverStatus::Solved;
 }
 
+// An explicit slack has zero cost and curvature and occurs only in
+// a'x + c*t = b and -d*t <= 0, with c,d > 0. Keep just a'x <= b.
+// Several slacks in one equation all share its one reduced multiplier.
+template <> bool DefaultSolver<double>::solve_slacks(double alreadyElapsed) {
+  const auto start = std::chrono::steady_clock::now();
+  const int n = q.size(), m = b.size();
+  struct Slack {
+    int col, eq, bound;
+    double c, d;
+  };
+  std::vector<Slack> slacks;
+  const auto *col = A.outerIndexPtr(), *row = A.innerIndexPtr();
+  const auto *v = A.valuePtr();
+  for (int j = 0; j < n; ++j) {
+    if (q[j] || col[j + 1] - col[j] != 2 ||
+        P.outerIndexPtr()[j + 1] != P.outerIndexPtr()[j])
+      continue;
+    int a = col[j], k = a + 1;
+    if (inequality[row[a]])
+      std::swap(a, k);
+    if (!inequality[row[a]] && inequality[row[k]] && !b[row[k]] &&
+        v[a] > 0 && v[k] < 0)
+      slacks.push_back({j, row[a], row[k], v[a], -v[k]});
+  }
+  if (int(slacks.size()) < n / 8)
+    return false;
+  std::vector<int> counts(m), index(m), columns(n);
+  for (int k = 0; k < A.nonZeros(); ++k)
+    ++counts[row[k]];
+  slacks.erase(std::remove_if(slacks.begin(), slacks.end(),
+                              [&](auto &t) { return counts[t.bound] != 1; }),
+               slacks.end());
+  const int removed = int(slacks.size());
+  if (removed < n / 8 || removed == n)
+    return false;
+  std::fill(counts.begin(), counts.end(), 0);
+  for (const auto &t : slacks) {
+    ++counts[t.eq];
+    index[t.bound] = -1;
+    columns[t.col] = -1;
+  }
+  std::vector<SupportedConeT<>> cones;
+  V rhs(m - removed), cost(n - removed);
+  int k = 0;
+  for (int i = 0; i < m; ++i) {
+    if (index[i] < 0)
+      continue;
+    const bool linear = inequality[i] || counts[i];
+    if (cones.empty() || (cones.back().kind == ConeKind::Nonnegative) != linear)
+      cones.emplace_back(linear ? SupportedConeT<>(NonnegativeConeT<>(0))
+                                : SupportedConeT<>(ZeroConeT<>(0)));
+    ++cones.back().dim;
+    index[i] = k;
+    rhs[k++] = b[i];
+  }
+  k = 0;
+  M compact(rhs.size(), cost.size()), hessian(cost.size(), cost.size());
+  compact.reserve(A.nonZeros() - 2 * removed);
+  hessian.reserve(P.nonZeros());
+  for (int &j : columns)
+    if (j >= 0)
+      j = k++;
+  for (int j = 0; j < n; ++j) {
+    const int dest = columns[j];
+    if (dest < 0)
+      continue;
+    cost[dest] = q[j];
+    compact.startVec(dest);
+    hessian.startVec(dest);
+    for (M::InnerIterator it(A, j); it; ++it)
+      compact.insertBack(index[it.row()], dest) = it.value();
+    for (M::InnerIterator it(P, j); it; ++it)
+      hessian.insertBack(columns[it.row()], dest) = it.value();
+  }
+  compact.finalize();
+  hessian.finalize();
+  DefaultSolver<> sub(hessian, cost, compact, rhs, cones, settings,
+                      infinity_limit);
+  const std::chrono::duration<double> setup =
+      std::chrono::steady_clock::now() - start;
+  if (!run_reduced(sub, alreadyElapsed + setup.count()))
+    return false;
+  for (int j = 0; j < n; ++j)
+    if (columns[j] >= 0)
+      x[j] = sub.x[columns[j]];
+  for (int i = 0; i < m; ++i) {
+    if (index[i] < 0)
+      continue;
+    z[i] = sub.z[index[i]];
+    s[i] = counts[i] ? 0 : sub.s[index[i]];
+  }
+  // Split the available slack equally in equation units. Recover the
+  // bound multipliers by stationarity in each eliminated coordinate.
+  for (const auto &t : slacks) {
+    x[t.col] = sub.s[index[t.eq]] / counts[t.eq] / t.c;
+    s[t.bound] = t.d * x[t.col];
+    z[t.bound] = t.c * z[t.eq] / t.d;
+  }
+  for (int i = 0; i < m; ++i)
+    if (inequality[i] && (s[i] < 0 || z[i] < 0))
+      return false;
+  return accept_reduced(sub.stats, P * x, A * x);
+}
+
 template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
   const auto start = std::chrono::steady_clock::now();
   const int m = b.size();
-  int candidates = 0, upper = 0, lower = 0, positive = 0;
+  int candidates = 0, upper = 0, lower = 0, positive = 0, zero = 0;
   for (int i = 0; i < m; ++i) {
     if (inequality[i]) {
+      zero += b[i] == 0;
       if (b[i] > 0)
         ++upper;
       else
@@ -405,11 +574,55 @@ template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
       positive += b[i] > 0;
     }
   }
-  // Require a substantial reduction to offset the second setup.
-  const int minimum = q.size() / 8;
-  const bool project = candidates >= minimum;
+  const int n = q.size();
+  // For min ||r||^2/2 subject to B u + r = b, use pivoted QR on B
+  // directly. Bound the dense work and fall back to the full KKT solve
+  // if the design is rank deficient or the original residuals fail.
+  const int free = n - m;
+  if (!upper && !lower && n > 64 && n <= 256 && free > 0 && free <= m &&
+      P.nonZeros() == m && q.isZero(0) && alreadyElapsed < settings.time_limit) {
+    for (int i = 0; i < m; ++i) {
+      const int j = free + i;
+      M::InnerIterator a(A, j), p(P, j);
+      if (!a || a.row() != i || a.value() != 1 || ++a ||
+          !p || p.row() != j || p.value() != 1)
+        return false;
+    }
+    const Eigen::MatrixXd design(A.leftCols(free));
+    Eigen::ColPivHouseholderQR<Eigen::MatrixXd> qr(design);
+    qr.setThreshold(std::sqrt(std::numeric_limits<double>::epsilon()));
+    if (qr.rank() != free)
+      return false;
+    x.head(free) = qr.solve(b);
+    x.tail(m).noalias() = b - design * x.head(free);
+    z = -x.tail(m);
+    s.setZero();
+    auto info = stats;
+    info.status = SolverStatus::Solved;
+    info.linsolver.name = "qr";
+    info.linsolver.nnzA = A.nonZeros();
+    for (int j = 0; j < free; ++j)
+      info.linsolver.nnzL +=
+          (qr.matrixR().col(j).head(j).array() != 0).count();
+    return accept_reduced(info, P * x, A * x);
+  }
+  // Require a substantial reduction to offset the second setup. Check
+  // signs for problems with many zero bounds and relatively dense rows.
+  const int minimum = std::max(1, n / 8);
+  const bool signs = m >= 64 && zero >= m / 2 && A.nonZeros() / m >= 4;
+  if (n < 64 && !signs)
+    return false;
+  if (n >= 64 && lower >= minimum && upper + lower < m) {
+    const std::chrono::duration<double> setup =
+        std::chrono::steady_clock::now() - start;
+    if (solve_slacks(alreadyElapsed + setup.count()))
+      return true;
+  }
+  const bool monotone = signs && upper + lower == m && m / 2 <= n;
+  const bool project = monotone || (n >= 64 && candidates >= minimum);
   if (!(upper + lower) ||
-      (!project && (!positive || upper < minimum || lower < minimum)))
+      (!project && !(signs && m / 2 > n) &&
+       (!positive || upper < minimum || lower < minimum)))
     return false;
 
   std::vector<bool> drop(m, false);
@@ -418,7 +631,10 @@ template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
   M reducedRows = A.transpose(), hessian;
   V linear;
   if (project) {
-    if (!projection.build(reducedRows, b, inequality, drop))
+    const bool built =
+        monotone ? projection.fixMonotone(P, q, A, reducedRows, b, drop)
+                 : projection.build(reducedRows, b, inequality, drop);
+    if (!built)
       return false;
     reducedRows = t * reducedRows;
     if (!reducedRows.coeffs().allFinite())
@@ -483,6 +699,8 @@ template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
   if (project) {
     V gradient = px + q + A.transpose() * z;
     projection.recoverDual(gradient, z);
+    if (monotone && z.minCoeff() < 0)
+      return false;
   }
 
   return accept_reduced(sub.stats, px, ax);
