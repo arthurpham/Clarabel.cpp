@@ -1,5 +1,6 @@
 #include "clarabel.hpp"
 #include <Eigen/LU>
+#include <Eigen/QR>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -573,8 +574,41 @@ template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
       positive += b[i] > 0;
     }
   }
-  // Require a substantial reduction to offset the second setup.
-  const int n = q.size(), minimum = std::max(1, n / 8);
+  const int n = q.size();
+  // For min ||r||^2/2 subject to B u + r = b, use pivoted QR on B
+  // directly. Bound the dense work and fall back to the full KKT solve
+  // if the design is rank deficient or the original residuals fail.
+  const int free = n - m;
+  if (!upper && !lower && n > 64 && n <= 256 && free > 0 && free <= m &&
+      P.nonZeros() == m && q.isZero(0) && alreadyElapsed < settings.time_limit) {
+    for (int i = 0; i < m; ++i) {
+      const int j = free + i;
+      M::InnerIterator a(A, j), p(P, j);
+      if (!a || a.row() != i || a.value() != 1 || ++a ||
+          !p || p.row() != j || p.value() != 1)
+        return false;
+    }
+    const Eigen::MatrixXd design(A.leftCols(free));
+    Eigen::ColPivHouseholderQR<Eigen::MatrixXd> qr(design);
+    qr.setThreshold(std::sqrt(std::numeric_limits<double>::epsilon()));
+    if (qr.rank() != free)
+      return false;
+    x.head(free) = qr.solve(b);
+    x.tail(m).noalias() = b - design * x.head(free);
+    z = -x.tail(m);
+    s.setZero();
+    auto info = stats;
+    info.status = SolverStatus::Solved;
+    info.linsolver.name = "qr";
+    info.linsolver.nnzA = A.nonZeros();
+    for (int j = 0; j < free; ++j)
+      info.linsolver.nnzL +=
+          (qr.matrixR().col(j).head(j).array() != 0).count();
+    return accept_reduced(info, P * x, A * x);
+  }
+  // Require a substantial reduction to offset the second setup. Check
+  // signs for problems with many zero bounds and relatively dense rows.
+  const int minimum = std::max(1, n / 8);
   const bool signs = m >= 64 && zero >= m / 2 && A.nonZeros() / m >= 4;
   if (n < 64 && !signs)
     return false;
@@ -597,8 +631,10 @@ template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
   M reducedRows = A.transpose(), hessian;
   V linear;
   if (project) {
-    if (monotone ? !projection.fixMonotone(P, q, A, reducedRows, b, drop)
-                 : !projection.build(reducedRows, b, inequality, drop))
+    const bool built =
+        monotone ? projection.fixMonotone(P, q, A, reducedRows, b, drop)
+                 : projection.build(reducedRows, b, inequality, drop);
+    if (!built)
       return false;
     reducedRows = t * reducedRows;
     if (!reducedRows.coeffs().allFinite())

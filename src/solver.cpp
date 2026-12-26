@@ -204,8 +204,8 @@ template <> void DefaultSolver<double>::solve() {
     }
   }
   if (!conic && o.presolve_enable && (n >= 64 || m >= 64) &&
-      !termination_callback &&
-      !o.verbose && o.max_iter && solve_reduced(elapsed())) {
+      !termination_callback && !o.verbose && o.max_iter &&
+      elapsed() < o.time_limit && solve_reduced(elapsed())) {
     I.solve_time = elapsed();
     return;
   }
@@ -354,10 +354,6 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
     row += count;
   }
   const bool mixed = !conic && !ranges.empty();
-  // Only mix the matrix and RHS scales for systems containing both
-  // equalities and inequalities. On recovery use the stricter RHS
-  // criterion. The outer original-coordinate checks always apply.
-  const bool normwise = mixed && !restart && degree <= m;
   const bool canRestart = !restart && (mixed || denseAsymmetric) &&
                           o.equilibrate_enable && o.equilibrate_max_iter;
   double best = std::numeric_limits<double>::infinity();
@@ -384,7 +380,7 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
       cones.initialize(S, Z);
     } else if (!restart && mixed && ranges.size() == 1 &&
                ranges.front().second == m && f.minCoeff() >= 0 &&
-               H.nonZeros() && H.coeffs().abs().maxCoeff() <=
+               H.nonZeros() && H.coeffs().abs().maxCoeff() <
                    std::sqrt(std::numeric_limits<double>::epsilon()) *
                        g.lpNorm<Eigen::Infinity>()) {
       // If the scaled objective is almost linear and zero is feasible,
@@ -394,7 +390,7 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
       S = f.array() + 1;
       Z.setOnes();
     } else {
-      kkt.factor(h, {}, rowOnly, normwise);
+      kkt.factor(h, {}, rowOnly);
       V init = kkt.solve(constant);
       X = init.head(n);
       Z = init.tail(m);
@@ -527,7 +523,7 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
       }
       if (conic)
         cones.scale(S, Z, h, I.mu);
-      kkt.factor(h, cones.values, rowOnly, normwise);
+      kkt.factor(h, cones.values, rowOnly);
       V &HX = px;
       V &rz = ax;
       HX.noalias() = H * X;
