@@ -264,13 +264,14 @@ struct Projection {
   // and tighten inequalities, an optimum with x[j] = 0 exists.
   // Treat its lower bound as the pivot for dual reconstruction.
   bool fixMonotone(const M &P, const V &q, const M &A, const M &rows,
-                   const V &b, std::vector<bool> &drop) {
+                   const V &b, std::vector<bool> &drop, bool isolated) {
     const int n = q.size();
     std::vector<bool> fixed(n);
     for (int j = 0; j < n; ++j) {
-      if (q[j] < 0)
+      if (q[j] < 0 && (!isolated || A.innerVector(j).nonZeros() != 1))
         continue;
       M::InnerIterator p(P, j);
+      const double diagonal = p ? p.value() : 0;
       if (p && (p.row() != j || p.value() < 0 || ++p))
         continue;
       int bound = -1;
@@ -287,12 +288,23 @@ struct Projection {
         pivot = a.value();
       }
       if (bound >= 0) {
-        steps.push_back({bound, j, -1, pivot, 0, 0, 0});
+        if (q[j] < 0) {
+          // A strictly convex scalar objective with only x[j] >= 0
+          // has its unconstrained optimum in the interior. Its bound
+          // multiplier is zero; only the active bounds need a pivot.
+          if (!std::isnormal(diagonal) || !std::isnormal(-q[j] / diagonal))
+            continue;
+          if (!offset.size())
+            offset = V::Zero(n);
+          offset[j] = -q[j] / diagonal;
+          drop[bound] = true;
+        } else
+          steps.push_back({bound, j, -1, pivot, 0, 0, 0});
         fixed[j] = true;
       }
     }
-    const int kept = n - int(steps.size());
-    if (!kept || kept > n / 2)
+    const int kept = int(std::count(fixed.begin(), fixed.end(), false));
+    if (!kept || kept > (isolated ? n - n / 4 : n / 2))
       return false;
     transpose.resize(kept, n);
     transpose.reserve(kept);
@@ -783,7 +795,9 @@ template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
     if (solve_slacks(alreadyElapsed + setup.count()))
       return true;
   }
-  const bool monotone = signs && upper + lower == m && m / 2 <= n;
+  const bool isolated = !signs && n >= 64 && upper >= minimum &&
+                        zero >= n / 2 && P.nonZeros() >= n / 2 && m / 2 < n;
+  const bool monotone = (signs || isolated) && upper + lower == m && m / 2 <= n;
   const int equalities = m - upper - lower;
   // Keep the existing loose-bound pass when both lower and upper
   // bounds are abundant and few homogeneous equations are available.
@@ -806,8 +820,9 @@ template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
   bool box = false;
   if (linked) {
     const bool built =
-        monotone ? projection.fixMonotone(P, q, A, reducedRows, b, drop)
-                 : projection.build(reducedRows, b, inequality, drop);
+        monotone
+            ? projection.fixMonotone(P, q, A, reducedRows, b, drop, isolated)
+            : projection.build(reducedRows, b, inequality, drop);
     if (!built)
       return false;
   } else if (slopes) {
@@ -871,10 +886,12 @@ template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
   DefaultSolver<> sub(project ? hessian : P, project ? linear : q,
                       compact.transpose(), rhs, cones, settings,
                       infinity_limit);
-  // Dropping the constant objective term can amplify relative gaps.
-  // Leave margin and still validate in the original coordinates.
-  if (box)
+  // Leave margin for the objective offset and for reconstruction of
+  // omitted bounds. Still validate the result in original coordinates.
+  if (slopes || shifted.size())
     sub.settings.tol_gap_rel /= 16;
+  if (slopes)
+    sub.settings.tol_feas /= 16;
   const std::chrono::duration<double> setup =
       std::chrono::steady_clock::now() - start;
   if (!run_reduced(sub, alreadyElapsed + setup.count()))
@@ -891,6 +908,12 @@ template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
   const V ax = A * x;
   k = 0;
   for (i = 0; i < m; ++i) {
+    if (shifted.size()) {
+      const double error = ax[i] - b[i];
+      if ((inequality[i] ? error : std::abs(error)) >
+          settings.tol_feas * std::max(1., std::abs(b[i])))
+        return false;
+    }
     if (drop[i]) {
       if (inequality[i])
         s[i] = std::max(0., b[i] - ax[i]);

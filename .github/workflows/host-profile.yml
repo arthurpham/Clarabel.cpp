@@ -9,12 +9,43 @@ env:
   OPENBLAS_NUM_THREADS: 1
   PYTHONUTF8: '1'
 jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51997022130
+          name: solvers
+          path: bin
+      - name: Build test variants for MSVC Win32
+        shell: cmd
+        run: |
+          python -m pip install cmeel-eigen==3.4.1
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars32.bat"
+          set CL=/nologo /std:c++17 /EHsc /O2 /Ob3 /DNDEBUG /MD /bigobj /Iinclude /I"%pythonLocation%\Lib\site-packages\cmeel.prefix\include\eigen3"
+          cl /Fe:bin\test.exe benchmarks\driver.cpp src\solver.cpp src\presolve.cpp bin\clarabel.lib
+          if errorlevel 1 exit /b 1
+          copy /y benchmarks\paired20.py bin\
+      - uses: actions/upload-artifact@v4
+        with:
+          name: solvers
+          path: bin/
+          retention-days: 7
   measure:
+    needs: build
     runs-on: windows-2022
     strategy:
       fail-fast: false
       matrix:
-        sample: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        sample: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     timeout-minutes: 55
     steps:
       - name: Identify CPU before installing or running
@@ -26,8 +57,6 @@ jobs:
         if: env.TARGET == 'true'
         with:
           name: solvers
-          github-token: ${{ github.token }}
-          run-id: 51998321165
       - uses: actions/setup-python@v5
         if: env.TARGET == 'true'
         with:

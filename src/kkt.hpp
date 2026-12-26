@@ -54,7 +54,7 @@ class KKT {
   std::vector<KKTBlock> pattern;
   std::vector<int> auxSign;
   bool hasDenseBlocks = false;
-  bool cancelledBorder = false;
+  bool retried = false;
   bool hasLongColumns = false;
   double diagNorm = 0;
   static int extendedSize(int size, const std::vector<KKTBlock> &blocks) {
@@ -623,6 +623,8 @@ public:
     const bool retry = opt.static_regularization_enable &&
                        opt.dynamic_regularization_enable && reg < retryShift;
     if (!factorNumeric(reg, retry)) {
+      if (normwise)
+        retried = true;
       // A redundant equality can expose cancellation in a zero pivot's
       // Schur update, whose roundoff can be O(eps / shift). If the usual
       // retry still loses the expected pivot sign, raise the signed shift
@@ -781,10 +783,10 @@ private:
         // (equality) diagonals and on the safety retry.
         d = a[diagIndex[k]];
         double shift = reg;
-        // A wrong sign at the last equality pivot requires repeating
-        // the entire sweep. Reuse the successful retry shift on subsequent
-        // factors, retaining the relative cap on active inequalities.
-        if (limitShift && cancelledBorder)
+        // Consecutive Newton systems often lose the same pivot sign.
+        // On mixed QPs reuse a stronger shift after a failed sweep,
+        // keeping the active-inequality cap and the full safety retry.
+        if (limitShift && retried)
           shift = retryShift;
         if (limitShift && sign < 0 && d < 0)
           shift = std::min(shift, -0.01 * d);
@@ -858,9 +860,6 @@ private:
         throw Failure{};
       }
       if (retry && sign * d <= 0) {
-        if (limitShift && k == N - 1 && sign < 0 && !a[diagIndex[k]] &&
-            pattern.empty() && diagNorm && d > opt.dynamic_regularization_delta)
-          cancelledBorder = true;
         if (k >= primalStart)
           return false;
         // A cancelled pivot in an isolated dual triple can be shifted

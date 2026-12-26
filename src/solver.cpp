@@ -461,9 +461,22 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
         return !mixed || (primal <= tol * std::max(1., normb + nax + ns) &&
                           dual <= tol * std::max({1., normq, npx, natz}));
       };
-      reducedFeasible = productCheck(o.reduced_tol_feas);
+      // Check rebalanced constraints individually. Large bounds can
+      // otherwise mask violations of much smaller ones.
+      auto rowCheck = [&](double tol) {
+        if (sc.balanced)
+          for (int i = 0; i < m; ++i) {
+            const double error = ax[i] - b[i];
+            if ((inequality[i] ? error - s[i] : std::abs(error)) >
+                tol * std::max(1., std::abs(b[i])))
+              return false;
+          }
+        return true;
+      };
+      reducedFeasible = productCheck(o.reduced_tol_feas) &&
+                        rowCheck(o.reduced_tol_feas);
       if (meetsTolerance(o.tol_feas, o.tol_gap_abs, o.tol_gap_rel)) {
-        if (productCheck(o.tol_feas)) {
+        if (productCheck(o.tol_feas) && rowCheck(o.tol_feas)) {
           I.status = Status::Solved;
           break;
         }

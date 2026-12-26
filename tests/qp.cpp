@@ -465,6 +465,31 @@ void affineBox() {
         "affine box substitution and multiplier recovery");
 }
 
+// Single lower bounds leave some entries at their unconstrained minima
+// and others exactly at zero. The remaining entries have active uppers.
+void independentCoordinates() {
+  constexpr int n = 96, m = n + n / 2;
+  M P(n, n), A(m, n);
+  P.setIdentity();
+  V q(n), b = V::Zero(m);
+  b.tail(n / 2).setConstant(2.);
+  for (int j = 0; j < n; ++j) {
+    A.insert(j, j) = -1;
+    q[j] = j < n / 4 ? -1 : j < n / 2 ? 1 : -3;
+    if (j >= n / 2)
+      A.insert(j + n / 2, j) = 1;
+  }
+  DefaultSolver<> solver(P, q, A, b, {NonnegativeConeT<>(m)});
+  solved(solver);
+  const auto r = solver.solution();
+  check(r.z.head(n / 4).isZero(0) && r.s.segment(n / 4, n / 4).isZero(0) &&
+            (r.x.head(n / 4).array() - 1.).abs().maxCoeff() < 1e-8 &&
+            (r.x.tail(n / 2).array() - 2.).abs().maxCoeff() < 1e-7 &&
+            (A * r.x + r.s - b).norm() < 1e-6 &&
+            (r.x + q + A.transpose() * r.z).norm() < 1e-6,
+        "independent lower bound elimination");
+}
+
 void impliedUpperBounds() {
   // Nonnegative pairs with x + 2y = 4 imply x <= 4, y <= 2.
   // An explicit tighter bound must stay active. In the last pair x
@@ -803,6 +828,7 @@ int main() {
   weakCurvature();
   slopeBounds();
   affineBox();
+  independentCoordinates();
   impliedUpperBounds();
   largeEqualitySolutions();
   contradictoryEqualities();

@@ -8,6 +8,7 @@ namespace clarabel::detail {
 struct Scaling {
   V d, e;
   double cost = 1;
+  bool balanced = false;
   Scaling(M &P, V &q, M &A, V &b, const DefaultSettings<> &opt,
           const std::vector<bool> &inequality = {},
           bool rowOnly = false)
@@ -147,11 +148,14 @@ private:
     // homogeneous equations divide the cost by t as well to balance the
     // Hessian and bounds. If the quadratic term is weak, keep the cost
     // multiplier and damp the change of units to limit Hessian growth.
+    // If even the scaled RHS admits unit-size errors at the requested
+    // tolerance, retain the original Ruiz scaling.
     if (homogeneous && rhs > opt.equilibrate_max_scaling) {
       const double t = std::min({std::sqrt(rhs / peak), cap,
                                  cost / opt.equilibrate_min_scaling});
-      if (t > 1 && std::isfinite(t)) {
+      if (t > 1 && std::isfinite(t) && (rhs / t) * opt.tol_feas <= 1) {
         P *= t;
+        balanced = true;
         b /= t;
         d *= t;
         e /= t;
@@ -159,9 +163,10 @@ private:
       }
     } else if (peak * threshold < q.lpNorm<Eigen::Infinity>()) {
       const double t = std::min(std::sqrt(std::sqrt(rhs)), cap);
-      if (t > 1 && std::isfinite(t)) {
+      if (t > 1 && std::isfinite(t) && (rhs / t) * opt.tol_feas <= 1) {
         P *= t * t;
         q *= t;
+        balanced = true;
         b /= t;
         d *= t;
         e /= t;
