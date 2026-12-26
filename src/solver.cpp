@@ -10,9 +10,7 @@ namespace clarabel {
 using namespace detail;
 using Status = SolverStatus;
 namespace {
-bool finite(const M &a) {
-  return Eigen::Map<const V>(a.valuePtr(), a.nonZeros()).allFinite();
-}
+bool finite(const M &a) { return finiteEntries(a.valuePtr(), a.nonZeros()); }
 template <class Derived> double norm2(const Eigen::MatrixBase<Derived> &a) {
   const double n = a.norm();
   return std::isfinite(n) && n > 0 ? n : (a.size() ? a.stableNorm() : 0);
@@ -81,7 +79,8 @@ DefaultSolver<double>::DefaultSolver(
   }
   for (double &v : b)
     v = std::min(v, bound);
-  if (!finite(P) || !finite(A) || !q.allFinite() || !b.allFinite())
+  if (!finite(P) || !finite(A) || !finiteEntries(q.data(), q.size()) ||
+      !finiteEntries(b.data(), b.size()))
     throw std::invalid_argument("nonfinite QP data");
   validate_settings(opt);
 }
@@ -397,8 +396,10 @@ template <> void DefaultSolver<double>::solve() {
           for (const auto &block : cones.blocks)
             d.s.segment(block.row, block.n) = ds.segment(block.row, block.n);
         }
-        if (!std::isfinite(d.tau + d.kappa) || !d.x.allFinite() ||
-            !d.s.allFinite() || !d.z.allFinite())
+        if (!std::isfinite(d.tau + d.kappa) ||
+            !finiteEntries(d.x.data(), d.x.size()) ||
+            !finiteEntries(d.s.data(), d.s.size()) ||
+            !finiteEntries(d.z.data(), d.z.size()))
           throw Failure{};
         d.alpha = 1;
         if (d.tau < -tau)

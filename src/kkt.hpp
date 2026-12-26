@@ -7,10 +7,34 @@
 #include <limits>
 #include <stdexcept>
 #include <utility>
+#ifdef EIGEN_VECTORIZE_SSE2
+#include <emmintrin.h>
+#endif
 namespace clarabel::detail {
 using V = Eigen::VectorXd;
 using M = Eigen::SparseMatrix<double>;
 struct Failure {};
+// NaNs and infinities are exactly the binary64 values with all exponent
+// bits set. Test two entries at once without floating-point arithmetic.
+inline bool finiteEntries(const double *x, Eigen::Index count) {
+  Eigen::Index i = 0;
+#ifdef EIGEN_VECTORIZE_SSE2
+  const auto exponent = _mm_set1_epi32(0x7ff00000);
+  auto bad = _mm_setzero_si128();
+  for (; i < count - 1; i += 2) {
+    const auto v = _mm_castpd_si128(_mm_loadu_pd(x + i));
+    bad = _mm_or_si128(bad,
+                       _mm_cmpeq_epi32(_mm_and_si128(v, exponent), exponent));
+  }
+  // Only the high 32 bits of each 64-bit value contain the exponent.
+  if (_mm_movemask_pd(_mm_castsi128_pd(bad)))
+    return false;
+#endif
+  for (; i < count; ++i)
+    if (!std::isfinite(x[i]))
+      return false;
+  return true;
+}
 // Large second-order cones and generalized powers use a diagonal plus
 // low-rank representation. A positive split means the negative update
 // consists of two disjoint vectors occupying the head and tail rows.
@@ -86,6 +110,21 @@ class KKT {
 
   template <int Width>
   using Panel = Eigen::Map<Eigen::Array<double, Width, Eigen::Dynamic>>;
+
+  // Scan both residuals in a single pass. Separate row reductions
+  // would stride over interleaved data and inhibit SIMD on x86.
+  template <int Width>
+  static Eigen::Array<double, Width, 1> residualNorm(Panel<Width> res) {
+    Eigen::Array<double, Width, 1> norm;
+    if constexpr (Width == 1)
+      norm[0] = res.abs().maxCoeff();
+    else {
+      norm.setZero();
+      for (Eigen::Index j = 0; j < res.cols(); ++j)
+        norm = norm.max(res.col(j).abs());
+    }
+    return norm;
+  }
 
   // Interleave the constant and affine RHS. The two independent
   // substitutions then take one pass through the sparse columns.
@@ -395,9 +434,9 @@ private:
     substitute<Width>(sol);
     if (opt.iterative_refinement_enable && opt.iterative_refinement_max_iter) {
       computeResidual<Width>(sol, base, res);
-      std::array<double, Width> norm, tol;
+      auto norm = residualNorm<Width>(res);
+      std::array<double, Width> tol;
       for (int c = 0; c < Width; ++c) {
-        norm[c] = res.row(c).abs().maxCoeff();
         tol[c] = opt.iterative_refinement_abstol +
                  opt.iterative_refinement_reltol *
                      rhs[c]->template lpNorm<Eigen::Infinity>();
@@ -411,9 +450,12 @@ private:
         computeResidual<Width>(tmp, base, res);
         bool more = false;
         std::array<bool, Width> accept{};
+        const auto nextNorm = residualNorm<Width>(res);
+        const bool finite = finiteEntries(res.data(), res.size());
         for (int c = 0; c < Width; ++c) {
-          double candidate = res.row(c).abs().maxCoeff();
-          accept[c] = candidate < norm[c] && res.row(c).isFinite().all();
+          const double candidate = nextNorm[c];
+          accept[c] =
+              candidate < norm[c] && (finite || res.row(c).isFinite().all());
           if (!accept[c]) {
             norm[c] = 0;
             continue;
@@ -437,7 +479,7 @@ private:
           break;
       }
     }
-    if (!sol.isFinite().all())
+    if (!finiteEntries(sol.data(), sol.size()))
       throw Failure{};
     for (int c = 0; c < Width; ++c)
       result[c]->resize(original);

@@ -56,6 +56,27 @@ void checkPair(int n, unsigned refinements, bool expanded) {
 } // namespace
 
 int main() {
+  // Check each lane, misaligned starts, scalar tails and empty input.
+  const double largest = std::numeric_limits<double>::max();
+  const double inf = std::numeric_limits<double>::infinity();
+  std::array<double, 10> data{};
+  for (int start : {0, 1}) {
+    double *p = data.data() + start;
+    for (int count = 0; count <= 9; ++count) {
+      data.fill(-largest);
+      if (!finiteEntries(p, count))
+        throw std::runtime_error("finite input rejected");
+      for (int i = 0; i < count; ++i) {
+        for (double v : {inf, -inf, std::numeric_limits<double>::quiet_NaN()}) {
+          p[i] = v;
+          if (finiteEntries(p, count))
+            throw std::runtime_error("nonfinite input accepted");
+        }
+        p[i] = largest;
+      }
+    }
+  }
+
   for (int n : {5, 47})
     for (unsigned steps : {0, 1, 5})
       for (bool expanded : {false, true})
