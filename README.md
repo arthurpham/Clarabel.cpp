@@ -119,7 +119,10 @@ numerical error, the iterate has no optimality guarantee.
   `const DefaultInfo<>&` each iteration. Returning true stops the solve with
   `CallbackTerminated`. The two-argument callback and userdata API also works.
 - Use `print_to_buffer()`, `get_print_buffer()`, `print_to_file(path)` and
-  `print_to_stdout()` with `verbose = true`.
+  `print_to_stdout()` with `verbose = true`. Pass a non-null
+  `std::shared_ptr<std::ostream>` to `print_to_stream()` to share a custom
+  stream with the solver and its copies. Use `print_to_sink()` to discard
+  output without changing verbosity.
 - Check `is_data_update_allowed()` before calling `update_P`, `update_q`,
   `update_A`, `update_b` or `update_data`. Matrix updates preserve CSC
   sparsity. Value indices are zero-based and count only the upper triangle

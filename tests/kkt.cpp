@@ -1,10 +1,33 @@
 #include "../src/kkt.hpp"
+#include "../src/scaling.hpp"
 #include <stdexcept>
 
 using namespace clarabel;
 using namespace clarabel::detail;
 
 namespace {
+// Exercise both Ruiz limits, a stored zero and a structurally empty row.
+// Extreme inequalities should not trigger the separate equality scaling.
+void checkEquilibrationBounds() {
+  M P(2, 2), A(4, 2);
+  P.insert(0, 0) = 4.;
+  P.insert(1, 1) = 1e-15;
+  A.insert(0, 0) = 1e15;
+  A.insert(1, 1) = 1e-15;
+  A.insert(2, 1) = 0.;
+  V q = V::Ones(2), b = V::Ones(4);
+  DefaultSettings<> settings;
+  settings.equilibrate_min_scaling = .125;
+  settings.equilibrate_max_scaling = 8.;
+  Scaling sc(P, q, A, b, settings, std::vector<bool>(4, true));
+  if (sc.d[0] != settings.equilibrate_min_scaling ||
+      sc.d[1] != settings.equilibrate_max_scaling ||
+      sc.e[0] != settings.equilibrate_min_scaling ||
+      sc.e[1] != settings.equilibrate_max_scaling ||
+      sc.e[2] != 1. || sc.e[3] != 1.)
+    throw std::runtime_error("incorrect equilibration limits or zero row");
+}
+
 // The nearly singular block forces a retry because the initial shift
 // rounds away. Its scale must not overwhelm the unrelated unit pivot.
 void checkRetryScale() {
@@ -153,6 +176,7 @@ void checkPair(int n, unsigned refinements, bool expanded) {
 } // namespace
 
 int main() {
+  checkEquilibrationBounds();
   checkRetryScale();
   checkFactorColumns();
   checkDiagonalColumns();

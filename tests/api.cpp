@@ -59,6 +59,42 @@ void infinitySnapshot() {
         "presolve map uses original infinity bound");
 }
 
+template <class T> void printTargets() {
+  Eigen::SparseMatrix<T> eye(1, 1);
+  eye.setIdentity();
+  DefaultSettings<T> settings;
+  settings.verbose = true;
+  DefaultSolver<T> solver(eye, Eigen::VectorX<T>::Zero(1), eye,
+                          Eigen::VectorX<T>::Ones(1), {NonnegativeConeT<T>(1)},
+                          settings);
+  auto log = std::make_shared<std::ostringstream>();
+  std::weak_ptr<std::ostringstream> lifetime = log;
+  solver.print_to_stream(log);
+  rejected([&] { solver.print_to_stream(nullptr); });
+  rejected([&] { solver.get_print_buffer(); });
+  auto copy = solver;
+  log.reset();
+  solver.print_to_sink();
+  copy.solve();
+  check(!lifetime.expired() && !lifetime.lock()->str().empty(),
+        "copy lost the supplied print stream");
+  copy.print_to_stdout();
+  check(lifetime.expired(), "redirect retained old stream");
+
+  struct Capture : std::ostringstream {
+    std::streambuf *previous = std::cout.rdbuf(rdbuf());
+    ~Capture() { std::cout.rdbuf(previous); }
+  } captured;
+  solver.solve();
+  check(solver.info().status == Status::Solved && captured.str().empty() &&
+            solver.get_settings().verbose,
+        "sink emitted output or disabled verbosity");
+  rejected([&] { solver.get_print_buffer(); });
+  solver.print_to_stdout();
+  solver.solve();
+  check(!captured.str().empty(), "stdout redirect after sink");
+}
+
 void controls() {
   M P(1, 1), A(1, 1);
   P.setIdentity();
@@ -281,6 +317,8 @@ void updates() {
 int main() {
   infinitySnapshot();
   controls();
+  printTargets<double>();
+  printTargets<float>();
   residuals();
   updates();
 }

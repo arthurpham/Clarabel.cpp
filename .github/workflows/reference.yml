@@ -21,7 +21,7 @@ jobs:
           - os: macos-15
             bits: 64
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 60 || 15 }}
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 60 || startsWith(matrix.os, 'macos-') && 45 || 15 }}
     env:
       OPENBLAS_NUM_THREADS: 1
       PYTHONUTF8: '1'
