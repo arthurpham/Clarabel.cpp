@@ -70,10 +70,32 @@ jobs the reference still uses the 64-bit Python wheel.
 
 ## Independent checks
 
-Run `python benchmarks/optimality.py build/benchmark_driver ../maros-data/data`
-to reproduce the additional Linux CI checks. They are separate from the
-default-tolerance Rust comparison and leave its match criteria unchanged.
+The Linux x64 job checks the native objective against independent bounds on
+20 problems, including all 15 disagreements observed in a default QDLDL
+run against Rust 0.11.1. Run the same checks from the repository root.
 
+```sh
+python benchmarks/optimality.py build/benchmark_driver ../maros-data/data --reference --output bounds.csv
+```
+
+The script requires a native Solved result, reported residuals at most
+1e-8 and agreement among the objective and both bounds within
+`1e-6 * max(1, abs(upper))`. The optional reference columns show the
+default Rust status and its objective error against the same bounds.
+For failed reference solves the iterate can be infeasible, and the
+objective may be undefined. No retry changes the default comparison.
+
+- For BOYD1 and BOYD2, dualize only the equalities. For BOYD1 the
+  remaining problem separates into scalar quadratics with a lower
+  bound. For BOYD2 minimize each linear term at an endpoint of the
+  common interval, then minimize the two remaining quadratics over
+  the two endpoints independently. To obtain an upper bound, correct
+  the equations by a small least-squares solve and check the bounds.
+- For QBORE3D, QSHARE1B and QSIERRA, use SciPy HiGHS to minimize
+  the objective's affine tangent over the original constraints. Verify
+  the signs and stationarity of the LP multipliers and the dual value.
+  Convexity makes this a lower bound even with a singular Hessian.
+  The upper bound uses the checked feasible point from C++.
 - For UBH1, solve the equality-only saddle system by sparse LU and verify
   that all omitted inequalities hold at the minimizer.
 - For POWELL20, the cyclic difference inequalities sum to zero, so all
@@ -96,23 +118,40 @@ python benchmarks/maros.py build/benchmark_driver ../maros-data/data --cases BOY
 
 ## Sensitivity experiments
 
-The following commands diagnose differences in scaling and regularization.
-They use explicit problem lists and leave the default comparison unchanged.
+With the original inputs and defaults on Linux x64, C++ solved the 15
+cases below. The independent checks gave scaled errors below 1e-8.
+The following commands reproduce separate comparisons with converged
+Rust results. They use the original C++ numerical settings.
 
 ```sh
 python benchmarks/maros.py build/benchmark_driver ../maros-data/data --cases BOYD1 BOYD2 --normalize-equalities --output normalized.csv
-python benchmarks/maros.py build/benchmark_driver ../maros-data/data --cases UBH1 QBORE3D QSHARE1B QSIERRA --reference-shift 1e-10 --output tighter.csv
-python benchmarks/maros.py build/benchmark_driver ../maros-data/data --cases BOYD1 YAO LISWET12 --reference-shift 1e-14 --output smaller-shift.csv
+python benchmarks/maros.py build/benchmark_driver ../maros-data/data --cases UBH1 QBORE3D QSHARE1B QSIERRA POWELL20 --reference-shift 1e-10 --output tighter.csv
+python benchmarks/maros.py build/benchmark_driver ../maros-data/data --cases YAO LISWET1 LISWET7 LISWET8 LISWET9 LISWET10 LISWET11 LISWET12 --reference-shift 1e-14 --output smaller-shift.csv
 ```
 
-- Equality normalization divides each nonzero equality row and its right-hand
-  side by the largest absolute coefficient in that row before passing it to
-  both solvers. The feasible set is unchanged. Reported residuals use the
-  transformed rows.
-- The reference shift option changes only Rust's static regularization
-  constant and tightens its feasibility and gap tolerances to 1e-10 and
-  its κ/τ tolerance to 1e-12. A smaller shift can also reduce stability.
-  Use these results to investigate sensitivity separately from default parity.
+- BOYD1 and BOYD2 returned AlmostSolved and MaxIterations in Rust.
+  Normalizing nonzero equality rows and right-hand sides by each row's
+  maximum absolute coefficient preserves the feasible set. This option
+  transforms both solvers' inputs. The bounds check uses the original rows.
+- Rust returned AlmostSolved on YAO, seven LISWET problems and QSIERRA.
+  POWELL20 was reported primal infeasible despite the feasible sequence
+  above. For these and the three cost disagreements, a smaller Rust
+  static shift with tighter tolerances recovered agreement in this run.
+  The diagnostic changes only the reference shift, feasibility and gap
+  tolerances (1e-10), and κ/τ tolerance (1e-12). Smaller shifts can
+  reduce stability on other problems.
+- Rust reported Solved on UBH1, QBORE3D and QSHARE1B with objectives
+  outside the comparison threshold. A small gap can result when
+  `zᵀ(b − Ax)` and `xᵀ(Px + q + Aᵀz)` cancel, as on QBORE3D and
+  QSHARE1B. An independent objective check also catches errors on
+  poorly conditioned problems such as UBH1.
+
+The reference CTest also constructs 100 seeded rank-deficient QPs with
+rescaled rows and narrow or zero-width intervals, and 100 exponential
+problems with active constraints. Each generator starts from a known
+complementary primal and dual pair and chooses the linear cost and
+right-hand side to enforce stationarity and feasibility. It checks both
+solvers against the resulting optimum.
 
 ## Conic benchmarks
 

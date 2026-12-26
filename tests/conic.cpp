@@ -102,10 +102,24 @@ void exponentialScaling() {
                    std::nextafter(2., 3.), 3., 25., 1e30})
     checkOmega(p);
 
-  // The scaling sends z to s. Reciprocal rescaling preserves s'z
-  // and exercises the projection across a wide dynamic range.
   detail::Barrier barrier;
   ExponentialConeT<> cone;
+  // Margins from 80-digit arithmetic on the exact binary64 inputs.
+  // Include non-unit ratios near the range reduction endpoints and
+  // a case with a large exponent. The direct subtraction loses digits.
+  auto checkMargin = [&](const Eigen::Vector3d &z, double expected) {
+    barrier.scale(cone, Eigen::Vector3d(0., 1., 2.), z, 1., true);
+    if (!(std::abs(barrier.psi - expected) <= 1e-8 * expected)) {
+      ++failures;
+      std::cerr << "Exponential margin mismatch " << barrier.psi << "\n";
+    }
+  };
+  checkMargin({-1.2, -1.6158883083305005, 1.69705627484}, 1.204410554614607e-14);
+  checkMargin({-.7, -.45743419926769296, .495}, 6.9842414501041855e-15);
+  checkMargin({-8., 469.1525509322479, 1e-25}, 6.714732952221879e-14);
+
+  // The scaling sends z to s. Reciprocal rescaling preserves s'z
+  // and exercises the projection across a wide dynamic range.
   for (double margin : {1e-20, .5, 2., 3.}) {
     for (double k : {1e-40, 1., 1e40}) {
       const Eigen::Vector3d s(-k * margin, k, k), z(-1 / k, 2 / k, 1 / k);

@@ -44,6 +44,48 @@ double Barrier::omega_delta(double p) {
   return w - 1;
 }
 namespace {
+// Near the dual boundary compute z1 + x * (1 + log(w / x))
+// with enough guard digits to preserve a small positive margin.
+// Write w = 2^k m with m/x in [1/sqrt(2), sqrt(2)]. Then
+// log(m/x) = 2 atanh(u), |u| <= 3 - sqrt(8). The series remainder
+// after u^31 is below 4e-27. Keep the low parts of terms through
+// u^11 and fold in the error of u via the derivative of atanh.
+double dualMargin(double x, double w, double z1, double fast) {
+  if (!(x > 1e-150 && x < 1e150 && w > 1e-150 && w < 1e150))
+    return fast;
+  int k;
+  if (std::frexp(w / x, &k) < std::sqrt(.5))
+    --k;
+  const double m = std::ldexp(w, -k);
+  const double sum = m + x, diff = m - x;
+  const double err = std::min(m, x) - (sum - std::max(m, x));
+  const double u = diff / sum, s = u * u;
+  const double du = (std::fma(-u, sum, diff) - u * err) / sum;
+  const double ds = std::fma(u, u, -s);
+  double tail = 1. / 31, low = 0;
+  for (int i = 29; i >= 3; i -= 2) {
+    const double c = 1. / i;
+    const double t = c + s * tail;
+    if (i <= 11)
+      low = (std::fma(-c, i, 1.) / i + std::fma(s, tail, c - t)) +
+            (ds * tail + s * low);
+    tail = t;
+  }
+  const double v = u * s;
+  const double t = u + v * tail;
+  const double dt = std::fma(v, tail, u - t) + v * low +
+                    (std::fma(u, s, -v) + u * ds) * tail + du / (1 - s);
+  // Split ln(2) so 1 + k*hi is exact.
+  constexpr double hi = 0.6931471803691238, lo = 1.9082149292705877e-10;
+  const double a = 1 + k * hi, b = 2 * t;
+  const double h = a + b, r = h - a;
+  const double l = ((a - (h - r)) + (b - r)) + k * lo + 2 * dt;
+  // The step search uses the ordinary logarithm for membership. If
+  // rounding puts the two tests on opposite sides, retain its positive
+  // margin rather than using a nonpositive denominator in the Hessian.
+  const double value = std::fma(x, h, z1) + x * l;
+  return value > 0 ? value : fast;
+}
 double powerProduct(const Cone &c, double x, double y) {
   return std::exp(2 * (c.alpha[0] * std::log(x) + c.alpha[1] * std::log(y)));
 }
@@ -166,6 +208,10 @@ Eigen::Matrix3d Barrier::scale(const Cone &c, const Eigen::Vector3d &s,
     const double logR = std::log(r);
     dpsi << logR, 1., r;
     psi = z[1] - z[0] + z[0] * logR;
+    // Only pay for the compensated calculation when cancellation
+    // can consume roughly half the significand.
+    if (psi < -1e-7 * z[0])
+      psi = dualMargin(-z[0], z[2], z[1], psi);
     const double a = -logR / psi, b = -1. / psi, d = -r / psi;
     const double iz0 = 1. / z[0], iz2 = 1. / z[2];
     const double z00 = z[0] * z[0], z22 = z[2] * z[2];

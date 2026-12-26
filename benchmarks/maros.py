@@ -56,6 +56,8 @@ def native(executable, timeout, p, q, a, b, e, *, vectors=False):
     if vectors:
         if answer[0] != "Solved":
             raise RuntimeError(f"Expected Solved, got {answer[0]}")
+        if not all(0 <= r <= 1e-8 for r in answer[2:4]):
+            raise RuntimeError(f"Native residuals outside tolerance: {answer[2:4]}")
         solution = np.fromstring(values, sep=" ")
         if solution.size != q.size + b.size or not np.isfinite(solution).all():
             raise RuntimeError("Invalid solution vectors")

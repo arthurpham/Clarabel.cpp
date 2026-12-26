@@ -8,6 +8,7 @@ import numpy as np
 import scipy.sparse as sp
 from upstream import fixtures, check_certificate
 from conic_reference import compare_cones
+from kkt_reference import compare_known
 
 SOLVED = clarabel.SolverStatus.Solved
 
@@ -101,6 +102,7 @@ with subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE,
                       stdout=subprocess.PIPE, text=True) as driver:
     compare(driver)
     compare_cones(driver)
+    compare_known(driver)
     driver.stdin.close()
     if driver.wait() != 0:
         raise RuntimeError("C++ driver failed")
