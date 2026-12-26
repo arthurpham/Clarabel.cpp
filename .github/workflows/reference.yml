@@ -18,7 +18,7 @@ jobs:
         os: [ubuntu-24.04, windows-2022]
         bits: [32, 64]
         include:
-          - os: macos-latest
+          - os: macos-15
             bits: 64
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 60 || 15 }}
