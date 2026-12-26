@@ -10,8 +10,8 @@ namespace {
 using M = Eigen::SparseMatrix<double>;
 using V = Eigen::VectorXd;
 
-// In the current coordinates, row gives x[col] = scale * x[target].
-// A missing target denotes a fixed zero. Dependencies record how earlier
+// In the current coordinates, row gives x[col] = offset[col] + scale * x[target].
+// A missing target denotes a fixed value. Dependencies record how earlier
 // substitutions changed this row, to undo them in the dual solve.
 struct Substitution {
   int row, col, target;
@@ -23,6 +23,7 @@ struct Projection {
   std::vector<Substitution> steps;
   std::vector<std::pair<int, double>> dependencies;
   M transpose;
+  V offset;
 
   bool build(const M &rows, const V &b, const std::vector<bool> &inequality,
              std::vector<bool> &drop) {
@@ -33,16 +34,29 @@ struct Projection {
     std::vector<int> touched;
     std::vector<bool> seen(n);
     V coeff = V::Zero(n);
+    // Prefer the homogeneous projection when most short equations
+    // have zero RHS. It avoids translating the remaining constraints.
+    int fixed = 0, homogeneous = 0;
+    for (int i = 0; i < rows.cols(); ++i)
+      if (!inequality[i] && rows.innerVector(i).nonZeros() <= 2) {
+        if (b[i] == 0)
+          ++homogeneous;
+        else
+          ++fixed;
+      }
+    const bool affine = fixed >= n / 16 && fixed >= homogeneous;
+    if (affine)
+      offset = V::Zero(n);
     // Prefer fixed variables to pairs. Bound both the number of passes
     // and chain depth so a long chain cannot make presolve quadratic.
     for (int pass = 0; pass < 8; ++pass) {
       size_t previous = steps.size();
       for (int i = 0; i < rows.cols(); ++i) {
-        if (drop[i] || inequality[i] || b[i] != 0)
+        if (drop[i] || inequality[i] || (!affine && b[i] != 0))
           continue;
         const auto begin = dependencies.size();
         int col = -1, target = -1;
-        double pivot = 0, other = 0;
+        double pivot = 0, other = 0, rhs = b[i];
         touched.clear();
         for (M::InnerIterator it(rows, i); it; ++it) {
           int j = it.row();
@@ -55,6 +69,8 @@ struct Projection {
               return false;
             const auto &step = steps[index[j]];
             dependencies.emplace_back(j, value);
+            if (affine)
+              rhs -= value * offset[j];
             value *= step.scale;
             j = step.target;
           }
@@ -95,6 +111,11 @@ struct Projection {
           std::swap(col, target);
           std::swap(pivot, other);
         }
+        if (affine) {
+          offset[col] = rhs / pivot;
+          if (!std::isfinite(offset[col]))
+            return false;
+        }
         const double scale = -other / pivot;
         if (target >= 0 && !std::isnormal(scale))
           return false;
@@ -116,12 +137,14 @@ struct Projection {
     V weight = V::Ones(n);
     for (auto it = steps.rbegin(); it != steps.rend(); ++it) {
       const int j = it->target;
+      if (affine && j >= 0)
+        offset[it->col] += it->scale * offset[j];
       index[it->col] = j < 0 ? -1 : index[j];
       weight[it->col] = j < 0 ? 0 : it->scale * weight[j];
       if (index[it->col] >= 0 && !std::isnormal(weight[it->col]))
         return false;
     }
-    // x = T y has at most one nonzero in each row of T.
+    // x = offset + T y has at most one nonzero in each row of T.
     transpose.resize(reduced, n);
     transpose.reserve(n);
     for (int j = 0; j < n; ++j) {
@@ -619,7 +642,14 @@ template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
       return true;
   }
   const bool monotone = signs && upper + lower == m && m / 2 <= n;
-  const bool project = monotone || (n >= 64 && candidates >= minimum);
+  const int equalities = m - upper - lower;
+  // Keep the existing loose-bound pass when both lower and upper
+  // bounds are abundant and few homogeneous equations are available.
+  const bool translated = equalities >= minimum &&
+                          equalities - candidates >= n / 16 &&
+                          (upper < minimum || lower < minimum);
+  const bool project =
+      monotone || (n >= 64 && (candidates >= minimum || translated));
   if (!(upper + lower) ||
       (!project && !(signs && m / 2 > n) &&
        (!positive || upper < minimum || lower < minimum)))
@@ -629,7 +659,7 @@ template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
   Projection projection;
   const auto &t = projection.transpose;
   M reducedRows = A.transpose(), hessian;
-  V linear;
+  V linear, shifted;
   if (project) {
     const bool built =
         monotone ? projection.fixMonotone(P, q, A, reducedRows, b, drop)
@@ -640,10 +670,21 @@ template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
     if (!reducedRows.coeffs().allFinite())
       return false;
     reducedRows.prune(0.);
-    if (!removeRedundant(reducedRows, b, inequality, drop))
+    if (projection.offset.size()) {
+      // x = offset + T y. The gradient at the offset supplies the
+      // reduced linear cost. Restoring x recovers the constant term.
+      if (!projection.offset.allFinite())
+        return false;
+      shifted = b - A * projection.offset;
+      if (!shifted.allFinite() || shifted.maxCoeff() > infinity_limit)
+        return false;
+      linear = t * (q + P * projection.offset);
+    } else
+      linear = t * q;
+    if (!removeRedundant(reducedRows, shifted.size() ? shifted : b,
+                         inequality, drop))
       return false;
     hessian = t * P * t.transpose();
-    linear = t * q;
     if (!linear.allFinite() || !hessian.coeffs().allFinite())
       return false;
   } else if (!removeLooseBounds(reducedRows, b, inequality, drop))
@@ -665,7 +706,7 @@ template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
       compact.startVec(k);
       for (M::InnerIterator it(reducedRows, i); it; ++it)
         compact.insertBack(it.row(), k) = it.value();
-      rhs[k++] = b[i];
+      rhs[k++] = shifted.size() ? shifted[i] : b[i];
     }
   }
   compact.finalize();
@@ -676,9 +717,11 @@ template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
       std::chrono::steady_clock::now() - start;
   if (!run_reduced(sub, alreadyElapsed + setup.count()))
     return false;
-  if (project)
+  if (project) {
     x = t.transpose() * sub.x;
-  else
+    if (shifted.size())
+      x += projection.offset;
+  } else
     x = sub.x;
   z.setZero();
   s.setZero();

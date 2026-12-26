@@ -311,6 +311,36 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
   V g = q, f = b;
   const std::vector<bool> noFlags;
   Scaling sc(H, g, B, f, o, conic ? noFlags : inequality, rowOnly);
+  // For a nearly homogeneous equality system with large positive bounds,
+  // Ruiz can leave the right hand side much larger than the curvature.
+  // Change the primal units by t and divide the objective by t. This
+  // balances H against f while preserving B, g and the original-unit tests.
+  if (!restart && !conic && m && o.equilibrate_enable &&
+      o.equilibrate_max_iter && H.nonZeros() &&
+      f.maxCoeff() > o.equilibrate_max_scaling) {
+    bool homogeneous = false;
+    for (int i = 0; i < m; ++i) {
+      if (inequality[i] ? f[i] < 0 : std::abs(f[i]) > o.tol_feas) {
+        homogeneous = false;
+        break;
+      }
+      homogeneous |= !inequality[i];
+    }
+    const double peak = H.coeffs().abs().maxCoeff();
+    if (homogeneous && peak > 0) {
+      const double t = std::min({std::sqrt(f.maxCoeff() / peak),
+                                 o.equilibrate_max_scaling / sc.d.maxCoeff(),
+                                 sc.e.minCoeff() / o.equilibrate_min_scaling,
+                                 sc.cost / o.equilibrate_min_scaling});
+      if (t > 1 && std::isfinite(t)) {
+        H *= t;
+        f /= t;
+        sc.d *= t;
+        sc.e /= t;
+        sc.cost /= t;
+      }
+    }
+  }
   ConeSystem cones;
   V h = V::Zero(m), constant(n + m);
   int degree = 1;

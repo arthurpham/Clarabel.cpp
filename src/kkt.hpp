@@ -56,6 +56,7 @@ class KKT {
   bool hasDenseBlocks = false;
   bool hasLongColumns = false;
   double diagNorm = 0;
+  bool cancelledEquality = false;
   static int extendedSize(int size, const std::vector<KKTBlock> &blocks) {
     for (const auto &block : blocks) {
       if (!block.expanded)
@@ -780,6 +781,8 @@ private:
         // (equality) diagonals and on the safety retry.
         d = a[diagIndex[k]];
         double shift = reg;
+        if (limitShift && sign < 0 && d == 0 && cancelledEquality && !diagNorm)
+          shift = 8 * std::sqrt(std::numeric_limits<double>::epsilon());
         if (limitShift && sign < 0 && d < 0)
           shift = std::min(reg, -0.01 * d);
         // Near a cone boundary the largest curvature can be many orders
@@ -852,6 +855,8 @@ private:
         throw Failure{};
       }
       if (retry && sign * d <= 0) {
+        if (sign < 0 && a[diagIndex[k]] == 0 && k == N-1 && pattern.empty())
+          cancelledEquality = true;
         if (k >= primalStart)
           return false;
         // A cancelled pivot in an isolated dual triple can be shifted

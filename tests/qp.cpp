@@ -642,7 +642,45 @@ void explicitResiduals() {
         "least-squares residuals and multipliers");
 }
 
+void affinePresolve() {
+  // Fixed variables and two linked substitutions with nonzero RHS.
+  // Cross terms in P and an active bound on a shifted variable exercise
+  // both the translated linear cost and dual recovery.
+  constexpr int groups = 16, n = 5 * groups, m = 5 * groups;
+  M P(n, n), A(m, n);
+  P.setIdentity();
+  V point(n), z(m);
+  for (int k = 0; k < groups; ++k) {
+    const int j = 5 * k, i = 3 * k, r = 3 * groups + 2 * k;
+    point.segment(j, 5) << 2, 1, 1, 3, .5;
+    z.segment(i, 3) << 2, -3, 1;
+    z.segment(r, 2) << .75, .5;
+    P.insert(j, j + 4) = .25;
+    P.insert(j + 1, j + 2) = .25;
+    A.insert(i, j) = 1;
+    A.insert(i + 1, j + 1) = 1;
+    A.insert(i + 1, j + 2) = 2;
+    A.insert(i + 2, j + 1) = 1;
+    A.insert(i + 2, j + 3) = 1;
+    A.insert(r, j + 3) = 1;
+    A.insert(r + 1, j) = 1;
+    A.insert(r + 1, j + 4) = 1;
+  }
+  const M full = P.selfadjointView<Eigen::Upper>();
+  const V q = -(full * point + A.transpose() * z), b = A * point;
+  DefaultSolver<> solver(P, q, A, b, {ZeroConeT<>(3 * groups),
+                                     NonnegativeConeT<>(2 * groups)});
+  solved(solver);
+  auto r = solver.solution();
+  check((r.x - point).norm() < 1e-6 && (A * r.x + r.s - b).norm() < 1e-7 &&
+            (full * r.x + q + A.transpose() * r.z).norm() < 1e-7 &&
+            r.z.tail(2 * groups).minCoeff() >= 0 &&
+            solver.info().linsolver.nnzA < size_t(n + m),
+        "affine variable recovery");
+}
+
 int main() {
+  affinePresolve();
   explicitResiduals();
   signPresolve();
   explicitSlacks();
