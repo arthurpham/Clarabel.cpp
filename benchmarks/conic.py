@@ -170,7 +170,7 @@ def check_generated(case, result):
     return gap
 
 
-def compare(child, case, opts, repeats):
+def compare(child, case, opts, repeats, solve_rust=None):
     label, cones, p, q, a, b, known = case
     specs, types = zip(*cones)
     pp = np.triu(p)
@@ -195,6 +195,8 @@ def compare(child, case, opts, repeats):
         return data
 
     def reference():
+        if solve_rust is not None:
+            return solve_rust()
         try:
             return cb.DefaultSolver(*rust_data).solve()
         except BaseException as exc:
@@ -222,6 +224,13 @@ def compare(child, case, opts, repeats):
             raise RuntimeError(f"Native convergence failure on {label}: {c[:7]}")
         if known is None:
             checked_gap = check_generated(case, c)
+        elif not all(abs(value - known) < 1e-6 * max(1., abs(known))
+                     for value in (c[1], c[2], c[7])):
+            raise RuntimeError(f"Analytic optimum missed on {label}: expected {known}, got {c[:8]}")
+        if r is not None and r.status == cb.SolverStatus.Solved:
+            if not (abs(c[1] - r.obj_val) <= 1e-6 * max(1., abs(r.obj_val))
+                    and max(r.r_prim, r.r_dual) <= 1e-8):
+                raise RuntimeError(f"Reference comparison failed on {label} at repetition {i}")
         if i:
             cpp_time.append(c[6])
             if r is not None:

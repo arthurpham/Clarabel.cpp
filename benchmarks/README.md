@@ -166,3 +166,33 @@ The reported ratios divide the median candidate time by the median base
 time. A value below one indicates improvement. Short solves and shared
 hardware can make differences of a few percent noisy. The separate
 **Compare with official Clarabel** workflow measures C++ against Rust.
+
+## Comparing two 32-bit solvers
+
+The 32-bit Linux and Windows jobs also build the official Clarabel 0.11.1
+crate for the C++ target architecture. Only the benchmark adapter uses
+Cargo. A 64-bit Python process streams the same inputs to both 32-bit
+executables. Each driver measures construction and solving internally,
+with parsing, process startup and serialization outside the timers.
+Both drivers run single-threaded QDLDL. Each case has one warmup and
+seven measured pairs, alternating which solver runs first.
+
+The CSV files named `native32*.csv` cover ten public QPs, fourteen SOCs
+and fifteen cases each for exponential and power cones. The comparison
+requires both solvers to return Solved, residuals at most 1e-8 and a
+scaled objective difference at most 1e-6. The full Python comparison
+continues to cover PSD (which needs BLAS and LAPACK in Rust) and
+generalized power (where Rust sometimes exits without a solution).
+
+To reproduce on Linux with a 32-bit C++ build in `build`, run
+
+```sh
+rustup target add i686-unknown-linux-gnu
+cargo build --manifest-path benchmarks/rust32/Cargo.toml --target-dir build-rust \
+  --release --target i686-unknown-linux-gnu
+python benchmarks/native32.py build-rust/i686-unknown-linux-gnu/release/clarabel-reference32 \
+  build/benchmark_driver build/reference_driver ../maros-data/data native32.csv --compiler GCC
+```
+
+On Windows use the Rust target `i686-pc-windows-msvc`, the corresponding
+`.exe` paths and the Visual Studio `Release` directory for both C++ drivers.

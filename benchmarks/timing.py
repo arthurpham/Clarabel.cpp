@@ -12,7 +12,7 @@ import clarabel
 from maros import SMOKE, encode, load, parse_result, reference
 
 
-def compare(driver, problem, timeout, repeats):
+def compare(driver, problem, timeout, repeats, solve_rust=None):
     cpp, rust = [], []
     # Warm both processes once, then reconstruct both solvers on every run.
     # Only input data and process-level resources (e.g. the allocator) persist.
@@ -27,14 +27,20 @@ def compare(driver, problem, timeout, repeats):
                 raise RuntimeError("C++ timing driver exited before reporting results")
             return parse_result(line)
 
+        def rust_result():
+            if solve_rust is None:
+                return reference(timeout, *problem)
+            r = solve_rust()
+            return str(r.status), r.obj_val, r.r_prim, r.r_dual, r.iterations, r.solve_time
+
         for i in range(repeats + 1):
             # Alternate execution order. Discard the first pair as a warmup.
             if i % 2:
-                r = reference(timeout, *problem)
+                r = rust_result()
                 c = native()
             else:
                 c = native()
-                r = reference(timeout, *problem)
+                r = rust_result()
             if not (c[0] == r[0] == "Solved" and
                     abs(c[1] - r[1]) <= 1e-6 * max(1., abs(r[1])) and
                     all(0 <= v <= 1e-8 for v in (*c[2:4], *r[2:4])) and

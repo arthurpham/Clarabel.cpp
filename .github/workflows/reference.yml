@@ -94,6 +94,27 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then
             python benchmarks/conic.py build-clang/Release/reference_driver.exe --output conic-clang.csv
           fi
+      - name: Compare against 32-bit Rust QDLDL
+        if: matrix.bits == 32
+        run: |
+          target=i686-unknown-linux-gnu
+          suffix=
+          compiler=GCC
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            target=i686-pc-windows-msvc
+            suffix=.exe
+            compiler=MSVC
+          fi
+          rustup target add "$target"
+          cargo build --manifest-path benchmarks/rust32/Cargo.toml --target-dir build-rust \
+            --release --target "$target"
+          rust="build-rust/$target/release/clarabel-reference32$suffix"
+          python benchmarks/native32.py "$rust" "$DRIVER" "${DRIVER/benchmark_driver/reference_driver}" \
+            maros-data/data native32.csv --compiler "$compiler"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python benchmarks/native32.py "$rust" build-clang/Release/benchmark_driver.exe \
+              build-clang/Release/reference_driver.exe maros-data/data native32-clang.csv --compiler ClangCL
+          fi
       - name: Check independent objective bounds on 15 difficult problems
         if: runner.os == 'Linux' && matrix.bits == 64
         run: python benchmarks/optimality.py "$DRIVER" maros-data/data
@@ -111,6 +132,7 @@ jobs:
             smoke.csv
             timing.csv
             timing-clang.csv
+            native32*.csv
             conic.csv
             conic-clang.csv
             maros.csv
