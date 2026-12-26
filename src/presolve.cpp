@@ -390,6 +390,110 @@ bool DefaultSolver<double>::run_reduced(DefaultSolver &sub, double elapsed) {
   return sub.stats.status == SolverStatus::Solved;
 }
 
+// An explicit slack has zero cost and curvature and occurs only in
+// a'x + c*t = b and -d*t <= 0, with c,d > 0. Keep just a'x <= b.
+// Several slacks in one equation all share its one reduced multiplier.
+template <> bool DefaultSolver<double>::solve_slacks(double alreadyElapsed) {
+  const auto start = std::chrono::steady_clock::now();
+  const int n = q.size(), m = b.size();
+  struct Slack {
+    int col, eq, bound;
+    double c, d;
+  };
+  std::vector<Slack> slacks;
+  const auto *col = A.outerIndexPtr(), *row = A.innerIndexPtr();
+  const auto *v = A.valuePtr();
+  for (int j = 0; j < n; ++j) {
+    if (q[j] || col[j + 1] - col[j] != 2 ||
+        P.outerIndexPtr()[j + 1] != P.outerIndexPtr()[j])
+      continue;
+    int a = col[j], k = a + 1;
+    if (inequality[row[a]])
+      std::swap(a, k);
+    if (!inequality[row[a]] && inequality[row[k]] && !b[row[k]] &&
+        v[a] > 0 && v[k] < 0)
+      slacks.push_back({j, row[a], row[k], v[a], -v[k]});
+  }
+  if (int(slacks.size()) < n / 8)
+    return false;
+  std::vector<int> counts(m), index(m), columns(n);
+  for (int k = 0; k < A.nonZeros(); ++k)
+    ++counts[row[k]];
+  slacks.erase(std::remove_if(slacks.begin(), slacks.end(),
+                              [&](auto &t) { return counts[t.bound] != 1; }),
+               slacks.end());
+  const int removed = int(slacks.size());
+  if (removed < n / 8 || removed == n)
+    return false;
+  std::fill(counts.begin(), counts.end(), 0);
+  for (const auto &t : slacks) {
+    ++counts[t.eq];
+    index[t.bound] = -1;
+    columns[t.col] = -1;
+  }
+  std::vector<SupportedConeT<>> cones;
+  V rhs(m - removed), cost(n - removed);
+  int k = 0;
+  for (int i = 0; i < m; ++i) {
+    if (index[i] < 0)
+      continue;
+    const bool linear = inequality[i] || counts[i];
+    if (cones.empty() || (cones.back().kind == ConeKind::Nonnegative) != linear)
+      cones.emplace_back(linear ? SupportedConeT<>(NonnegativeConeT<>(0))
+                                : SupportedConeT<>(ZeroConeT<>(0)));
+    ++cones.back().dim;
+    index[i] = k;
+    rhs[k++] = b[i];
+  }
+  k = 0;
+  M compact(rhs.size(), cost.size()), hessian(cost.size(), cost.size());
+  compact.reserve(A.nonZeros() - 2 * removed);
+  hessian.reserve(P.nonZeros());
+  for (int &j : columns)
+    if (j >= 0)
+      j = k++;
+  for (int j = 0; j < n; ++j) {
+    const int dest = columns[j];
+    if (dest < 0)
+      continue;
+    cost[dest] = q[j];
+    compact.startVec(dest);
+    hessian.startVec(dest);
+    for (M::InnerIterator it(A, j); it; ++it)
+      compact.insertBack(index[it.row()], dest) = it.value();
+    for (M::InnerIterator it(P, j); it; ++it)
+      hessian.insertBack(columns[it.row()], dest) = it.value();
+  }
+  compact.finalize();
+  hessian.finalize();
+  DefaultSolver<> sub(hessian, cost, compact, rhs, cones, settings,
+                      infinity_limit);
+  const std::chrono::duration<double> setup =
+      std::chrono::steady_clock::now() - start;
+  if (!run_reduced(sub, alreadyElapsed + setup.count()))
+    return false;
+  for (int j = 0; j < n; ++j)
+    if (columns[j] >= 0)
+      x[j] = sub.x[columns[j]];
+  for (int i = 0; i < m; ++i) {
+    if (index[i] < 0)
+      continue;
+    z[i] = sub.z[index[i]];
+    s[i] = counts[i] ? 0 : sub.s[index[i]];
+  }
+  // Split the available slack equally in equation units. Recover the
+  // bound multipliers by stationarity in each eliminated coordinate.
+  for (const auto &t : slacks) {
+    x[t.col] = sub.s[index[t.eq]] / counts[t.eq] / t.c;
+    s[t.bound] = t.d * x[t.col];
+    z[t.bound] = t.c * z[t.eq] / t.d;
+  }
+  for (int i = 0; i < m; ++i)
+    if (inequality[i] && (s[i] < 0 || z[i] < 0))
+      return false;
+  return accept_reduced(sub.stats, P * x, A * x);
+}
+
 template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
   const auto start = std::chrono::steady_clock::now();
   const int m = b.size();
@@ -407,6 +511,12 @@ template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
   }
   // Require a substantial reduction to offset the second setup.
   const int minimum = q.size() / 8;
+  if (lower >= minimum && upper + lower < m) {
+    const std::chrono::duration<double> setup =
+        std::chrono::steady_clock::now() - start;
+    if (solve_slacks(alreadyElapsed + setup.count()))
+      return true;
+  }
   const bool project = candidates >= minimum;
   if (!(upper + lower) ||
       (!project && (!positive || upper < minimum || lower < minimum)))

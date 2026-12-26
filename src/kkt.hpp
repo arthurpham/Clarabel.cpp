@@ -54,6 +54,7 @@ class KKT {
   std::vector<KKTBlock> pattern;
   std::vector<int> auxSign;
   bool hasDenseBlocks = false;
+  bool hasLongColumns = false;
   static int extendedSize(int size, const std::vector<KKTBlock> &blocks) {
     for (const auto &block : blocks) {
       if (!block.expanded)
@@ -551,8 +552,11 @@ public:
       reachPtr[k + 1] = reach.size();
     }
     info.linsolver.nnzL = reach.size();
-    for (int i = 0; i < N; ++i)
+    for (int i = 0; i < N; ++i) {
+      // The last entry sees one fewer active rows than this length.
+      hasLongColumns |= colPtr[i + 1] > 33;
       colPtr[i + 1] += colPtr[i];
+    }
     row.resize(reach.size());
     value.resize(reach.size());
     next = colPtr;
@@ -691,7 +695,44 @@ private:
     }
   }
 
+#ifdef EIGEN_VECTORIZE_SSE2
+  // Apply two columns of L with the same row pattern. Each target is
+  // read once, and the two subtractions retain their original order.
+  static void updatePair(double *y, const int *rows, size_t count,
+                         const double *a, double v, const double *b, double w) {
+    const auto z0 = _mm_set1_pd(v), z1 = _mm_set1_pd(w);
+    size_t j = 0;
+    while (j + 8 <= count) {
+      // Gaps in a long column need only interrupt the affected chunk.
+      if (rows[j + 7] - rows[j] == 7) {
+        double *out = y + rows[j];
+        for (int q = 0; q < 8; q += 2) {
+          const auto t0 = _mm_mul_pd(_mm_loadu_pd(a + j + q), z0);
+          const auto t1 = _mm_mul_pd(_mm_loadu_pd(b + j + q), z1);
+          const auto x = _mm_sub_pd(_mm_loadu_pd(out + q), t0);
+          _mm_storeu_pd(out + q, _mm_sub_pd(x, t1));
+        }
+        j += 8;
+      } else {
+        y[rows[j]] = y[rows[j]] - a[j] * v - b[j] * w;
+        ++j;
+      }
+    }
+    for (; j < count; ++j)
+      y[rows[j]] = y[rows[j]] - a[j] * v - b[j] * w;
+  }
+#endif
+
   bool factorNumeric(double reg, bool retry, bool localFloor = false) {
+#ifdef EIGEN_VECTORIZE_SSE2
+    if (hasLongColumns && !primalStart)
+      return factorSweep<true>(reg, retry, localFloor);
+#endif
+    return factorSweep<false>(reg, retry, localFloor);
+  }
+
+  template <bool PairColumns>
+  bool factorSweep(double reg, bool retry, bool localFloor) {
     const bool limitShift = retry && reg < retryShift;
     next = colPtr;
     work.head(N).setZero();
@@ -754,10 +795,29 @@ private:
         const size_t start = col[i], end = offsets[i];
         size_t t = start;
 #ifdef EIGEN_VECTORIZE_SSE2
-        // Rows strictly increase in each column of L. If the two ends
-        // span exactly the active length, there are no gaps. Update two
-        // distinct entries at a time without changing accumulation order.
         const size_t length = end - start;
+        // The first row of column i is its elimination-tree parent.
+        // Every later reach containing i also contains that parent, so
+        // the parent's active rows include the entire tail of i. Equal
+        // counts prove identical row lists. Only fuse adjacent updates.
+        if (PairColumns && length > 32 && r[start] == i + 1 &&
+            p + 1 < rp[k + 1] && dep[p + 1] == i + 1 &&
+            offsets[i + 1] - col[i + 1] == length - 1) {
+          const double w = y[i + 1] - values[start] * v;
+          const double u = w / dval[i + 1];
+          y[i + 1] = 0;
+          updatePair(y, r + start + 1, length - 1, values + start + 1, v,
+                     values + col[i + 1], w);
+          d -= v * l;
+          d -= w * u;
+          values[end] = l;
+          offsets[i] = end + 1;
+          values[offsets[i + 1]++] = u;
+          ++p;
+          continue;
+        }
+        // Rows strictly increase in each column of L. If the two ends
+        // span exactly the active length, there are no gaps.
         if (length >= 8 && r[end - 1] - r[start] == int(length - 1)) {
           auto *out = y + r[start];
           const auto scale = _mm_set1_pd(v);

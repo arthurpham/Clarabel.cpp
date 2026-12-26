@@ -42,13 +42,16 @@ def test(file):
         ci[5], ri[5] = map(median, zip(*times))
         return [file.stem,len(times),int(ok),*ci,*ri,ci[5]/ri[5] if ok else '']
 
-with open("extended.csv", "w", newline="") as out:
+extra = sys.argv[1] == "refinement"
+with open("refinement.csv" if extra else "extended.csv", "w", newline="") as out:
     def emit(row):
         csv.writer(out).writerow(row)
         out.flush()
-        print("MROW", ",".join(map(str,row)), flush=True)
+        print("RROW" if extra else "MROW", ",".join(map(str,row)), flush=True)
     emit("problem,repeats,match,cpp_status,cpp_objective,cpp_primal,cpp_dual,cpp_iterations,cpp_seconds,rust_status,rust_objective,rust_primal,rust_dual,rust_iterations,rust_seconds,cpp_over_rust".split(","))
     for f in sorted(Path('data').glob('*.mat')):
+        if extra and f.stem not in "QPCSTAIR QGFRDXPN QSCTAP2 QRECIPE QSC205 QAFIRO QSHARE2B QBANDM Q25FV47 QSCFXM3 QADLITTL QGROW7 QSCFXM2 QSCFXM1 QPILOTNO QGROW22 QGROW15 QFFFFF80 QSCSD1 QCAPRI QSHIP08L PRIMALC5 QSTAIR STADAT1 QSCORPIO DUALC1 QE226 QBEACONF".split():
+            continue
         if (f.stem in large) == (sys.argv[1] == 'large'):
             try:
                 emit(test(f))

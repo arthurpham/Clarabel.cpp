@@ -30,7 +30,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             time_limit: 360.,
             ..DefaultSettings::default()
         };
-        let run = std::panic::catch_unwind(|| -> Result<String, Box<dyn std::error::Error>> {
         let start = Instant::now();
         let mut solver = DefaultSolver::new(p, q, a, b, cones, settings)?;
         solver.solve();
@@ -45,19 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             seconds,
             &s.x,
         );
-        Ok(serde_json::to_string(&row)?)
-        });
-        let result = match run {
-            Ok(answer) => answer?,
-            Err(panic) => {
-                if panic.downcast_ref::<&str>().copied() == Some("assertion failed: ζ > T::zero()") {
-                    String::from("panic")
-                } else {
-                    std::panic::resume_unwind(panic)
-                }
-            }
-        };
-        writeln!(stdout, "{}", result)?;
+        writeln!(stdout, "{}", serde_json::to_string(&row)?)?;
         stdout.flush()?;
     }
     Ok(())

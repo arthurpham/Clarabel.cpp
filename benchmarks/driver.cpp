@@ -44,6 +44,7 @@ int main(int argc, char **argv) {
   if (stream)
     std::cin.exceptions(std::ios::badbit);
   clarabel::DefaultSettings<> options;
+  if (std::getenv("STOP")) options.iterative_refinement_stop_ratio=5;
   do {
     if (stream && !(std::cin >> options.time_limit))
       return std::cin.eof() ? 0 : 1;

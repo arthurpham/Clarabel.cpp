@@ -1,4 +1,4 @@
-name: All 318 native Win32 cones on 9V74 with MSVC Win32 and native Clarabel.rs
+name: Compare sparse factors, slack presolve and initial points with MSVC Win32 and native Clarabel.rs
 on:
   push:
     branches: [perf/win32-full-profile]
@@ -28,34 +28,17 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Prepare single-thread 32-bit OpenBLAS for the official SDP feature
-        shell: pwsh
+      - name: Compile the official Rust solver for 32-bit Windows
         run: |
-          New-Item -ItemType Directory -Force bin
-          "numpy==1.24.4 --hash=sha256:4979217d7de511a8d57f4b4b5b2b965f707768440c17cb70fbf254c4b225238d" | Out-File -Encoding ascii wheel.txt
-          python -m pip download --only-binary=:all: --platform win32 --python-version 311 --no-deps --require-hashes -r wheel.txt
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          python -m zipfile -e numpy-1.24.4-cp311-cp311-win32.whl wheel
-          Copy-Item wheel/numpy/.libs/libopenblas*.dll bin/openblas.dll
-          "LIBRARY openblas.dll","EXPORTS" | Set-Content -Encoding ascii openblas.def
-          foreach ($kind in @("s", "d")) {
-            foreach ($fn in @("syevr","potrf","potrs","gesdd","gesvd","gemm","gemv","symv","syrk","syr2k","gesv")) {
-              "$kind$fn`_" | Add-Content -Encoding ascii openblas.def
-            }
-          }
-          $tool = Get-ChildItem 'C:/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Tools/MSVC/*/bin/Hostx64/x86/lib.exe' | Sort-Object FullName | Select-Object -Last 1
-          & $tool.FullName /def:openblas.def /machine:x86 /out:openblas.lib
-      - name: Compile Clarabel.rs 0.11.1 with PSD support
-        run: |
+          mkdir -p bin/data
           target=i686-pc-windows-msvc
           rustup target add "$target"
           manifest=benchmarks/rust32/Cargo.toml
-          RUSTFLAGS="-Lnative=$(pwd -W) -ldylib=openblas" cargo build --manifest-path "$manifest" --target-dir build-rust --features clarabel/sdp,clarabel/blas-src,clarabel/lapack-src --release --target "$target"
-          cp "build-rust/$target/release/clarabel-reference32.exe" bin/sdp.exe
-          bin/sdp.exe < /dev/null
-      - name: Build native drivers
+          cargo tree --manifest-path "$manifest" --target "$target" -p clarabel@0.11.1 --depth 0
+          cargo build --manifest-path "$manifest" --target-dir build-rust --locked --release --target "$target"
+          cp "build-rust/$target/release/clarabel-reference32.exe" bin/official.exe
+      - name: Build MSVC Win32 and prepare numerical comparisons
         run: |
-          mkdir -p bin/data
           python -m pip install cmeel-eigen==3.4.1 clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
           prefix=$(python -c 'import sysconfig, pathlib; print((pathlib.Path(sysconfig.get_path("purelib")) / "cmeel.prefix").as_posix())')
           cmake -S . -B build -A Win32 -DCMAKE_PREFIX_PATH="$prefix" -DCLARABEL_EXPECTED_BITS=32 -DCLARABEL_REFERENCE_TESTS=ON
@@ -93,18 +76,25 @@ jobs:
       - name: Install comparison tools
         if: env.TARGET == 'true'
         run: python -m pip install clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
-      - name: Compare native Win32 cones
+      - name: Native Win32 paired benchmarks
         if: env.TARGET == 'true'
-        run: python fullcone.py
-      - name: Check independent QP bounds
+        run: |
+          python native32.py official.exe benchmark_driver.exe reference_driver.exe data timings.csv --compiler MSVC
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Get-Content timings.csv
+      - name: Check conic solutions
+        if: always() && env.TARGET == 'true'
+        run: python conic.py reference_driver.exe --repeats 1 --output conic.csv
+      - name: Compare all QPs
         if: always() && env.TARGET == 'true'
         run: |
-          python optimality.py benchmark_driver.exe data --output bounds.csv
+          python fullqp.py standard
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          Get-Content bounds.csv
+          $env:STOP = '5'
+          python fullqp.py refinement
       - uses: actions/upload-artifact@v4
         if: always() && env.TARGET == 'true'
         with:
-          name: cones-${{ matrix.sample }}
+          name: timings-${{ matrix.sample }}
           path: '*.csv'
           retention-days: 30
