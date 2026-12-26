@@ -143,6 +143,36 @@ void exponentialEnvelopes() {
   }
 }
 
+// Dyadic entries keep the fixtures identical across standard libraries.
+double denseEntry(uint32_t &state) {
+  state = 1664525u * state + 1013904223u;
+  return .25 * (int(state >> 28) - 7.5);
+}
+
+// The first coordinates of two power cones require opposite linear
+// forms to be at most -1. Check the original normalized separating ray.
+void conflictingPowerHeads() {
+  constexpr int n = 4, count = 8, m = 3 * count;
+  uint32_t state = 943 * 97 + 19;
+  D A(m, n);
+  for (int i = 0; i < m; ++i)
+    for (int j = 0; j < n; ++j)
+      A(i, j) = denseEntry(state);
+  V q(n);
+  for (int j = 0; j < n; ++j)
+    q[j] = denseEntry(state);
+  A.row(3) = -A.row(0);
+  V b = A * V::LinSpaced(n, .25, 1.);
+  Cones cones;
+  for (int i = 0; i < count; ++i) {
+    b.segment<2>(3 * i).array() += 1.;
+    cones.emplace_back(PowerConeT<>(.25 * (1 + i % 3)));
+  }
+  b[0] = b[3] = -1.;
+  check("conflicting power heads", D::Identity(n, n) + D::Constant(n, n, .125),
+        q, A, b, cones, Status::PrimalInfeasible);
+}
+
 // Simultaneously active smooth faces. The constructed slacks and
 // multipliers lie on complementary rays. Choosing b and q from these
 // vectors makes the prescribed x optimal, with nonunique multipliers.
@@ -152,10 +182,8 @@ void activeFaces() {
     uint32_t state = (power ? 59 : 41) * 97 + 19;
     D A(m, n);
     for (int i = 0; i < m; ++i)
-      for (int j = 0; j < n; ++j) {
-        state = 1664525u * state + 1013904223u;
-        A(i, j) = .25 * (int(state >> 28) - 7.5);
-      }
+      for (int j = 0; j < n; ++j)
+        A(i, j) = denseEntry(state);
     V x(n), s(m), z(m);
     x << .25, .5, .75, 1.;
     Cones cones;
@@ -368,6 +396,7 @@ int main() {
   exponentialEnvelopes();
   exponentialScaling();
   activeFaces();
+  conflictingPowerHeads();
   exponentialCorrection();
   exponentialLimits();
   refinedLimits();
