@@ -69,6 +69,8 @@ jobs:
       - name: Check ClangCL results
         if: runner.os == 'Windows'
         run: ctest --test-dir build-clang -C Release --verbose
+      - name: Check singular QPs against known optima and compare with Rust
+        run: python benchmarks/singular.py "${DRIVER/benchmark_driver/reference_driver}"
       - name: Fetch pinned Maros–Mészáros data
         if: runner.os != 'macOS'
         uses: actions/checkout@v4
@@ -133,6 +135,7 @@ jobs:
         with:
           name: maros-meszaros-${{ matrix.os }}-${{ matrix.bits }}
           path: |
+            singular.csv
             bounds.csv
             smoke.csv
             timing.csv

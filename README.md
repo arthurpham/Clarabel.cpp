@@ -156,7 +156,9 @@ to 5 and `min_terminate_step_length` to 1e-4. When both regularization
 modes are enabled and the shift is below 1e-8, the first factorization
 caps each inequality shift at 1% of its slack-to-multiplier ratio. This
 keeps the shift small as constraints become active. A nonfinite or
-wrong-sign pivot triggers one retry with a full shift of 1e-8. For
+wrong-sign pivot triggers a retry with a full shift of 1e-8. Equality-only
+systems and recovery attempts can use a further shift of 8√ε if that retry
+also fails, where ε is double-precision machine epsilon. For
 nonpolyhedral problems each diagonal gets the larger of 1e-8 and
 16 times machine epsilon times its own magnitude. The shift stays
 representable near a cone boundary without imposing that cone's scale
@@ -168,6 +170,13 @@ checks in both equilibrated and original coordinates.
 
 Clarabel.rs copyright 2022 University of Oxford Control Group.
 See LICENSE.md for Apache 2.0 terms.
+
+For QPs with inequalities, an additional feasibility check scales the errors
+by the actual matrix products. This prevents a large unpenalized variable
+from hiding a stationarity error. With equilibration enabled, stalled or
+inaccurate solves can restart once with row scaling only. Both attempts
+share the configured iteration and time limits. Callback iteration counts
+include the new initialization.
 
 ## Portability and public benchmarks
 
@@ -181,6 +190,9 @@ inputs against converged reference solutions. For BOYD2, the reference
 normalizes the equality rows to avoid hitting its iteration limit.
 The same jobs run 318 additional conic problems, including large
 second-order and generalized power cones, and report timings by cone family.
+The regression workflow also checks 2,970 singular QPs with known optima
+and records independent errors for C++ and the official Rust solver.
+Run `python benchmarks/singular.py build/reference_driver` to repeat it.
 The full 138-problem comparison is available through a manual workflow run.
 Windows and Linux jobs also publish repeated timing measurements against
 single-threaded Rust QDLDL. Both 32-bit and 64-bit C++ programs run as

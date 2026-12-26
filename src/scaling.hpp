@@ -9,10 +9,26 @@ struct Scaling {
   V d, e;
   double cost = 1;
   Scaling(M &P, V &q, M &A, V &b, const DefaultSettings<> &opt,
-          const std::vector<bool> &inequality = {})
+          const std::vector<bool> &inequality = {},
+          bool rowOnly = false)
       : d(V::Ones(q.size())), e(V::Ones(b.size())) {
     if (!opt.equilibrate_enable || !opt.equilibrate_max_iter)
       return;
+    if (rowOnly) {
+      // A Ruiz column multiplier can swamp the original curvature
+      // along weakly constrained directions. On restart leave primal
+      // variables and the objective in their original units and reduce
+      // only the rows whose largest coefficient exceeds one.
+      for (int j = 0; j < A.cols(); ++j)
+        for (M::InnerIterator it(A, j); it; ++it)
+          e[it.row()] = std::max(e[it.row()], std::abs(it.value()));
+      e = e.cwiseInverse();
+      b.array() *= e.array();
+      for (int j = 0; j < A.cols(); ++j)
+        for (M::InnerIterator it(A, j); it; ++it)
+          it.valueRef() *= e[it.row()];
+      return;
+    }
     // An equality whose largest coefficient exceeds 1/min_scale^2
     // cannot be brought to unit norm even with maximal row AND column
     // downscaling. Normalize large equations together before Ruiz so

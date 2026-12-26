@@ -71,6 +71,7 @@ class KKT {
       throw std::length_error("KKT workspace exceeds addressable size");
     return size;
   }
+  static constexpr double retryShift = 1e-8;
   M K;
   Eigen::PermutationMatrix<Eigen::Dynamic> perm;
   std::vector<int> diag, blockIndex;
@@ -399,7 +400,8 @@ public:
         row[next[reach[p]]++] = k;
   }
 
-  void factor(const V &h, const std::vector<Eigen::MatrixXd> &blocks = {}) {
+  void factor(const V &h, const std::vector<Eigen::MatrixXd> &blocks = {},
+              bool recovery = false) {
     if (blocks.size() != pattern.size())
       throw std::invalid_argument("missing KKT block values");
     size_t pos = 0, aux = 0;
@@ -446,17 +448,25 @@ public:
                            opt.static_regularization_proportional * norm
                      : 0;
     // An unexpected pivot sign can signal cancellation in a nearly
-    // singular Schur complement. Retry once with a stronger signed shift
+    // singular Schur complement. Retry with a stronger signed shift
     // before replacing individual pivots. Refinement still uses K.
-    constexpr double retryShift = 1e-8;
     const bool retry = opt.static_regularization_enable &&
                        opt.dynamic_regularization_enable && reg < retryShift;
-    if (!factorNumeric(reg, retry))
-      factorNumeric(retryShift, false, !blocks.empty());
+    if (!factorNumeric(reg, retry)) {
+      // A redundant equality can expose cancellation in a zero pivot's
+      // Schur update, whose roundoff can be O(eps / shift). If the usual
+      // retry still loses the expected pivot sign, raise the signed shift
+      // above sqrt(eps) before allowing individual pivot replacements.
+      const bool tryAgain = recovery || (blocks.empty() && h.isZero(0));
+      if (!factorNumeric(retryShift, tryAgain, !blocks.empty()))
+        factorNumeric(8 * std::sqrt(std::numeric_limits<double>::epsilon()),
+                      false);
+    }
   }
 
 private:
   bool factorNumeric(double reg, bool retry, bool localFloor = false) {
+    const bool limitShift = retry && reg < retryShift;
     next = colPtr;
     work.head(N).setZero();
     // Cache the sparse buffers across the numeric sweep. In particular
@@ -484,7 +494,7 @@ private:
       // (equality) diagonals and on the safety retry.
       double d = a[diagIndex[k]];
       double shift = reg;
-      if (retry && sign < 0 && d < 0)
+      if (limitShift && sign < 0 && d < 0)
         shift = std::min(reg, -0.01 * d);
       // Near a cone boundary the largest curvature can be many orders
       // above other pivots. Keep the retry shift representable on each

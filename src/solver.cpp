@@ -117,6 +117,7 @@ void detail::validate_settings(const DefaultSettings<> &opt) {
         std::isfinite(opt.equilibrate_max_scaling)))
     throw std::invalid_argument("invalid scaling or kappa/tau tolerance");
 }
+template <> void DefaultSolver<double>::solve_ipm(bool, double);
 template <> void DefaultSolver<double>::solve() {
   auto start = std::chrono::steady_clock::now();
   auto elapsed = [&] {
@@ -186,10 +187,56 @@ template <> void DefaultSolver<double>::solve() {
                   }) &&
       solve_chordal())
     return;
+  solve_ipm(false, elapsed());
+  if (!conic && o.equilibrate_enable && o.equilibrate_max_iter &&
+      (I.status == Status::NumericalError ||
+       I.status == Status::InsufficientProgress ||
+       I.status == Status::AlmostSolved) &&
+      I.iterations < o.max_iter && elapsed() < o.time_limit &&
+      std::find(inequality.begin(), inequality.end(), true) != inequality.end()) {
+    // Count the second initialization as a fresh iterate so callbacks
+    // and both resource limits remain continuous across the restart.
+    const auto previous = I;
+    V oldX, oldS, oldZ;
+    if (I.status == Status::AlmostSolved) {
+      oldX = x;
+      oldS = s;
+      oldZ = z;
+    }
+    I = {};
+    I.iterations = previous.iterations + 1;
+    solve_ipm(true, elapsed());
+    if (previous.status == Status::AlmostSolved &&
+        (I.status == Status::NumericalError ||
+         I.status == Status::InsufficientProgress ||
+         I.status == Status::MaxIterations)) {
+      const auto count = I.iterations;
+      I = previous;
+      I.iterations = count;
+      x.swap(oldX);
+      z.swap(oldZ);
+      s.swap(oldS);
+    }
+  }
+  I.solve_time = elapsed();
+}
+
+template <>
+void DefaultSolver<double>::solve_ipm(bool rowOnly, double alreadyElapsed) {
+  const auto start = std::chrono::steady_clock::now();
+  auto elapsed = [&] {
+    return alreadyElapsed +
+           std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
+               .count();
+  };
+  auto &I = stats;
+  const auto first = I.iterations;
+  const auto &o = settings;
+  const int n = q.size(), m = b.size();
   M H = P, B = A;
   V g = q, f = b;
   const std::vector<bool> noFlags;
-  Scaling sc(H, g, B, f, o, conic ? noFlags : inequality);
+  Scaling sc(H, g, B, f, o, conic ? noFlags : inequality, rowOnly);
   ConeSystem cones;
   V h = V::Zero(m), constant(n + m);
   int degree = 1;
@@ -226,6 +273,11 @@ template <> void DefaultSolver<double>::solve() {
     }
     row += count;
   }
+  const bool mixed = !conic && !ranges.empty();
+  const bool canRestart = mixed && !rowOnly && o.equilibrate_enable &&
+                          o.equilibrate_max_iter;
+  double best = std::numeric_limits<double>::infinity();
+  unsigned lastProgress = 0;
   double objectiveScale = 1;
   I.sigma = 1;
   auto meetsTolerance = [&](double feasibility, double absolute,
@@ -237,6 +289,7 @@ template <> void DefaultSolver<double>::solve() {
            std::max(I.gap_abs, s.dot(z)) <=
                std::max(absolute, relative * objectiveScale);
   };
+  bool reducedFeasible = false;
   auto reducedStatus = Status::Unsolved;
   bool validIterate = false;
   try {
@@ -246,7 +299,7 @@ template <> void DefaultSolver<double>::solve() {
       S = h;
       cones.initialize(S, Z);
     } else {
-      kkt.factor(h);
+      kkt.factor(h, {}, rowOnly);
       V init = kkt.solve(constant);
       X = init.head(n);
       Z = init.tail(m);
@@ -287,8 +340,9 @@ template <> void DefaultSolver<double>::solve() {
       I.gap_rel = I.gap_abs / objectiveScale;
       const double nx = norm2(x), ns = norm2(s), nz = norm2(z);
       const double npx = norm2(px), nax = norm2(ax), natz = norm2(atz);
-      I.res_primal = norm2(ax - b) / std::max(1., normb + nx + ns);
-      I.res_dual = norm2(px + q + atz) / std::max(1., normq + nx + nz);
+      const double primal = norm2(ax - b), dual = norm2(px + q + atz);
+      I.res_primal = primal / std::max(1., normb + nx + ns);
+      I.res_dual = dual / std::max(1., normq + nx + nz);
       // Undo equilibration, keeping the homogeneous scale for ray residuals.
       I.res_primal_inf = natz * tau / std::max(1., nz * tau);
       I.res_dual_inf = std::max(npx * tau * sc.cost / std::max(1., nx * tau),
@@ -306,9 +360,22 @@ template <> void DefaultSolver<double>::solve() {
         I.status = Status::CallbackTerminated;
         break;
       }
+      // A large point in a flat direction can mask errors in other rows.
+      // Also test feasibility relative to the actual system products.
+      auto productCheck = [&](double tol) {
+        return !mixed || (primal <= tol * std::max(1., normb + nax + ns) &&
+                          dual <= tol * std::max({1., normq, npx, natz}));
+      };
+      reducedFeasible = productCheck(o.reduced_tol_feas);
       if (meetsTolerance(o.tol_feas, o.tol_gap_abs, o.tol_gap_rel)) {
-        I.status = Status::Solved;
-        break;
+        if (productCheck(o.tol_feas)) {
+          I.status = Status::Solved;
+          break;
+        }
+        if (canRestart && I.iterations < o.max_iter) {
+          I.status = Status::InsufficientProgress;
+          break;
+        }
       }
       // Normalize separating rays to b'z = -1 or q'x = -1.
       // As in Clarabel.rs, allow transient large ratios during convergence.
@@ -341,6 +408,18 @@ template <> void DefaultSolver<double>::solve() {
         I.status = Status::MaxTime;
         break;
       }
+      // Track the worst relative error. Restart only after a sustained
+      // stall, with time and iterations charged to the original budget.
+      if (canRestart) {
+        const double merit = std::max({I.gap_rel, I.res_primal, I.res_dual});
+        if (merit < .5 * best) {
+          best = merit;
+          lastProgress = I.iterations;
+        } else if (I.iterations >= 32 && I.iterations - lastProgress >= 12) {
+          I.status = Status::InsufficientProgress;
+          break;
+        }
+      }
       for (auto [i, count] : ranges) {
         auto sl = S.segment(i, count), zl = Z.segment(i, count);
         if (!(sl.minCoeff() > 0 && zl.minCoeff() > 0))
@@ -349,7 +428,7 @@ template <> void DefaultSolver<double>::solve() {
       }
       if (conic)
         cones.scale(S, Z, h, I.mu);
-      kkt.factor(h, cones.values);
+      kkt.factor(h, cones.values, rowOnly);
       V &HX = px;
       V &rz = ax;
       HX.noalias() = H * X;
@@ -374,7 +453,7 @@ template <> void DefaultSolver<double>::solve() {
         double tk = tau * kappa;
         if (pred) {
           offset = S;
-          double weight = I.iterations ? 1 : pred->alpha;
+          double weight = I.iterations != first ? 1 : pred->alpha;
           tk += weight * pred->tau * pred->kappa - sigma * mu;
           for (auto [i, count] : ranges)
             offset.segment(i, count).array() +=
@@ -459,8 +538,9 @@ template <> void DefaultSolver<double>::solve() {
   if ((I.status == Status::MaxIterations || I.status == Status::MaxTime ||
        I.status == Status::InsufficientProgress ||
        I.status == Status::NumericalError) &&
-      validIterate && I.iterations > 0) {
-    if (meetsTolerance(o.reduced_tol_feas, o.reduced_tol_gap_abs,
+      validIterate && I.iterations > first) {
+    if (reducedFeasible &&
+        meetsTolerance(o.reduced_tol_feas, o.reduced_tol_gap_abs,
                        o.reduced_tol_gap_rel))
       I.status = Status::AlmostSolved;
     else if (reducedStatus == Status::PrimalInfeasible)

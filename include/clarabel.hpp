@@ -110,6 +110,7 @@ template <class T = double> class DefaultSolver {
   std::vector<SupportedConeT<T>> cone_specs;
   bool conic = false;
   bool solve_chordal();
+  void solve_ipm(bool rowOnly, double alreadyElapsed);
   bool dropped_zeros = false;
   std::function<bool(const DefaultInfo<T> &)> termination_callback;
   std::shared_ptr<std::ostream> owned_output;

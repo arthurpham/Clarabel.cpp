@@ -212,6 +212,25 @@ void convexRegression() {
         "convex regression objective");
 }
 
+// Rank-two curvature leaves a singular KKT system even after imposing
+// the equality. The feasible point (-1, 0, 0, 0, -1) minimizes the cost.
+void singularEquality() {
+  V u(5), v(5);
+  u << -1, 1, -1, 2, 1;
+  v << -1, 1, -2, -1, -2;
+  M P = (u * u.transpose() / 16 + 16 * v * v.transpose()).sparseView();
+  M A(1, 5);
+  A.insert(0, 0) = -2;
+  A.insert(0, 1) = 1;
+  const V q = -48 * v, b = V::Constant(1, 2.);
+  DefaultSolver<> solver(P, q, A, b, {ZeroConeT<>(1)});
+  solved(solver);
+  auto r = solver.solution();
+  check(std::abs(r.obj_val + 72) < 1e-8 && (A * r.x - b).norm() < 1e-8 &&
+            (P * r.x + q + A.transpose() * r.z).norm() < 1e-8,
+        "singular equality solution in original units");
+}
+
 void extremeEqualities() {
   // The first coefficient cannot be equilibrated with bounded row and
   // column factors alone. Both z and residuals must use input units.
@@ -262,7 +281,50 @@ void presolve() {
         "remove inequality after equality rows");
 }
 
+// The equality fixes 2*x[1]+x[2] = -1/8, so the objective is
+// (u - 3.25)^2 - 10.5, u = 2*x[0] + x[1] - 2*x[2].
+// The independent last bound permits a huge x[3] which must not
+// hide an equality error or an inaccurate objective.
+void unpenalizedDirection() {
+  const Eigen::Vector4d v(2, 1, -2, 0), q(-13, -7.5, 12.5, 0);
+  M P = (2 * v * v.transpose()).sparseView(), A(5, 4);
+  A.insert(0, 1) = 2;
+  A.insert(0, 2) = 1;
+  A.insert(1, 0) = .25;
+  A.insert(2, 1) = 1. / 256;
+  A.insert(4, 3) = 1. / 256;
+  A.insert(3, 2) = 4;
+  V b(5);
+  b << -.125, .46875, 65. / 65536, 32765.5, -9. / 4096;
+  DefaultSolver<> solver(P, q, A, b, {ZeroConeT<>(1), NonnegativeConeT<>(4)});
+  unsigned calls = 0;
+  double elapsed = 0;
+  solver.set_termination_callback([&](const DefaultInfo<> &info) {
+    check(info.iterations == calls++ && info.solve_time >= elapsed,
+          "discontinuous iteration or time");
+    elapsed = info.solve_time;
+    return false;
+  });
+  solved(solver);
+  auto r = solver.solution();
+  check(std::abs(r.obj_val + 10.5) <= 1e-7 &&
+            std::abs(2 * r.x[1] + r.x[2] + .125) <= 1e-7 &&
+            (P * r.x + q + A.transpose() * r.z).norm() <= 1e-6,
+        "unpenalized direction masked an inaccurate solution");
+  auto limited = solver.get_settings();
+  limited.max_iter = 26;
+  solver.update_settings(limited);
+  calls = 0;
+  elapsed = 0;
+  solver.solve();
+  check(solver.info().iterations <= limited.max_iter &&
+            calls <= limited.max_iter + 1,
+        "iteration budget");
+}
+
 int main() {
+  unpenalizedDirection();
+  singularEquality();
   extremeEqualities();
   presolve();
   convexRegression();
