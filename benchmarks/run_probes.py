@@ -73,5 +73,3 @@ def measure(name):
         phases(name,'prof','cpp',{'STOP':'5'})
         phases(name,'prof','cpp',{'STOP':'5','SHIFT':'1e-8'})
 
-for name in ['QRECIPE','QSC205','QPCBLEND','CVXQP1_S','PRIMAL1','DUAL1']:
-    measure(name)

@@ -1,4 +1,4 @@
-name: Profile Win32 QP solvers across runner models
+name: Compare Win32 KKT kernels across runner models
 on:
   push:
     branches: [perf/win32-host-profiles]
@@ -24,32 +24,21 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Build native and instrumented Rust
-        shell: bash
-        run: |
-          mkdir -p bin
-          target=i686-pc-windows-msvc
-          rustup target add "$target"
-          for variant in official ref; do
-            if [[ "$variant" == ref ]]; then python benchmarks/rust_probe.py; fi
-            cargo build --manifest-path benchmarks/rust32/Cargo.toml --target-dir build-rust --release --target "$target"
-            cp "build-rust/$target/release/clarabel-reference32.exe" bin/$variant.exe
-          done
-      - name: Prepare identical inputs and compile both C++ versions
+      - name: Prepare identical inputs and compile the candidates
         shell: bash
         env:
           OPENBLAS_NUM_THREADS: 1
         run: |
           python -m pip install cmeel-eigen==3.4.1 clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
+          mkdir -p bin
           python benchmarks/pack_probes.py
+          python benchmarks/variants.py
           prefix=$(python -c 'import sysconfig, pathlib; print((pathlib.Path(sysconfig.get_path("purelib")) / "cmeel.prefix").as_posix())')
           cmake -S . -B build -A Win32 -DCMAKE_PREFIX_PATH="$prefix" -DCLARABEL_EXPECTED_BITS=32 -DCLARABEL_REFERENCE_TESTS=ON
-          for variant in plain prof; do
-            if [[ "$variant" == prof ]]; then python benchmarks/cpp_probe.py; fi
-            cmake --build build --config Release --parallel 2 --target benchmark_driver
-            cp build/Release/benchmark_driver.exe bin/$variant.exe
-          done
-          cp benchmarks/{run_probes,cpp_probe}.py bin/
+          cmake --build build --config Release --parallel 3 --target variants
+          cp build/Release/benchmark_driver.exe bin/plain.exe
+          cp build/Release/*.exe bin/
+          cp benchmarks/{run_probes,cpp_probe,variants}.py bin/
       - uses: actions/upload-artifact@v4
         with:
           name: probes
@@ -67,7 +56,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: probes
-      - name: Profile both solvers
+      - name: Time the candidates
         run: |
           (Get-CimInstance Win32_Processor).Name
-          python run_probes.py
+          python variants.py measure

@@ -1,0 +1,94 @@
+--- a/src/kkt.hpp
++++ b/src/kkt.hpp
+@@ -152,31 +152,29 @@
+ 
+   template <int Width>
+   Eigen::Array<double, Width, 1>
+-  computeResidual(Panel<Width> sol, Panel<Width> rhs, Panel<Width> res) const {
++  computeResidual(double *point, double *base, double *out) const {
++    Panel<Width> sol(point, Width, N), rhs(base, Width, N), res(out, Width, N);
+     const auto *col = K.outerIndexPtr();
+     const auto *r = K.innerIndexPtr();
+     const auto *a = K.valuePtr();
+     if (!hasDenseBlocks) {
+-      // In polyhedral and expanded KKT matrices both triangles are
+-      // identical. Gather each row from its sorted CSC column.
+-      Eigen::Array<double, Width, 1> norm;
+-      norm.setZero();
++      // Only read the upper triangle. On visiting column j, compute
++      // row j through its diagonal and accumulate the other half of
++      // every off-diagonal entry into a previously initialized row.
++      // Both sums still visit their terms in increasing column order.
++      const int *diagonal = diag.data();
+       for (int j = 0; j < N; ++j) {
+         Eigen::Array<double, Width, 1> t;
+         t.setZero();
+-        // Each column contains its diagonal, including explicit zeros.
+-        int p = col[j];
+-        const int end = col[j + 1];
+-        do {
++        const auto v = sol.col(j).eval();
++        const int end = diagonal[j];
++        for (int p = col[j]; p < end; ++p) {
+           t += a[p] * sol.col(r[p]);
+-        } while (++p < end);
+-        res.col(j) = rhs.col(j) - t;
+-        // For paired directions reduce both residuals in registers.
+-        if constexpr (Width == 2)
+-          norm = norm.max(res.col(j).abs());
++          res.col(r[p]) += a[p] * v;
++        }
++        res.col(j) = t + a[end] * v;
+       }
+-      if constexpr (Width == 2)
+-        return norm;
++      res = rhs - res;
+       return residualNorm<Width>(res);
+     }
+     // Cone Hessians can be asymmetric at machine precision. Retain the
+@@ -257,7 +255,15 @@
+     auto symmetric = lower.selfadjointView<Eigen::Lower>();
+     order(lower);
+     Eigen::PermutationMatrix<Eigen::Dynamic> inverse(perm.inverse());
+-    K = symmetric.twistedBy(inverse);
++    if (blocks.empty()) {
++      // The factorization and symmetric residual evaluation only need
++      // the upper triangle. Convert row-major to CSC to sort row indices.
++      Eigen::SparseMatrix<double, Eigen::RowMajor> upper(N, N);
++      upper.selfadjointView<Eigen::Upper>() = symmetric.twistedBy(inverse);
++      K = upper;
++    } else {
++      K = symmetric.twistedBy(inverse);
++    }
+     // Cache permuted offsets for the two update vectors per block, their
+     // transposes and the auxiliary pivots. The negative updates share one
+     // column of numerical data when their supports do not overlap.
+@@ -293,7 +299,7 @@
+     // Flatten the symbolic reach and allocate the CSC factor once. Row k
+     // appends one entry to each column touched in the elimination tree.
+     std::vector<int> parent(N, -1), seen(N, -1);
+-    reach.reserve(K.nonZeros() / 2);
++    reach.reserve(lower.nonZeros() - N);
+     for (int k = 0; k < N; ++k) {
+       seen[k] = k;
+       int p = K.outerIndexPtr()[k];
+@@ -489,7 +495,8 @@
+     }
+     substitute<Width>(sol.data());
+     if (opt.iterative_refinement_enable && opt.iterative_refinement_max_iter) {
+-      auto norm = computeResidual<Width>(sol, base, res);
++      auto norm =
++          computeResidual<Width>(sol.data(), base.data(), res.data());
+       std::array<double, Width> tol;
+       tol.fill(opt.iterative_refinement_abstol);
+       // Try the first correction even below tolerance. Refine each RHS
+@@ -498,7 +505,8 @@
+       for (unsigned i = 0; i < opt.iterative_refinement_max_iter; ++i) {
+         substitute<Width>(res.data());
+         tmp = sol + res;
+-        const auto nextNorm = computeResidual<Width>(tmp, base, res);
++        const auto nextNorm =
++            computeResidual<Width>(tmp.data(), base.data(), res.data());
+         bool more = false;
+         std::array<bool, Width> accept{};
+         const bool finite = finiteEntries(res.data(), res.size());
