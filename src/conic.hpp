@@ -9,6 +9,8 @@ struct ConeSystem {
     const SupportedConeT<> &cone;
     int row, n;
     Barrier barrier;
+    // Index of the block that computed this iteration's scaling.
+    size_t scaling = 0;
     Eigen::MatrixXd R, Rinv;
     V lambda, w;
     double eta = 1;

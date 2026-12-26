@@ -7,10 +7,34 @@
 #include <limits>
 #include <stdexcept>
 #include <utility>
+#ifdef EIGEN_VECTORIZE_SSE2
+#include <emmintrin.h>
+#endif
 namespace clarabel::detail {
 using V = Eigen::VectorXd;
 using M = Eigen::SparseMatrix<double>;
 struct Failure {};
+// NaNs and infinities are exactly the binary64 values with all exponent
+// bits set. Test two entries at once without floating-point arithmetic.
+inline bool finiteEntries(const double *x, Eigen::Index count) {
+  Eigen::Index i = 0;
+#ifdef EIGEN_VECTORIZE_SSE2
+  const auto exponent = _mm_set1_epi32(0x7ff00000);
+  auto bad = _mm_setzero_si128();
+  for (; i < count - 1; i += 2) {
+    const auto v = _mm_castpd_si128(_mm_loadu_pd(x + i));
+    bad = _mm_or_si128(bad,
+                       _mm_cmpeq_epi32(_mm_and_si128(v, exponent), exponent));
+  }
+  // Only the high 32 bits of each 64-bit value contain the exponent.
+  if (_mm_movemask_pd(_mm_castsi128_pd(bad)))
+    return false;
+#endif
+  for (; i < count; ++i)
+    if (!std::isfinite(x[i]))
+      return false;
+  return true;
+}
 // Large second-order cones and generalized powers use a diagonal plus
 // low-rank representation. A positive split means the negative update
 // consists of two disjoint vectors occupying the head and tail rows.
@@ -29,6 +53,7 @@ class KKT {
   int n, original, N;
   std::vector<KKTBlock> pattern;
   std::vector<int> auxSign;
+  bool hasDenseBlocks = false;
   static int extendedSize(int size, const std::vector<KKTBlock> &blocks) {
     for (const auto &block : blocks) {
       if (!block.expanded)
@@ -87,6 +112,21 @@ class KKT {
   template <int Width>
   using Panel = Eigen::Map<Eigen::Array<double, Width, Eigen::Dynamic>>;
 
+  // Scan both residuals in a single pass. Separate row reductions
+  // would stride over interleaved data and inhibit SIMD on x86.
+  template <int Width>
+  static Eigen::Array<double, Width, 1> residualNorm(Panel<Width> res) {
+    Eigen::Array<double, Width, 1> norm;
+    if constexpr (Width == 1)
+      norm[0] = res.abs().maxCoeff();
+    else {
+      norm.setZero();
+      for (Eigen::Index j = 0; j < res.cols(); ++j)
+        norm = norm.max(res.col(j).abs());
+    }
+    return norm;
+  }
+
   // Interleave the constant and affine RHS. The two independent
   // substitutions then take one pass through the sparse columns.
   template <int Width> void substitute(Panel<Width> y) const {
@@ -115,9 +155,9 @@ class KKT {
     const auto *col = K.outerIndexPtr();
     const auto *r = K.innerIndexPtr();
     const auto *a = K.valuePtr();
-    if (pattern.empty()) {
-      // A polyhedral KKT matrix is exactly symmetric. Gather each row
-      // through the corresponding sorted CSC column to avoid scattering.
+    if (!hasDenseBlocks) {
+      // In polyhedral and expanded KKT matrices both triangles are
+      // identical. Gather each row from its sorted CSC column.
       for (int j = 0; j < N; ++j) {
         Eigen::Array<double, Width, 1> t;
         t.setZero();
@@ -226,6 +266,7 @@ public:
           auxSign.push_back(aux == last ? 1 : -1);
         }
       } else {
+        hasDenseBlocks = true;
         for (int j = 0; j < length; ++j)
           for (int i = 0; i < length; ++i)
             if (i != j)
@@ -313,20 +354,12 @@ public:
     constexpr double retryShift = 1e-8;
     const bool retry = opt.static_regularization_enable &&
                        opt.dynamic_regularization_enable && reg < retryShift;
-    if (!factorNumeric(reg, retry)) {
-      // A dense cone Hessian can dwarf the nominal shift. Use a representable
-      // shift on the retry, before dynamic pivot replacements can hide a
-      // failed factorization. Leave the initial factor and QP retry unchanged.
-      const double floor = 16 * std::numeric_limits<double>::epsilon() * norm;
-      const double shift = !blocks.empty() && std::isfinite(floor)
-                               ? std::max(retryShift, floor)
-                               : retryShift;
-      factorNumeric(shift, false);
-    }
+    if (!factorNumeric(reg, retry))
+      factorNumeric(retryShift, false, !blocks.empty());
   }
 
 private:
-  bool factorNumeric(double reg, bool retry) {
+  bool factorNumeric(double reg, bool retry, bool localFloor = false) {
     next = colPtr;
     V &y = work;
     y.head(N).setZero();
@@ -345,6 +378,12 @@ private:
       double shift = reg;
       if (retry && sign < 0 && d < 0)
         shift = std::min(reg, -0.01 * d);
+      // Near a cone boundary the largest curvature can be many orders
+      // above other pivots. Keep the retry shift representable on each
+      // diagonal without perturbing every row by the largest scale.
+      if (localFloor)
+        shift = std::max(shift, 16 * std::numeric_limits<double>::epsilon() *
+                                   std::abs(d));
       d += sign * shift;
       for (size_t p = reachPtr[k]; p < reachPtr[k + 1]; ++p) {
         int i = reach[p];
@@ -395,13 +434,9 @@ private:
     substitute<Width>(sol);
     if (opt.iterative_refinement_enable && opt.iterative_refinement_max_iter) {
       computeResidual<Width>(sol, base, res);
-      std::array<double, Width> norm, tol;
-      for (int c = 0; c < Width; ++c) {
-        norm[c] = res.row(c).abs().maxCoeff();
-        tol[c] = opt.iterative_refinement_abstol +
-                 opt.iterative_refinement_reltol *
-                     rhs[c]->template lpNorm<Eigen::Infinity>();
-      }
+      auto norm = residualNorm<Width>(res);
+      std::array<double, Width> tol;
+      tol.fill(opt.iterative_refinement_abstol);
       // Try the first correction even below tolerance. Refine each RHS
       // independently: a zero norm freezes an accepted or rejected result,
       // since no subsequent candidate can be strictly smaller than zero.
@@ -411,14 +446,22 @@ private:
         computeResidual<Width>(tmp, base, res);
         bool more = false;
         std::array<bool, Width> accept{};
+        const auto nextNorm = residualNorm<Width>(res);
+        const bool finite = finiteEntries(res.data(), res.size());
         for (int c = 0; c < Width; ++c) {
-          double candidate = res.row(c).abs().maxCoeff();
-          accept[c] = candidate < norm[c] && res.row(c).isFinite().all();
+          const double candidate = nextNorm[c];
+          accept[c] =
+              candidate < norm[c] && (finite || res.row(c).isFinite().all());
           if (!accept[c]) {
             norm[c] = 0;
             continue;
           }
 
+          // Most corrections already meet absolute tolerance. Only
+          // scan an RHS for its norm if relative tolerance can matter.
+          if (i == 0 && candidate > tol[c])
+            tol[c] += opt.iterative_refinement_reltol *
+                      rhs[c]->template lpNorm<Eigen::Infinity>();
           if (candidate > tol[c] &&
               opt.iterative_refinement_stop_ratio * candidate <= norm[c]) {
             more = true;
@@ -437,7 +480,7 @@ private:
           break;
       }
     }
-    if (!sol.isFinite().all())
+    if (!finiteEntries(sol.data(), sol.size()))
       throw Failure{};
     for (int c = 0; c < Width; ++c)
       result[c]->resize(original);

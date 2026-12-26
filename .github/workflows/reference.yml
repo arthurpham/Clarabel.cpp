@@ -87,7 +87,7 @@ jobs:
       - name: Measure ClangCL setup and solve times
         if: runner.os == 'Windows'
         run: python benchmarks/timing.py build-clang/Release/benchmark_driver.exe maros-data/data --output timing-clang.csv --label ClangCL
-      - name: Compare 312 conic problems and time 72 of them
+      - name: Compare 318 conic problems and time 78 of them
         if: runner.os != 'macOS'
         run: |
           python benchmarks/conic.py "${DRIVER/benchmark_driver/reference_driver}" --output conic.csv

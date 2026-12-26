@@ -5,6 +5,21 @@ using namespace clarabel;
 using namespace clarabel::detail;
 
 namespace {
+// The nearly singular block forces a retry because the initial shift
+// rounds away. Its scale must not overwhelm the unrelated unit pivot.
+void checkRetryScale() {
+  M P(1, 1), A(2, 1);
+  P.setIdentity();
+  DefaultSettings<> settings;
+  DefaultInfo<> info;
+  KKT kkt(P, A, settings, info, {{0, 2}});
+  const double large = std::ldexp(1., 54);
+  kkt.factor(V::Constant(2, large), {Eigen::Matrix2d::Constant(large)});
+  const V rhs = V::Unit(3, 0);
+  if (!kkt.solve(rhs).isApprox(rhs, 1e-12))
+    throw std::runtime_error("cone retry contaminated an independent pivot");
+}
+
 // Compare the paired constant and predictor directions against two separate
 // solves. A large static shift makes the refinement stopping points differ.
 void checkPair(int n, unsigned refinements, bool expanded) {
@@ -56,6 +71,28 @@ void checkPair(int n, unsigned refinements, bool expanded) {
 } // namespace
 
 int main() {
+  checkRetryScale();
+  // Check each lane, misaligned starts, scalar tails and empty input.
+  const double largest = std::numeric_limits<double>::max();
+  const double inf = std::numeric_limits<double>::infinity();
+  std::array<double, 10> data{};
+  for (int start : {0, 1}) {
+    double *p = data.data() + start;
+    for (int count = 0; count <= 9; ++count) {
+      data.fill(-largest);
+      if (!finiteEntries(p, count))
+        throw std::runtime_error("finite input rejected");
+      for (int i = 0; i < count; ++i) {
+        for (double v : {inf, -inf, std::numeric_limits<double>::quiet_NaN()}) {
+          p[i] = v;
+          if (finiteEntries(p, count))
+            throw std::runtime_error("nonfinite input accepted");
+        }
+        p[i] = largest;
+      }
+    }
+  }
+
   for (int n : {5, 47})
     for (unsigned steps : {0, 1, 5})
       for (bool expanded : {false, true})
