@@ -372,7 +372,10 @@ void DefaultSolver<double>::solve_ipm(bool rowOnly, double alreadyElapsed) {
           I.status = Status::Solved;
           break;
         }
-        if (canRestart && I.iterations < o.max_iter) {
+        // Let the current scaling finish a nearly converged solve.
+        // This only controls the restart, never the acceptance threshold.
+        if (canRestart && I.iterations < o.max_iter &&
+            !productCheck(10 * o.tol_feas)) {
           I.status = Status::InsufficientProgress;
           break;
         }
