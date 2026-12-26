@@ -18,7 +18,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          ref: 1a13f311bab44e1b457876632cc9127648a947c1
+          ref: 5d0f7c1942595b56df8867cf692b69e0deec64e2
       - name: Install reference and development files
         run: |
           test "$(uname -m)" = arm64
