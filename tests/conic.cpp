@@ -87,6 +87,62 @@ void repeatedBlocks() {
     }
   }
 }
+// Two interleaved upper envelopes, with a fixed variable in the first
+// coordinate. Their active constraints have u = 1/4 and u = -1/8.
+void exponentialEnvelopes() {
+  constexpr int count = 32, m = 3 * count + 2;
+  D A = D::Zero(m, 3);
+  V b = V::Zero(m), q(3);
+  q << 1, 1, 0;
+  Cones cones;
+  int row = 0;
+  for (int k = 0; k < count; ++k) {
+    if (k == 8) {
+      cones.emplace_back(ZeroConeT<>(1));
+      A(row, 2) = 1;
+      b[row++] = .125;
+    }
+    if (k == 19) {
+      cones.emplace_back(NonnegativeConeT<>(1));
+      A(row++, 0) = -1;
+    }
+    cones.emplace_back(ExponentialConeT<>());
+    A(row, 2) = k % 2 ? 1 : -1;
+    b[row] = (k % 2 ? 0. : .125) - .125 * (k / 2);
+    b[row + 1] = 1;
+    A(row + 2, k % 2) = -1;
+    row += 3;
+  }
+  DefaultSolver<> solver(D::Zero(3, 3).sparseView(), q, A.sparseView(), b,
+                         cones);
+  solver.solve();
+  const auto r = solver.solution();
+  bool ok = r.status == Status::Solved && solver.info().linsolver.nnzA < 150 &&
+            std::abs(r.x[0] - std::exp(.25)) < 1e-7 &&
+            std::abs(r.x[1] - std::exp(-.125)) < 1e-7 &&
+            (A * r.x + r.s - b).norm() < 1e-7 &&
+            (q + A.transpose() * r.z).norm() < 1e-7 &&
+            std::abs(r.s.dot(r.z)) < 1e-7;
+  row = 0;
+  for (const auto &c : cones) {
+    if (c.kind == ConeKind::Exponential) {
+      const auto s = r.s.segment<3>(row), z = r.z.segment<3>(row);
+      ok &= s[1] > 0 && s[1] * std::exp(s[0] / s[1]) <= s[2] + 1e-9 &&
+            z[0] < 0 && -z[0] * std::exp(z[1] / z[0] - 1) <= z[2] + 1e-9;
+    }
+    row += int(c.dim);
+  }
+  auto limited = solver.get_settings();
+  limited.max_iter = 2;
+  solver.update_settings(limited);
+  solver.solve();
+  if (!ok || solver.info().status != Status::MaxIterations ||
+      solver.info().iterations != 2) {
+    std::cerr << "Shared exponential constraints or solve budget mismatch\n";
+    ++failures;
+  }
+}
+
 // u + log(1+u) = p is well conditioned even when 1+p rounds to 1.
 void exponentialScaling() {
   auto checkOmega = [](double p) {
@@ -225,6 +281,7 @@ void powerInterior() {
 } // namespace
 int main() {
   repeatedBlocks();
+  exponentialEnvelopes();
   exponentialScaling();
   exponentialCorrection();
   exponentialLimits();
@@ -383,7 +440,9 @@ int main() {
   lhs.insert(0, 0) = -1;
   V rhs = V::Ones(n);
   rhs[0] = 0;
-  DefaultSolver<> large(zero, V::Ones(1), lhs, rhs, {SecondOrderConeT<>(n)});
+  DefaultSettings<> full;
+  full.presolve_enable = false;
+  DefaultSolver<> large(zero, V::Ones(1), lhs, rhs, {SecondOrderConeT<>(n)}, full);
   large.solve();
   if (large.info().status != Status::Solved ||
       std::abs(large.info().cost_primal - std::sqrt(n - 1.)) > 1e-6 ||
@@ -393,6 +452,25 @@ int main() {
               << "\n";
     ++failures;
   }
+  // x + 3 >= norm(3, 2 - x, -4) has minimum x = 2. Only the
+  // constant tail rows can be rotated into a single coordinate.
+  lhs.insert(7, 0) = 1;
+  rhs.setZero();
+  rhs[0] = 3;
+  rhs[1] = 3;
+  rhs[7] = 2;
+  rhs[n - 1] = -4;
+  DefaultSolver<> reduced(zero, V::Ones(1), lhs, rhs, {SecondOrderConeT<>(n)});
+  reduced.solve();
+  const auto lifted = reduced.solution();
+  if (lifted.status != Status::Solved || std::abs(lifted.x[0] - 2) > 1e-7 ||
+      (lhs * lifted.x + lifted.s - rhs).norm() > 1e-7 ||
+      std::abs(1 + lifted.z[7] - lifted.z[0]) > 1e-7 ||
+      lifted.s[0] + 1e-8 < lifted.s.tail(n - 1).norm() ||
+      lifted.z[0] + 1e-8 < lifted.z.tail(n - 1).norm() ||
+      std::abs(lifted.s.dot(lifted.z)) > 1e-7 ||
+      reduced.info().linsolver.nnzA >= 20)
+    ++failures;
   // Rust sdp_chordal fixture with the same optimum for all decompositions.
   const double t = std::sqrt(2.);
   int outer[] = {0, 1, 4, 5, 8, 9, 10, 13, 16},
