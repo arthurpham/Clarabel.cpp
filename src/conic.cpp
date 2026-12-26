@@ -36,6 +36,7 @@ void ConeSystem::setup(const std::vector<SupportedConeT<>> &specs, M &A, V &b,
     } else if (c.kind != Kind::Zero) {
       blocks.emplace_back(c, row);
       onlyExponential &= c.kind == Kind::Exponential;
+      onlyPower &= c.kind == Kind::Power;
       int split = c.kind == Kind::GenPower ? int(c.alpha.size()) : 0;
       pattern.push_back(
           {row, n, split != 0 || blocks.back().expanded(), split});
@@ -245,19 +246,43 @@ void ConeSystem::correct(V &offset, Eigen::Ref<const V> z,
 }
 double ConeSystem::limit(Eigen::Ref<const V> s, Eigen::Ref<const V> z,
                          Eigen::Ref<const V> ds, Eigen::Ref<const V> dz,
-                         double step, double backtrack) const {
-  if (asymmetric && onlyExponential) {
+                         double step, double backtrack, bool refine) const {
+  if (asymmetric && (onlyExponential || onlyPower)) {
     // All nonlinear cones have three rows. Use the compact row map
     // instead of traversing each block's full scaling workspace twice.
-    step = std::min(step, 1 - std::sqrt(std::numeric_limits<double>::epsilon()));
-    for (const auto &b : pattern) {
+    step =
+        std::min(step, 1 - std::sqrt(std::numeric_limits<double>::epsilon()));
+    for (size_t i = 0; i < pattern.size(); ++i) {
+      const int row = pattern[i].start;
       auto search = [&](const Eigen::Ref<const V> &p,
-                        const Eigen::Ref<const V> &dp,
-                        bool dual) {
+                        const Eigen::Ref<const V> &dp, bool dual) {
+        auto accepts = [&](double alpha) {
+          const Eigen::Vector3d v =
+              p.segment<3>(row) + alpha * dp.segment<3>(row);
+          return onlyExponential
+                     ? Barrier::exponentialInterior(v, dual)
+                     : blocks[i].barrier.interior(blocks[i].cone, v, dual);
+        };
+        double upper = step;
         for (int k = 0; k < 256 && step > 1e-15; ++k) {
-          if (Barrier::exponentialInterior(
-                  p.segment<3>(b.start) + step * dp.segment<3>(b.start), dual))
+          if (accepts(step)) {
+            // Recover some of the distance lost to geometric backtracking
+            // when many cones compete to limit the step. The previous trial
+            // is infeasible. Retain the feasible endpoint of the bracket.
+            // Each search only decreases the incoming step, so convexity
+            // keeps earlier blocks feasible. Skip extra probes on tiny jobs.
+            if (refine && k && pattern.size() >= 4) {
+              for (int j = 0; j < 5; ++j) {
+                const double trial = .5 * (step + upper);
+                if (accepts(trial))
+                  step = trial;
+                else
+                  upper = trial;
+              }
+            }
             return;
+          }
+          upper = step;
           step *= backtrack;
         }
         step = 0;

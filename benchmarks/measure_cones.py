@@ -4,9 +4,9 @@ from itertools import permutations
 import math, json, statistics, subprocess, sys
 from pathlib import Path
 
-solvers=['original','direct','refine','official']
+solvers=['original','refine','official']
 order=list(permutations(solvers))
-runs=order[:4]+order
+runs=order+order*8
 def prepare():
     from conic import varied,driver_payload,np,check_generated
     from native32 import csc,cone
@@ -52,7 +52,7 @@ def measure():
                     maxres=max(maxres,rp,rd)
                     costs[name]=cost
                     iters[name]=int(it)
-                    if k>=4:values[name].append(t*1e6)
+                    if k>=len(order):values[name].append(t*1e6)
                 maxerr=max(maxerr,max(abs(c-costs['official']) for c in costs.values())/max(1,abs(costs['official'])))
                 assert maxerr<=1e-6
             print('TIMES',path.stem,*(round(statistics.median(values[name]),4) for name in solvers),*(iters[name] for name in solvers),maxres,maxerr)

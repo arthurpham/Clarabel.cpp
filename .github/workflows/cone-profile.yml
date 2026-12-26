@@ -43,9 +43,6 @@ jobs:
             cmake --build "$dir/build" --config Release --parallel 3 --target reference_driver
           done
           cp base/build/Release/reference_driver.exe bin/original.exe
-          cp build/Release/reference_driver.exe bin/direct.exe
-          git apply benchmarks/line.patch
-          cmake --build build --config Release --parallel 3 --target reference_driver
           cp build/Release/reference_driver.exe bin/refine.exe
           cp benchmarks/measure_cones.py bin/
           python benchmarks/measure_cones.py
@@ -54,6 +51,34 @@ jobs:
           name: probes
           path: bin/
           retention-days: 1
+  stress:
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 10
+    env:
+      OPENBLAS_NUM_THREADS: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: probes
+          path: bin/
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check stationary points, dual bounds and cone membership on native MSVC
+        shell: bash
+        run: |
+          python -m pip install clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
+          python benchmarks/verify_dense.py bin/original.exe bin/refine.exe random.csv
+          python benchmarks/check_scales.py bin/original.exe bin/refine.exe scaled.csv --count 360
+      - uses: actions/upload-artifact@v4
+        with:
+          name: numerical-checks
+          path: '*.csv'
+          retention-days: 7
   measure:
     needs: build
     runs-on: windows-2022
@@ -61,7 +86,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        sample: [1, 2, 3, 4, 5, 6]
+        sample: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/download-artifact@v4
         with:
