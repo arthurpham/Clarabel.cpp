@@ -354,6 +354,10 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
     row += count;
   }
   const bool mixed = !conic && !ranges.empty();
+  // Only mix the matrix and RHS scales for systems containing both
+  // equalities and inequalities. On recovery use the stricter RHS
+  // criterion. The outer original-coordinate checks always apply.
+  bool normwise = mixed && !restart && degree <= m;
   const bool canRestart = !restart && (mixed || denseAsymmetric) &&
                           o.equilibrate_enable && o.equilibrate_max_iter;
   double best = std::numeric_limits<double>::infinity();
@@ -390,7 +394,7 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
       S = f.array() + 1;
       Z.setOnes();
     } else {
-      kkt.factor(h, {}, rowOnly);
+      kkt.factor(h, {}, rowOnly, normwise);
       V init = kkt.solve(constant);
       X = init.head(n);
       Z = init.tail(m);
@@ -523,7 +527,12 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
       }
       if (conic)
         cones.scale(S, Z, h, I.mu);
-      kkt.factor(h, cones.values, rowOnly);
+      // Once the outer residuals and gap are small, keep the full RHS
+      // tolerance through the final Newton solves, even after a setback.
+      if (normwise && std::max({I.gap_rel, I.res_primal, I.res_dual}) <
+                          o.reduced_tol_feas)
+        normwise = false;
+      kkt.factor(h, cones.values, rowOnly, normwise);
       V &HX = px;
       V &rz = ax;
       HX.noalias() = H * X;

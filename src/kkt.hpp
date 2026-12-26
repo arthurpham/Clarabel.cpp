@@ -55,6 +55,7 @@ class KKT {
   std::vector<int> auxSign;
   bool hasDenseBlocks = false;
   bool hasLongColumns = false;
+  double diagNorm = 0;
   static int extendedSize(int size, const std::vector<KKTBlock> &blocks) {
     for (const auto &block : blocks) {
       if (!block.expanded)
@@ -568,7 +569,7 @@ public:
   }
 
   void factor(const V &h, const std::vector<Eigen::MatrixXd> &blocks = {},
-              bool recovery = false) {
+              bool recovery = false, bool normwise = false) {
     if (blocks.size() != pattern.size())
       throw std::invalid_argument("missing KKT block values");
     size_t pos = 0, aux = 0;
@@ -610,6 +611,7 @@ public:
         d = -h[i - n];
       norm = std::max(norm, std::abs(d));
     }
+    diagNorm = normwise ? norm : 0;
     double reg = opt.static_regularization_enable
                      ? opt.static_regularization_constant +
                            opt.static_regularization_proportional * norm
@@ -696,11 +698,12 @@ private:
   }
 
 #ifdef EIGEN_VECTORIZE_SSE2
-  // Apply two columns of L with the same row pattern. Each target is
-  // read once, and the two subtractions retain their original order.
-  static void updatePair(double *y, const int *rows, size_t count,
-                         const double *a, double v, const double *b, double w) {
-    const auto z0 = _mm_set1_pd(v), z1 = _mm_set1_pd(w);
+  // Apply three columns of L with the same row pattern. Each target is
+  // read once, and all three subtractions retain their original order.
+  static void updateTriple(double *y, const int *rows, size_t count,
+                           const double *a, double v, const double *b, double w,
+                           const double *c, double u) {
+    const auto z0 = _mm_set1_pd(v), z1 = _mm_set1_pd(w), z2 = _mm_set1_pd(u);
     size_t j = 0;
     while (j + 8 <= count) {
       // Gaps in a long column need only interrupt the affected chunk.
@@ -709,17 +712,18 @@ private:
         for (int q = 0; q < 8; q += 2) {
           const auto t0 = _mm_mul_pd(_mm_loadu_pd(a + j + q), z0);
           const auto t1 = _mm_mul_pd(_mm_loadu_pd(b + j + q), z1);
+          const auto t2 = _mm_mul_pd(_mm_loadu_pd(c + j + q), z2);
           const auto x = _mm_sub_pd(_mm_loadu_pd(out + q), t0);
-          _mm_storeu_pd(out + q, _mm_sub_pd(x, t1));
+          _mm_storeu_pd(out + q, _mm_sub_pd(_mm_sub_pd(x, t1), t2));
         }
         j += 8;
       } else {
-        y[rows[j]] = y[rows[j]] - a[j] * v - b[j] * w;
+        y[rows[j]] = y[rows[j]] - a[j] * v - b[j] * w - c[j] * u;
         ++j;
       }
     }
     for (; j < count; ++j)
-      y[rows[j]] = y[rows[j]] - a[j] * v - b[j] * w;
+      y[rows[j]] = y[rows[j]] - a[j] * v - b[j] * w - c[j] * u;
   }
 #endif
 
@@ -731,7 +735,7 @@ private:
     return factorSweep<false>(reg, retry, localFloor);
   }
 
-  template <bool PairColumns>
+  template <bool GroupColumns>
   bool factorSweep(double reg, bool retry, bool localFloor) {
     const bool limitShift = retry && reg < retryShift;
     next = colPtr;
@@ -799,21 +803,29 @@ private:
         // The first row of column i is its elimination-tree parent.
         // Every later reach containing i also contains that parent, so
         // the parent's active rows include the entire tail of i. Equal
-        // counts prove identical row lists. Only fuse adjacent updates.
-        if (PairColumns && length > 32 && r[start] == i + 1 &&
-            p + 1 < rp[k + 1] && dep[p + 1] == i + 1 &&
-            offsets[i + 1] - col[i + 1] == length - 1) {
+        // counts prove identical row lists. Apply this twice to match
+        // the tails of three adjacent updates.
+        if (GroupColumns && length > 32 && r[start] == i + 1 &&
+            r[start + 1] == i + 2 && p + 2 < rp[k + 1] && dep[p + 1] == i + 1 &&
+            dep[p + 2] == i + 2 && offsets[i + 1] - col[i + 1] == length - 1 &&
+            offsets[i + 2] - col[i + 2] == length - 2) {
           const double w = y[i + 1] - values[start] * v;
           const double u = w / dval[i + 1];
           y[i + 1] = 0;
-          updatePair(y, r + start + 1, length - 1, values + start + 1, v,
-                     values + col[i + 1], w);
+          const double q =
+              y[i + 2] - values[start + 1] * v - values[col[i + 1]] * w;
+          const double e = q / dval[i + 2];
+          y[i + 2] = 0;
+          updateTriple(y, r + start + 2, length - 2, values + start + 2, v,
+                       values + col[i + 1] + 1, w, values + col[i + 2], q);
           d -= v * l;
           d -= w * u;
+          d -= q * e;
           values[end] = l;
           offsets[i] = end + 1;
           values[offsets[i + 1]++] = u;
-          ++p;
+          values[offsets[i + 2]++] = e;
+          p += 2;
           continue;
         }
         // Rows strictly increase in each column of L. If the two ends
@@ -882,7 +894,7 @@ private:
     substitute<Width>(sol.data());
     if (opt.iterative_refinement_enable && opt.iterative_refinement_max_iter) {
       auto norm = computeResidual<Width>(sol, base, res);
-      std::array<double, Width> tol;
+      std::array<double, Width> tol, guard{};
       tol.fill(opt.iterative_refinement_abstol);
       // Try the first correction even below tolerance. Refine each RHS
       // independently: a zero norm freezes an accepted or rejected result,
@@ -905,10 +917,30 @@ private:
 
           // Most corrections already meet absolute tolerance. Only
           // scan an RHS for its norm if relative tolerance can matter.
-          if (i == 0 && candidate > tol[c])
-            tol[c] += opt.iterative_refinement_reltol *
-                      rhs[c]->template lpNorm<Eigen::Infinity>();
-          if (candidate > tol[c] &&
+          if (i == 0 && candidate > tol[c]) {
+            const double b = rhs[c]->template lpNorm<Eigen::Infinity>();
+            tol[c] += opt.iterative_refinement_reltol * b;
+            const double cap = std::min(
+                opt.tol_feas, std::sqrt(std::numeric_limits<double>::epsilon()));
+            guard[c] = cap * std::max(1., b);
+          }
+          // On mixed QPs a shrinking slack may coexist with a large
+          // diagonal on another row. Use a conservative normwise
+          // backward error test: max |diag(K)| is a lower bound for
+          // ||K||_inf. Recheck the scale on each improved candidate.
+          double limit = tol[c];
+          if (candidate > limit && candidate <= guard[c] && diagNorm > 0) {
+            // The backward error alone can hide a large correction
+            // when disjoint rows have very different magnitudes.
+            const double point = tmp.row(c).abs().maxCoeff();
+            const double step = (tmp.row(c) - sol.row(c)).abs().maxCoeff();
+            const double scale =
+                opt.iterative_refinement_reltol * diagNorm * point;
+            if (std::isfinite(scale) &&
+                step <= std::sqrt(opt.tol_feas) * std::max(1., point))
+              limit += scale;
+          }
+          if (candidate > limit &&
               opt.iterative_refinement_stop_ratio * candidate <= norm[c]) {
             more = true;
             norm[c] = candidate;
