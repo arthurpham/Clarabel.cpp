@@ -54,9 +54,9 @@ class KKT {
   std::vector<KKTBlock> pattern;
   std::vector<int> auxSign;
   bool hasDenseBlocks = false;
+  bool cancelledBorder = false;
   bool hasLongColumns = false;
   double diagNorm = 0;
-  bool cancelledEquality = false;
   static int extendedSize(int size, const std::vector<KKTBlock> &blocks) {
     for (const auto &block : blocks) {
       if (!block.expanded)
@@ -781,10 +781,13 @@ private:
         // (equality) diagonals and on the safety retry.
         d = a[diagIndex[k]];
         double shift = reg;
-        if (limitShift && sign < 0 && d == 0 && cancelledEquality && !diagNorm)
-          shift = 8 * std::sqrt(std::numeric_limits<double>::epsilon());
+        // A wrong sign at the last equality pivot requires repeating
+        // the entire sweep. Reuse the successful retry shift on subsequent
+        // factors, retaining the relative cap on active inequalities.
+        if (limitShift && cancelledBorder)
+          shift = retryShift;
         if (limitShift && sign < 0 && d < 0)
-          shift = std::min(reg, -0.01 * d);
+          shift = std::min(shift, -0.01 * d);
         // Near a cone boundary the largest curvature can be many orders
         // above other pivots. Keep the retry shift representable on each
         // diagonal without perturbing every row by the largest scale.
@@ -855,8 +858,9 @@ private:
         throw Failure{};
       }
       if (retry && sign * d <= 0) {
-        if (sign < 0 && a[diagIndex[k]] == 0 && k == N-1 && pattern.empty())
-          cancelledEquality = true;
+        if (limitShift && k == N - 1 && sign < 0 && !a[diagIndex[k]] &&
+            pattern.empty() && diagNorm && d > opt.dynamic_regularization_delta)
+          cancelledBorder = true;
         if (k >= primalStart)
           return false;
         // A cancelled pivot in an isolated dual triple can be shifted

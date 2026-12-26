@@ -113,6 +113,60 @@ struct Scaling {
     }
     if (rowScale.size())
       e.array() *= rowScale.array();
+    if (!inequality.empty() && P.nonZeros() && b.size())
+      balanceRhs(P, q, b, opt, inequality);
+  }
+
+private:
+  // Ruiz equilibrates the matrix. Large right-hand sides can still leave
+  // a badly scaled initial point for the homogeneous embedding.
+  void balanceRhs(M &P, V &q, V &b, const DefaultSettings<> &opt,
+                  const std::vector<bool> &inequality) {
+    const double rhs = b.lpNorm<Eigen::Infinity>();
+    const double threshold = std::sqrt(opt.equilibrate_max_scaling);
+    if (!(rhs > threshold))
+      return;
+    bool equations = false, bounds = false, homogeneous = true;
+    for (int i = 0; i < b.size(); ++i) {
+      if (inequality[i]) {
+        bounds = true;
+        homogeneous &= b[i] >= 0;
+      } else {
+        equations = true;
+        homogeneous &= std::abs(b[i]) <= opt.tol_feas;
+      }
+    }
+    if (!equations || !bounds)
+      return;
+    const double peak = P.coeffs().abs().maxCoeff();
+    if (!(peak > 0))
+      return;
+    const double cap = std::min(opt.equilibrate_max_scaling / d.maxCoeff(),
+                                e.minCoeff() / opt.equilibrate_min_scaling);
+    // x = t y, constraint rows divided by t, so A is unchanged. For
+    // homogeneous equations divide the cost by t as well to balance the
+    // Hessian and bounds. If the quadratic term is weak, keep the cost
+    // multiplier and damp the change of units to limit Hessian growth.
+    if (homogeneous && rhs > opt.equilibrate_max_scaling) {
+      const double t = std::min({std::sqrt(rhs / peak), cap,
+                                 cost / opt.equilibrate_min_scaling});
+      if (t > 1 && std::isfinite(t)) {
+        P *= t;
+        b /= t;
+        d *= t;
+        e /= t;
+        cost /= t;
+      }
+    } else if (peak * threshold < q.lpNorm<Eigen::Infinity>()) {
+      const double t = std::min(std::sqrt(std::sqrt(rhs)), cap);
+      if (t > 1 && std::isfinite(t)) {
+        P *= t * t;
+        q *= t;
+        b /= t;
+        d *= t;
+        e /= t;
+      }
+    }
   }
 };
 } // namespace clarabel::detail
