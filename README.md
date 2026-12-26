@@ -181,3 +181,13 @@ The full 138-problem comparison is available through a manual workflow run.
 Windows and Linux jobs also publish repeated timing measurements against
 single-threaded Rust QDLDL. Both 32-bit and 64-bit C++ programs run as
 separate processes alongside the official 64-bit Python wheel.
+
+The [native performance comparison](benchmarks/README.md#comparing-two-native-builds)
+also measures changes against the base of each solver PR on the same
+runner. The constant and predictor right-hand sides share a traversal
+of the sparse factors, with independent refinement decisions for each.
+This uses four extra doubles per expanded KKT row. Exponential and power
+cones reuse fixed-size workspaces. For PSD blocks the solver uses
+specialized kernels at orders one through three. It first tests a
+conservatively shifted trial matrix by Cholesky factorization and falls
+back to the generalized eigenvalue calculation near a step boundary.

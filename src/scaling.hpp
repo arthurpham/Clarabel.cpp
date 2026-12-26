@@ -11,7 +11,7 @@ struct Scaling {
   Scaling(M &P, V &q, M &A, V &b, const DefaultSettings<> &opt,
           const std::vector<bool> &inequality = {})
       : d(V::Ones(q.size())), e(V::Ones(b.size())) {
-    if (!opt.equilibrate_enable)
+    if (!opt.equilibrate_enable || !opt.equilibrate_max_iter)
       return;
     // An equality whose largest coefficient exceeds 1/min_scale^2
     // cannot be brought to unit norm even with maximal row AND column
@@ -20,7 +20,7 @@ struct Scaling {
     // Track this change of units separately from the bounded Ruiz steps.
     V rowScale;
     const double limit = 1 / opt.equilibrate_min_scaling;
-    if (opt.equilibrate_max_iter && limit > 1 &&
+    if (limit > 1 &&
         std::find(inequality.begin(), inequality.end(), false) !=
             inequality.end() &&
         A.nonZeros() &&
@@ -39,26 +39,29 @@ struct Scaling {
             it.valueRef() *= rowScale[it.row()];
       }
     }
-    auto scale = [&](double norm, double previous) {
-      return std::clamp(previous / std::sqrt(norm > 0 ? norm : 1),
-                        opt.equilibrate_min_scaling,
-                        opt.equilibrate_max_scaling) /
-             previous;
+    auto scale = [&](V &delta, const V &previous) {
+      // Handle empty rows and columns as unit norms before taking roots.
+      auto x = delta.array();
+      x = (previous.array() / (x > 0.).select(x, 1.).sqrt())
+              .max(opt.equilibrate_min_scaling)
+              .min(opt.equilibrate_max_scaling) /
+          previous.array();
     };
+    V dx(d.size()), de(e.size());
     for (unsigned k = 0; k < opt.equilibrate_max_iter; ++k) {
-      V dx = V::Zero(d.size()), de = V::Zero(e.size());
+      de.setZero();
       for (int j = 0; j < A.cols(); ++j) {
+        double norm = 0;
         for (M::InnerIterator it(P, j); it; ++it)
-          dx[j] = std::max(dx[j], std::abs(it.value()));
+          norm = std::max(norm, std::abs(it.value()));
         for (M::InnerIterator it(A, j); it; ++it) {
-          dx[j] = std::max(dx[j], std::abs(it.value()));
+          norm = std::max(norm, std::abs(it.value()));
           de[it.row()] = std::max(de[it.row()], std::abs(it.value()));
         }
+        dx[j] = norm;
       }
-      for (int i = 0; i < dx.size(); ++i)
-        dx[i] = scale(dx[i], d[i]);
-      for (int i = 0; i < de.size(); ++i)
-        de[i] = scale(de[i], e[i]);
+      scale(dx, d);
+      scale(de, e);
       d.array() *= dx.array();
       e.array() *= de.array();
       q.array() *= dx.array();
@@ -75,14 +78,18 @@ struct Scaling {
           it.valueRef() *= dx[j] * de[it.row()];
       }
       double norm = std::max(total / q.size(), q.lpNorm<Eigen::Infinity>());
+      double c = 1;
       if (norm > 0) {
-        double c = std::clamp(cost / norm, opt.equilibrate_min_scaling,
-                              opt.equilibrate_max_scaling) /
-                   cost;
+        c = std::clamp(cost / norm, opt.equilibrate_min_scaling,
+                       opt.equilibrate_max_scaling) /
+            cost;
         P *= c;
         q *= c;
         cost *= c;
       }
+      // Only an exact fixed point can safely skip the remaining passes.
+      if (c == 1. && (dx.array() == 1.).all() && (de.array() == 1.).all())
+        break;
     }
     if (rowScale.size())
       e.array() *= rowScale.array();

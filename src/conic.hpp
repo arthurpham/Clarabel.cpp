@@ -12,12 +12,14 @@ struct ConeSystem {
     Eigen::MatrixXd R, Rinv;
     V lambda, w;
     double eta = 1;
+    Block(const SupportedConeT<> &spec, int start)
+        : cone(spec), row(start), n(static_cast<int>(spec.dim)) {}
     bool expanded() const {
       return cone.kind == ConeKind::SecondOrder && n > 4;
     }
     bool symmetric() const;
-    Eigen::MatrixXd scale(Eigen::Ref<const V> s, Eigen::Ref<const V> z,
-                          double mu, bool dual);
+    void scale(Eigen::Ref<const V> s, Eigen::Ref<const V> z, double mu,
+               bool dual, Eigen::MatrixXd &H);
     V shift(Eigen::Ref<const V> z, Eigen::Ref<const V> ds,
             Eigen::Ref<const V> dz, double target) const;
     double limit(Eigen::Ref<const V> p, Eigen::Ref<const V> dp, bool dual,

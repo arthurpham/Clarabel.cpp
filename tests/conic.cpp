@@ -80,6 +80,35 @@ int main() {
         {GenPowerConeT<>({.6, .4}, 1), GenPowerConeT<>({.1, .9}, 1),
          ZeroConeT<>(2)},
         Status::Solved, -1.8458, 1e-3);
+  // Independent active exponential and power boundaries in one solve.
+  // The exponential slacks (a,1,x) require x >= exp(a). A power
+  // slack (x,x,r) requires x >= |r| regardless of the exponent.
+  {
+    constexpr int count = 24;
+    Cones cones;
+    D lhs = D::Zero(3 * count, count);
+    V rhs = V::Zero(3 * count), expected(count);
+    for (int i = 0; i < count; ++i) {
+      double a = (i - 12.) / 8;
+      if (i % 2 == 0) {
+        lhs(3 * i + 2, i) = -1;
+        rhs[3 * i] = a;
+        rhs[3 * i + 1] = 1;
+        expected[i] = std::exp(a);
+        cones.emplace_back(ExponentialConeT<>());
+      } else {
+        lhs(3 * i, i) = lhs(3 * i + 1, i) = -1;
+        rhs[3 * i + 2] = a;
+        expected[i] = std::abs(a);
+        cones.emplace_back(PowerConeT<>(double(i) / count));
+      }
+    }
+    auto result = check("alternating cone boundaries", D::Zero(count, count),
+                        V::Ones(count), lhs, rhs, cones, Status::Solved,
+                        expected.sum());
+    if ((result - expected).lpNorm<Eigen::Infinity>() > 1e-6)
+      ++failures;
+  }
   b.resize(6);
   b << -3, 1, 4, 1, 2, 5;
   x = check("SDP", J, V::Zero(6), J, b,
@@ -99,6 +128,25 @@ int main() {
   check("SDP infeasible", J, V::Zero(6), A, b,
         {PSDTriangleConeT<>(3), PSDTriangleConeT<>(3)},
         Status::PrimalInfeasible);
+  // For a unit vector v, xI - vv' and xI + vv' are both PSD iff x >= 1.
+  // The first block reaches the boundary while the second stays interior.
+  // Exercise scalar, fixed-size and dynamic kernels with dense off-diagonals.
+  for (int order = 1; order <= 5; ++order) {
+    const int m = order * (order + 1) / 2;
+    A = D::Zero(2 * m, 1);
+    b.resize(2 * m);
+    int k = 0;
+    for (int j = 0; j < order; ++j)
+      for (int i = 0; i <= j; ++i, ++k) {
+        if (i == j)
+          A(k, 0) = A(k + m, 0) = -1;
+        b[k + m] = (i == j ? 1. : std::sqrt(2.)) / order;
+        b[k] = -b[k + m];
+      }
+    check("PSD boundary", D::Zero(1, 1), V::Ones(1), A, b,
+          {PSDTriangleConeT<>(order), PSDTriangleConeT<>(order)},
+          Status::Solved, 1.);
+  }
   A.resize(15, 3);
   A << I, I, I, I, I;
   for (double threshold : {.1, .999}) {
