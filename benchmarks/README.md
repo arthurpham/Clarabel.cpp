@@ -113,3 +113,16 @@ python benchmarks/maros.py build/benchmark_driver ../maros-data/data --cases BOY
   constant and tightens its feasibility and gap tolerances to 1e-10 and
   its κ/τ tolerance to 1e-12. A smaller shift can also reduce stability.
   Use these results to investigate sensitivity separately from default parity.
+
+## Conic benchmarks
+
+Run `python benchmarks/conic.py build/reference_driver --output conic.csv`
+to compare 36 analytic optima and 240 seeded strictly feasible problems
+against single-threaded Rust QDLDL. The reference driver is built with
+`CLARABEL_REFERENCE_TESTS=ON`. On Visual Studio use
+`build/Release/reference_driver.exe`. Every native solve must reach
+the requested tolerance. For the analytic cases the driver also checks
+the known objective and measures setup plus solve time with a warmup and
+seven repetitions. The CSV records all status differences. When Rust
+reports Solved, each pair must match the QP cost and residual thresholds.
+The timing summaries only use strict matches.

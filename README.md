@@ -166,11 +166,14 @@ See LICENSE.md for Apache 2.0 terms.
 
 GitHub Actions builds the native and reference suites on Linux, Windows
 (MSVC and ClangCL) and macOS. Use `-T ClangCL` to select ClangCL with
-the Visual Studio generator. Linux and Windows run the
+the Visual Studio generator. ClangCL is recommended for performance on
+Windows, especially for Win32. Linux and Windows run the
 [Maros–Mészáros regression cases](benchmarks/README.md). Linux x64 also
 checks 15 independent objective bounds and the original QBEACONF and BOYD2
 inputs against converged reference solutions. For BOYD2, the reference
 normalizes the equality rows to avoid hitting its iteration limit.
+The same jobs run 276 additional conic problems, including large
+second-order and generalized power cones, and report timings by cone family.
 The full 138-problem comparison is available through a manual workflow run.
 Windows and Linux jobs also publish repeated timing measurements against
 single-threaded Rust QDLDL. Both 32-bit and 64-bit C++ programs run as

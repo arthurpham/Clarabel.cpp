@@ -9,17 +9,17 @@ using V = Eigen::VectorXd;
 using D = Eigen::MatrixXd;
 using Cone = SupportedConeT<>;
 namespace {
-double expMargin(const V &z) {
+double expMargin(Eigen::Ref<const V> z) {
   return z[1] - z[0] + z[0] * std::log(-z[0] / z[2]);
 }
-double powerProduct(const Cone &c, const V &z, bool dual) {
+double powerProduct(const Cone &c, Eigen::Ref<const V> z, bool dual) {
   double logp = 0;
   for (size_t i = 0; i < c.alpha.size(); ++i)
     logp += c.alpha[i] * std::log(z[i] / (dual ? c.alpha[i] : 1.));
   return std::exp(2 * logp);
 }
-V primalGradient(const Cone &c, const V &s) {
-  V g(3);
+Eigen::Vector3d primalGradient(const Cone &c, Eigen::Ref<const V> s) {
+  Eigen::Vector3d g;
   if (c.kind == ConeKind::Exponential) {
     // Wright omega on [1,infinity), solving w + log(w) = t.
     double t = 1 - s[0] / s[1] + std::log(s[2] / s[1]), w = t;
@@ -60,7 +60,7 @@ V primalGradient(const Cone &c, const V &s) {
   return g;
 }
 } // namespace
-bool Barrier::interior(const Cone &c, const V &p, bool dual) const {
+bool Barrier::interior(const Cone &c, Eigen::Ref<const V> p, bool dual) const {
   if (c.kind == ConeKind::Exponential) {
     if (!(p[2] > 0))
       return false;
@@ -74,7 +74,7 @@ bool Barrier::interior(const Cone &c, const V &p, bool dual) const {
 // Generalized power barrier Hessian H = mu*(D + pp' - qq' - rr').
 // Pack sqrt(mu)*q and sqrt(mu)*r together, since q has only head entries
 // and r only tail entries. The second column contains sqrt(mu)*p.
-D Barrier::power_scale(const Cone &c, const V &z, double mu) {
+D Barrier::power_scale(const Cone &c, Eigen::Ref<const V> z, double mu) {
   const int n = int(z.size()), k = int(c.alpha.size());
   const double product = powerProduct(c, z, true);
   const double norm2 = z.tail(n - k).squaredNorm(), margin = product - norm2;
@@ -101,14 +101,15 @@ D Barrier::power_scale(const Cone &c, const V &z, double mu) {
   qr_p.col(1).tail(n - k) = scale * p1 * z.tail(n - k);
   return qr_p;
 }
-D Barrier::scale(const Cone &c, const V &s, const V &z, double mu, bool dual) {
+D Barrier::scale(const Cone &c, Eigen::Ref<const V> s, Eigen::Ref<const V> z,
+                 double mu, bool dual) {
   if (c.kind == ConeKind::GenPower)
     return power_scale(c, z, mu);
   // F(z) = -log(psi(z)) - sum weights[i] log |z[i]|.
   int n = static_cast<int>(z.size());
-  weights = V::Zero(n);
-  ddpsi = D::Zero(n, n);
-  dpsi.resize(n);
+  weights.setZero();
+  ddpsi.setZero();
+
   if (c.kind == ConeKind::Exponential) {
     psi = expMargin(z);
     dpsi << std::log(-z[0] / z[2]), 1, -z[0] / z[2];
@@ -138,13 +139,13 @@ D Barrier::scale(const Cone &c, const V &s, const V &z, double mu, bool dual) {
     }
   if (dual)
     return mu * hess;
-  V gp = primalGradient(c, s);
+  Eigen::Vector3d gp = primalGradient(c, s);
   double sz = s.dot(z), local = sz / 3, mt = grad.dot(gp) / 3;
-  V ds = s + local * grad, dz = z + local * gp;
+  Eigen::Vector3d ds = s + local * grad, dz = z + local * gp;
   double denom = gp.dot(hess * gp) - 3 * mt * mt;
   if (std::abs(local * mt - 1) > 1.49e-8 && std::abs(denom) > 2.22e-16 &&
       sz > 0 && ds.dot(dz) > 0) {
-    V tmp = mt * grad - hess * gp;
+    Eigen::Vector3d tmp = mt * grad - hess * gp;
     double t = local * (hess - grad * grad.transpose() / 3 -
                         tmp * tmp.transpose() / denom)
                            .norm();
@@ -154,15 +155,15 @@ D Barrier::scale(const Cone &c, const V &s, const V &z, double mu, bool dual) {
   }
   return local * hess;
 }
-V Barrier::correction(const Cone &c, const V &z, const V &ds,
-                      const V &v) const {
+V Barrier::correction(const Cone &c, Eigen::Ref<const V> z,
+                      Eigen::Ref<const V> ds, Eigen::Ref<const V> v) const {
   if (c.kind == ConeKind::GenPower)
     return V::Zero(z.size());
-  Eigen::LLT<D> chol(hess);
+  Eigen::LLT<Eigen::Matrix3d> chol(hess);
   if (chol.info() != Eigen::Success)
     return V::Zero(3);
   // Half the third derivative of F contracted with H^{-1} ds and dz.
-  V u = chol.solve(ds), third(3);
+  Eigen::Vector3d u = chol.solve(ds), third;
   if (c.kind == ConeKind::Exponential) {
     double r = z[2] * z[2];
     third << -u[0] * v[0] / (z[0] * z[0]) + u[2] * v[2] / r, 0,
@@ -174,9 +175,9 @@ V Barrier::correction(const Cone &c, const V &z, const V &ds,
     third << -d / z[0], d / z[1], 0;
   }
   double du = dpsi.dot(u) / psi, dv = dpsi.dot(v) / psi;
-  V eta = ((u.dot(ddpsi * v) / psi - 2 * du * dv) * dpsi +
-           ddpsi * (du * v + dv * u) - third) /
-          psi;
+  Eigen::Vector3d eta = ((u.dot(ddpsi * v) / psi - 2 * du * dv) * dpsi +
+                         ddpsi * (du * v + dv * u) - third) /
+                        psi;
   for (int i = 0; i < 3; ++i)
     if (weights[i])
       eta[i] -= 2 * weights[i] * u[i] * v[i] / (z[i] * z[i] * z[i]);

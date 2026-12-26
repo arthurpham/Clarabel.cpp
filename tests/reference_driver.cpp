@@ -1,10 +1,19 @@
+#include <chrono>
 #include <clarabel.hpp>
 #include <iostream>
+#include <string_view>
 using namespace clarabel;
 using namespace Eigen;
-int main() {
+int main(int argc, char **argv) {
+  const bool timing = argc == 2 && std::string_view(argv[1]) == "--timing";
+  std::ios::sync_with_stdio(false);
+  std::cin.tie(nullptr);
+  std::cout.precision(17);
   int n, m, e;
   while (std::cin >> n >> m >> e) {
+    int runs = 1;
+    if (timing && !(std::cin >> runs))
+      return 1;
     MatrixXd P(n, n), A(m, n);
     VectorXd q(n), b(m);
     for (auto d : {&P, &A})
@@ -57,12 +66,28 @@ int main() {
           return 1;
         }
       }
-    DefaultSolver<> sol(P.sparseView(), q, A.sparseView(), b, cones);
-    sol.solve();
-    auto r = sol.solution();
-    std::cout.precision(17);
-    std::cout << int(r.status) << " " << r.obj_val << " " << r.r_prim << " "
-              << r.r_dual << " " << r.obj_val_dual << " " << r.x.transpose()
-              << " " << r.z.transpose() << " " << r.s.transpose() << std::endl;
+    SparseMatrix<double> H = P.sparseView(), B = A.sparseView();
+    for (int i = 0; i < runs; ++i) {
+      char request;
+      if (timing && (!(std::cin >> request) || request != '!'))
+        return 1;
+      using Clock = std::chrono::steady_clock;
+      auto start = Clock::now();
+      DefaultSolver<> sol(H, q, B, b, cones);
+      sol.solve();
+      auto r = sol.solution();
+      double elapsed =
+          std::chrono::duration<double>(Clock::now() - start).count();
+      std::cout << int(r.status) << " " << r.obj_val << " ";
+      if (timing)
+        std::cout << r.obj_val_dual << " " << r.r_prim << " " << r.r_dual << " "
+                  << r.iterations << " " << elapsed << " " << r.x.transpose();
+      else
+        std::cout << r.r_prim << " " << r.r_dual << " " << r.obj_val_dual << " "
+                  << r.x.transpose() << " " << r.z.transpose() << " "
+                  << r.s.transpose();
+      std::cout << std::endl;
+    }
   }
+  return std::cin.eof() ? 0 : 1;
 }

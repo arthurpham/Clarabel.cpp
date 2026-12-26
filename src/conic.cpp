@@ -8,7 +8,7 @@ using Kind = ConeKind;
 namespace {
 // svec stores the upper triangle in column order, with off-diagonals
 // multiplied by sqrt(2) so vector dot products equal trace products.
-D unpack(const V &x, int order) {
+D unpack(Eigen::Ref<const V> x, int order) {
   D a(order, order);
   int k = 0;
   for (int j = 0; j < order; ++j)
@@ -24,7 +24,7 @@ V pack(const D &a) {
       x[k++] = a(i, j) * (i == j ? 1. : std::sqrt(2.));
   return x;
 }
-double lorentz(const V &x) {
+double lorentz(Eigen::Ref<const V> x) {
   double r = x.tail(x.size() - 1).norm();
   if (!(x[0] > r))
     throw Failure{};
@@ -91,7 +91,8 @@ void ConeSystem::initialize(V &s, V &z) const {
   }
   z = s;
 }
-D ConeSystem::Block::scale(const V &s, const V &z, double mu, bool dual) {
+D ConeSystem::Block::scale(Eigen::Ref<const V> s, Eigen::Ref<const V> z,
+                           double mu, bool dual) {
   if (!symmetric())
     return barrier.scale(cone, s, z, mu, dual);
   if (cone.kind == Kind::SecondOrder) {
@@ -144,20 +145,27 @@ D ConeSystem::Block::scale(const V &s, const V &z, double mu, bool dual) {
   int k = 0;
   for (int j = 0; j < order; ++j)
     for (int i = 0; i <= j; ++i) {
-      D term = G.col(i) * G.col(j).transpose();
-      if (i != j)
-        term = ((term + term.transpose()) / std::sqrt(2.)).eval();
-      H.col(k++) = pack(term);
+      // Generate svec(G * E_ij * G) directly in packed column order.
+      // Avoid constructing an order-by-order temporary for every column.
+      int t = 0;
+      for (int b = 0; b < order; ++b)
+        for (int a = 0; a <= b; ++a) {
+          double entry = G(a, i) * G(b, j);
+          if (i != j)
+            entry = (entry + G(b, i) * G(a, j)) / std::sqrt(2.);
+          H(t++, k) = a == b ? entry : std::sqrt(2.) * entry;
+        }
+      ++k;
     }
   return H;
 }
-V ConeSystem::Block::shift(const V &z, const V &ds, const V &dz,
-                           double target) const {
+V ConeSystem::Block::shift(Eigen::Ref<const V> z, Eigen::Ref<const V> ds,
+                           Eigen::Ref<const V> dz, double target) const {
   if (!symmetric())
     return target * barrier.grad - barrier.correction(cone, z, ds, dz);
   if (cone.kind == Kind::SecondOrder) {
     // Apply W^-1 and W using the Lorentz scaling vector.
-    auto mul = [&](const V &x, double sign, double alpha) {
+    auto mul = [&](Eigen::Ref<const V> x, double sign, double alpha) {
       double dot = w.tail(n - 1).dot(x.tail(n - 1));
       V out(n);
       out[0] = w[0] * x[0] + sign * dot;
@@ -189,11 +197,13 @@ V ConeSystem::Block::shift(const V &z, const V &ds, const V &dz,
       y(i, j) /= lambda[i] + lambda[j];
   return pack(R * y * R.transpose());
 }
-double ConeSystem::Block::limit(const V &p, const V &dp, bool dual, double step,
+double ConeSystem::Block::limit(Eigen::Ref<const V> p, Eigen::Ref<const V> dp,
+                                bool dual, double step,
                                 double backtrack) const {
   if (!symmetric()) {
     for (int k = 0; k < 256 && step > 1e-15; ++k) {
-      if (barrier.interior(cone, p + step * dp, dual))
+      if (n == 3 ? barrier.interior(cone, Eigen::Vector3d(p + step * dp), dual)
+                 : barrier.interior(cone, p + step * dp, dual))
         return step;
       step *= backtrack;
     }
@@ -218,7 +228,8 @@ double ConeSystem::Block::limit(const V &p, const V &dp, bool dual, double step,
   double minEig = eig.eigenvalues().minCoeff();
   return minEig < 0 ? std::min(step, -1 / minEig) : step;
 }
-void ConeSystem::scale(const V &s, const V &z, V &h, double mu) {
+void ConeSystem::scale(Eigen::Ref<const V> s, Eigen::Ref<const V> z, V &h,
+                       double mu) {
   size_t i = 0;
   for (auto &b : blocks) {
     D &H = values[i++];
@@ -235,14 +246,16 @@ void ConeSystem::scale(const V &s, const V &z, V &h, double mu) {
     }
   }
 }
-void ConeSystem::correct(V &offset, const V &z, const V &ds, const V &dz,
+void ConeSystem::correct(V &offset, Eigen::Ref<const V> z,
+                         Eigen::Ref<const V> ds, Eigen::Ref<const V> dz,
                          double weight, double target) const {
   for (const auto &b : blocks)
     offset.segment(b.row, b.n) +=
         b.shift(z.segment(b.row, b.n), ds.segment(b.row, b.n),
                 weight * dz.segment(b.row, b.n), target);
 }
-double ConeSystem::limit(const V &s, const V &z, const V &ds, const V &dz,
+double ConeSystem::limit(Eigen::Ref<const V> s, Eigen::Ref<const V> z,
+                         Eigen::Ref<const V> ds, Eigen::Ref<const V> dz,
                          double step, double backtrack) const {
   for (bool sym : {true, false}) {
     if (!sym && asymmetric)
