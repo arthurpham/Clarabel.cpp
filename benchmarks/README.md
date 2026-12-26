@@ -117,20 +117,24 @@ python benchmarks/maros.py build/benchmark_driver ../maros-data/data --cases BOY
 ## Conic benchmarks
 
 Run `python benchmarks/conic.py build/reference_driver --output conic.csv`
-to compare 36 analytic optima and 276 seeded strictly feasible problems
+to compare 36 analytic optima and 282 seeded strictly feasible problems
 against single-threaded Rust QDLDL. The reference driver is built with
 `CLARABEL_REFERENCE_TESTS=ON`. On Visual Studio use
 `build/Release/reference_driver.exe`. Every native solve must reach
 the requested tolerance. For the analytic cases the driver also checks
 the known objective. It times these cases and 36 additional problems
 with shared decision variables and 1, 4, 12 or 24 blocks of different
-exponential, power or PSD constraints. Timings include setup and solve
+exponential, power or PSD constraints. Six more timed problems model
+four upper envelopes of exponentials with 100, 500 or 1000 scenarios
+and two quadratic penalty weights per size. Each scenario couples up
+to two of eight shared coefficients to a group epigraph. Both solvers
+must reach Solved on these cases. Timings include setup and solve
 with one warmup and seven paired repetitions. The CSV records all status
 differences. When Rust reports Solved, each pair must match the QP
 cost and residual thresholds.
 The timing summaries only use strict matches.
 
-For all 276 generated problems the script independently checks both
+For all 282 generated problems the script independently checks both
 cone vectors and recomputes primal and dual residuals from the input.
 It also computes a dual bound by minimizing the Lagrangian with a dense
 solve, and checks the scaled objective gap against 1e-6. The Rust 0.11.1
@@ -153,13 +157,14 @@ with `CLARABEL_REFERENCE_TESTS=ON` and build `benchmark_driver` and
 python benchmarks/compare_builds.py ../baseline/build build ../maros-data/data
 ```
 
-The comparison uses 13 public QPs and all 36 analytic cone problems.
+The comparison uses 13 public QPs and all 78 timed cone problems.
 Persistent processes construct fresh solvers each time. Two warmup pairs
 are discarded. The next 12 pairs alternate execution order. Every solve
 must return Solved with both normalized residuals at most 1e-8. Objectives
 must agree with the base within the same 1e-6 scaled threshold as the
-reference suite. For cones the script also checks both objectives and x
-against the known optimum. The CSV includes iteration counts, the largest
+reference suite. For analytic cases the script also checks both objectives
+and x against the known optimum. It checks the primal–dual gap on the
+42 timed generated problems. The CSV includes iteration counts, the largest
 residual and the maximum scaled objective change for each problem.
 
 The reported ratios divide the median candidate time by the median base
@@ -177,8 +182,8 @@ with parsing, process startup and serialization outside the timers.
 Both drivers run single-threaded QDLDL. Each case has one warmup and
 seven measured pairs, alternating which solver runs first.
 
-The CSV files named `native32*.csv` cover ten public QPs, fourteen SOCs
-and fifteen cases each for exponential and power cones. The comparison
+The CSV files named `native32*.csv` cover ten public QPs, fourteen SOCs,
+21 exponential problems and 15 power cone problems. The comparison
 requires both solvers to return Solved, residuals at most 1e-8 and a
 scaled objective difference at most 1e-6. The full Python comparison
 continues to cover PSD (which needs BLAS and LAPACK in Rust) and

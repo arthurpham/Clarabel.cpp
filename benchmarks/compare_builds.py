@@ -8,19 +8,23 @@ from contextlib import ExitStack
 from pathlib import Path
 from statistics import median
 
-from conic import analytic
+import numpy as np
+
+import conic
 from maros import SMOKE, encode, load, parse_result
 
 
 def problems(data, runs):
     for name in SMOKE + ["CONT-050", "CVXQP2_M", "LISWET3"]:
         yield "qp", name, encode(*load(data / f"{name}.mat")), None
-    for name, cones, a, b, target in analytic():
-        specs = " ".join(spec for spec, _ in cones)
-        # One variable, P = 0 and q = 1 for these analytic problems.
-        header = f"1 {len(b)} {-len(cones)} {runs}\n0\n"
-        payload = " ".join(map(str, a)) + "\n1\n" + " ".join(map(str, b))
-        yield name.rsplit("-", 1)[0], name, header + payload + "\n" + specs + "\n", target
+    for case, timed in conic.problems(runs):
+        if not timed:
+            continue
+        name, cones, p, q, a, b, known = case
+        specs = [spec for spec, _ in cones]
+        payload = conic.driver_payload(np.triu(p), q, a, b, specs, runs)
+        family = name.rsplit("-", 2 if known is None else 1)[0]
+        yield family, name, payload, (len(q), known)
 
 
 def run(child, target):
@@ -28,10 +32,16 @@ def run(child, target):
     line = child.stdout.readline()
     if target is None:
         return parse_result(line)
-    code, obj, dual, rp, rd, iters, seconds, x = map(float, line.split())
-    if not all(abs(value - target) <= 1e-6 * max(1., abs(target))
-               for value in (obj, dual, x)):
-        raise ValueError(f"Expected {target}, got {line}")
+    n, known = target
+    code, obj, dual, rp, rd, iters, seconds, *x = map(float, line.split())
+    if len(x) != n or not all(map(math.isfinite, (obj, dual, *x))):
+        raise ValueError(f"Invalid conic result: {line}")
+    if known is None:
+        if abs(obj - dual) > 1e-8 * max(1., min(abs(obj), abs(dual))):
+            raise ValueError(f"Conic objective gap exceeded tolerance: {line}")
+    elif not all(abs(value - known) <= 1e-6 * max(1., abs(known))
+                 for value in (obj, dual, x[0])):
+        raise ValueError(f"Expected {known}, got {line}")
     return ("Solved" if code == 1 else "Failed", obj, rp, rd, int(iters), seconds)
 
 

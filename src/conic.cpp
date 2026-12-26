@@ -182,9 +182,24 @@ double ConeSystem::Block::limit(Eigen::Ref<const V> p, Eigen::Ref<const V> dp,
 }
 void ConeSystem::scale(Eigen::Ref<const V> s, Eigen::Ref<const V> z, V &h,
                        double mu) {
-  size_t i = 0;
-  for (auto &b : blocks) {
-    D &H = values[i++];
+  for (size_t i = 0; i < blocks.size(); ++i) {
+    auto &b = blocks[i];
+    D &H = values[i];
+    b.scaling = i;
+    // Many equal blocks share a starting point. Reuse a barrier only
+    // while both vectors and all cone parameters still match exactly.
+    if (i && (b.cone.kind == Kind::Exponential || b.cone.kind == Kind::Power)) {
+      const auto &prev = blocks[i - 1];
+      if (b.cone.kind == prev.cone.kind &&
+          s.segment<3>(b.row) == s.segment<3>(prev.row) &&
+          z.segment<3>(b.row) == z.segment<3>(prev.row) &&
+          b.cone.alpha == prev.cone.alpha) {
+        b.scaling = prev.scaling;
+        H = values[b.scaling];
+        h.segment<3>(b.row) = h.segment<3>(prev.row);
+        continue;
+      }
+    }
     b.scale(s.segment(b.row, b.n), z.segment(b.row, b.n), mu, dual, H);
     if (!H.allFinite())
       throw Failure{};
@@ -201,16 +216,23 @@ void ConeSystem::scale(Eigen::Ref<const V> s, Eigen::Ref<const V> z, V &h,
 void ConeSystem::correct(V &offset, Eigen::Ref<const V> z,
                          Eigen::Ref<const V> ds, Eigen::Ref<const V> dz,
                          double weight, double target) const {
-  for (const auto &b : blocks) {
+  Eigen::Vector3d correction = Eigen::Vector3d::Zero();
+  for (size_t k = 0; k < blocks.size(); ++k) {
+    const auto &b = blocks[k];
     const int i = b.row;
     if (b.cone.kind == Kind::GenPower) {
       // Generalized power cones only use dual scaling.
       offset.segment(i, b.n) += target * b.barrier.power_grad;
     } else if (!b.symmetric()) {
-      offset.segment<3>(i) +=
-          target * b.barrier.grad -
-          b.barrier.correction(b.cone, z.segment<3>(i), ds.segment<3>(i),
-                               weight * dz.segment<3>(i));
+      if (b.scaling == k ||
+          ds.segment<3>(i) != ds.segment<3>(blocks[k - 1].row) ||
+          dz.segment<3>(i) != dz.segment<3>(blocks[k - 1].row)) {
+        const auto &barrier = blocks[b.scaling].barrier;
+        correction = target * barrier.grad -
+                     barrier.correction(b.cone, z.segment<3>(i), ds.segment<3>(i),
+                                        weight * dz.segment<3>(i));
+      }
+      offset.segment<3>(i) += correction;
     } else {
       auto p = z.segment(i, b.n), u = ds.segment(i, b.n),
            v = dz.segment(i, b.n);

@@ -84,6 +84,34 @@ def problems(repeats):
                 yield (f"{title}-{i}-{test}", cones, p, q, a, b, None), 0
     for case in varied():
         yield case, repeats
+    for case in exponential_envelopes():
+        yield case, repeats
+
+
+def exponential_envelopes():
+    # Each scenario constrains t[group] >= exp(offset - features @ x).
+    # The four groups share eight variables. x=0, t=2 is strictly feasible.
+    n, groups = 8, 4
+    for count in (100, 500, 1000):
+        rng = np.random.default_rng(801 + count)
+        rows = np.arange(count)
+        a = np.zeros((3 * count, n + groups))
+        first = rng.integers(n, size=count)
+        second = (first + rng.integers(1, n, size=count)) % n
+        a[3 * rows, first] = rng.integers(-128, 129, size=count) / 128
+        a[3 * rows, second] = rng.integers(-128, 129, size=count) / 128
+        a[3 * rows + 2, n + rows % groups] = -1.
+        b = np.zeros(3 * count)
+        b[::3] = rng.integers(-128, 129, size=count) / 256
+        b[1::3] = 1.
+        x0 = rng.integers(-128, 129, size=n) / 128
+        cones = [("e 3", cb.ExponentialConeT())] * count
+        # Minimize mean(t) + ||t||^2 / 64 + penalty * ||x-x0||^2 / 2
+        # up to a constant. Keep the scenarios fixed when varying penalty.
+        for trial, penalty in enumerate((.125, 1.)):
+            p = np.diag(np.r_[np.full(n, penalty), np.full(groups, 1/32)])
+            q = np.r_[-penalty * x0, np.full(groups, 1/groups)]
+            yield f"varied-exp-envelope-{count}-{trial}", cones, p, q, a, b, None
 
 
 def varied():
@@ -170,6 +198,13 @@ def check_generated(case, result):
     return gap
 
 
+def driver_payload(pp, q, a, b, specs, runs):
+    """Encode column-major input once, outside both solver timers."""
+    lines = [f"{len(q)} {len(b)} {-len(specs)} {runs}"]
+    lines.extend(" ".join(map(str, values.ravel(order="F"))) for values in (pp, a, q, b))
+    return "\n".join(lines + [" ".join(specs)]) + "\n"
+
+
 def compare(child, case, opts, repeats, solve_rust=None):
     label, cones, p, q, a, b, known = case
     specs, types = zip(*cones)
@@ -179,9 +214,7 @@ def compare(child, case, opts, repeats, solve_rust=None):
     # and slack vectors. Both solvers time only construction and solve.
     runs = repeats + 1
     batch = runs if known is not None else 1
-    lines = [f"{len(q)} {len(b)} {-len(types)} {batch}"]
-    lines.extend(" ".join(map(str, values.ravel(order="F"))) for values in (pp, a, q, b))
-    payload = "\n".join(lines + [" ".join(specs)]) + "\n"
+    payload = driver_payload(pp, q, a, b, specs, batch)
     cpp_time, rust_time = [], []
 
     def cpp(first):
@@ -227,6 +260,8 @@ def compare(child, case, opts, repeats, solve_rust=None):
         elif not all(abs(value - known) < 1e-6 * max(1., abs(known))
                      for value in (c[1], c[2], c[7])):
             raise RuntimeError(f"Analytic optimum missed on {label}: expected {known}, got {c[:8]}")
+        if label.startswith("varied-exp-envelope-") and r.status != cb.SolverStatus.Solved:
+            raise RuntimeError(f"Reference convergence failure on {label}: {r.status}")
         if r is not None and r.status == cb.SolverStatus.Solved:
             if not (abs(c[1] - r.obj_val) <= 1e-6 * max(1., abs(r.obj_val))
                     and max(r.r_prim, r.r_dual) <= 1e-8):
@@ -281,7 +316,8 @@ def main():
     if child.returncode:
         raise RuntimeError(f"Driver returned {child.returncode}")
     for name in ("soc", "generalized-power", "exponential", "power", "psd", "random-soc",
-                 "random-power", "varied-exponential", "varied-power", "varied-psd"):
+                 "random-power", "varied-exponential", "varied-power", "varied-psd",
+                 "varied-exp-envelope"):
         group = [r for r in results if r["name"].startswith(name+"-")]
         matches = sum(r["strict_match"] for r in group)
         ok = sum(r["cpp_ok"] for r in group)

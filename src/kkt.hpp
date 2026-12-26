@@ -53,6 +53,7 @@ class KKT {
   int n, original, N;
   std::vector<KKTBlock> pattern;
   std::vector<int> auxSign;
+  bool hasDenseBlocks = false;
   static int extendedSize(int size, const std::vector<KKTBlock> &blocks) {
     for (const auto &block : blocks) {
       if (!block.expanded)
@@ -154,9 +155,9 @@ class KKT {
     const auto *col = K.outerIndexPtr();
     const auto *r = K.innerIndexPtr();
     const auto *a = K.valuePtr();
-    if (pattern.empty()) {
-      // A polyhedral KKT matrix is exactly symmetric. Gather each row
-      // through the corresponding sorted CSC column to avoid scattering.
+    if (!hasDenseBlocks) {
+      // In polyhedral and expanded KKT matrices both triangles are
+      // identical. Gather each row from its sorted CSC column.
       for (int j = 0; j < N; ++j) {
         Eigen::Array<double, Width, 1> t;
         t.setZero();
@@ -265,6 +266,7 @@ public:
           auxSign.push_back(aux == last ? 1 : -1);
         }
       } else {
+        hasDenseBlocks = true;
         for (int j = 0; j < length; ++j)
           for (int i = 0; i < length; ++i)
             if (i != j)
@@ -436,11 +438,7 @@ private:
       computeResidual<Width>(sol, base, res);
       auto norm = residualNorm<Width>(res);
       std::array<double, Width> tol;
-      for (int c = 0; c < Width; ++c) {
-        tol[c] = opt.iterative_refinement_abstol +
-                 opt.iterative_refinement_reltol *
-                     rhs[c]->template lpNorm<Eigen::Infinity>();
-      }
+      tol.fill(opt.iterative_refinement_abstol);
       // Try the first correction even below tolerance. Refine each RHS
       // independently: a zero norm freezes an accepted or rejected result,
       // since no subsequent candidate can be strictly smaller than zero.
@@ -461,6 +459,11 @@ private:
             continue;
           }
 
+          // Most corrections already meet absolute tolerance. Only
+          // scan an RHS for its norm if relative tolerance can matter.
+          if (i == 0 && candidate > tol[c])
+            tol[c] += opt.iterative_refinement_reltol *
+                      rhs[c]->template lpNorm<Eigen::Infinity>();
           if (candidate > tol[c] &&
               opt.iterative_refinement_stop_ratio * candidate <= norm[c]) {
             more = true;

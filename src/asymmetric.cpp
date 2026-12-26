@@ -127,17 +127,30 @@ void Barrier::power_scale(const Cone &c, Eigen::Ref<const V> z, double mu,
 Eigen::Matrix3d Barrier::scale(const Cone &c, const Eigen::Vector3d &s,
                                const Eigen::Vector3d &z, double mu, bool dual) {
   // F(z) = -log(psi(z)) - sum weights[i] log |z[i]|.
-  weights.setZero();
-  ddpsi.setZero();
-
   if (c.kind == ConeKind::Exponential) {
-    dpsi << std::log(-z[0] / z[2]), 1, -z[0] / z[2];
-    psi = z[1] - z[0] + z[0] * dpsi[0];
-    ddpsi(0, 0) = 1 / z[0];
-    ddpsi(0, 2) = ddpsi(2, 0) = -1 / z[2];
-    ddpsi(2, 2) = z[0] / (z[2] * z[2]);
-    weights << 1, 0, 1;
+    // Only coordinates 0 and 2 have logarithmic weights. The only
+    // nonzero entries of the symmetric ddpsi are in those rows and
+    // columns, so store its three distinct entries for correction().
+    const double r = -z[0] / z[2];
+    const double logR = std::log(r);
+    dpsi << logR, 1., r;
+    psi = z[1] - z[0] + z[0] * logR;
+    const double a = -logR / psi, b = -1. / psi, d = -r / psi;
+    const double iz0 = 1. / z[0], iz2 = 1. / z[2];
+    const double z00 = z[0] * z[0], z22 = z[2] * z[2];
+    ddpsi(0, 0) = iz0;
+    ddpsi(0, 2) = -iz2;
+    ddpsi(2, 2) = z[0] / z22;
+    grad << a - iz0, b, d - iz2;
+    hess(0, 0) = a * a - iz0 / psi + 1. / z00;
+    hess(1, 1) = b * b;
+    hess(2, 2) = d * d - (z[0] / z22) / psi + 1. / z22;
+    hess(0, 1) = hess(1, 0) = a * b;
+    hess(1, 2) = hess(2, 1) = b * d;
+    hess(0, 2) = hess(2, 0) = a * d + iz2 / psi;
   } else {
+    weights.setZero();
+    ddpsi.setZero();
     constexpr int k = 2;
     phi = powerProduct(c, z[0] / c.alpha[0], z[1] / c.alpha[1]);
     psi = phi - z[2] * z[2];
@@ -150,14 +163,14 @@ Eigen::Matrix3d Barrier::scale(const Cone &c, const Eigen::Vector3d &s,
         dpsi.head<k>() * dpsi.head<k>().transpose() / phi;
     ddpsi.diagonal().head<k>() -= dpsi.head<k>().cwiseQuotient(z.head<k>());
     ddpsi(2, 2) = -2;
+    grad = -dpsi / psi;
+    hess = grad * grad.transpose() - ddpsi / psi;
+    for (int i = 0; i < 3; ++i)
+      if (weights[i]) {
+        grad[i] -= weights[i] / z[i];
+        hess(i, i) += weights[i] / (z[i] * z[i]);
+      }
   }
-  grad = -dpsi / psi;
-  hess = grad * grad.transpose() - ddpsi / psi;
-  for (int i = 0; i < 3; ++i)
-    if (weights[i]) {
-      grad[i] -= weights[i] / z[i];
-      hess(i, i) += weights[i] / (z[i] * z[i]);
-    }
   if (dual)
     return mu * hess;
   Eigen::Vector3d gp = primalGradient(c, s);
@@ -204,9 +217,25 @@ Eigen::Vector3d Barrier::correction(const Cone &c, const Eigen::Vector3d &z,
   u[0] = (y0 - (l10 * u[1] + l20 * u[2])) / l00;
   // Half the third derivative of F contracted with H^{-1} ds and dz.
   if (c.kind == ConeKind::Exponential) {
-    double r = z[2] * z[2];
-    third << -u[0] * v[0] / (z[0] * z[0]) + u[2] * v[2] / r, 0,
+    // The second row and column of ddpsi are zero. The same holds
+    // for the second component of the contracted third derivative.
+    const double d00 = ddpsi(0, 0), d02 = ddpsi(0, 2), d22 = ddpsi(2, 2);
+    const double uv =
+        u[0] * (d00 * v[0] + d02 * v[2]) + u[2] * (d02 * v[0] + d22 * v[2]);
+    const double du = dpsi.dot(u) / psi, dv = dpsi.dot(v) / psi;
+    const double t = uv / psi - 2 * du * dv;
+    const double a = du * v[0] + dv * u[0], b = du * v[2] + dv * u[2];
+    const double r = z[2] * z[2], q = z[0] * z[0];
+    const double m = -u[0] * v[0] / q + u[2] * v[2] / r;
+    const double n =
         (u[2] * v[0] + u[0] * v[2] - 2 * z[0] * u[2] * v[2] / z[2]) / r;
+    Eigen::Vector3d eta;
+    eta[0] = (t * dpsi[0] + (d00 * a + d02 * b) - m) / psi -
+             2 * u[0] * v[0] / (q * z[0]);
+    eta[1] = t / psi;
+    eta[2] = (t * dpsi[2] + (d02 * a + d22 * b) - n) / psi -
+             2 * u[2] * v[2] / (r * z[2]);
+    return .5 * eta;
   } else {
     double a = c.alpha[0];
     double d = 4 * a * (2 * a - 1) * (1 - a) * phi *

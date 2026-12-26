@@ -1,6 +1,6 @@
 // Fixtures adapted from Clarabel.rs tests/basic_{socp,expcone,powcone,
 // genpowcone,sdp} and mixed_conic. Oxford Control Group, Apache-2.0.
-#include "../src/asymmetric.hpp"
+#include "../src/conic.hpp"
 #include <clarabel.hpp>
 #include <iostream>
 using namespace clarabel;
@@ -37,6 +37,73 @@ V check(const char *name, const D &P, const V &q, const D &A, const V &b,
   }
   return r.x;
 }
+// Equal blocks can share a scaling even when their directions differ.
+// Compare with independent barriers before and after the points diverge.
+void repeatedBlocks() {
+  const Cones cones = {ExponentialConeT<>(), ExponentialConeT<>(),
+                       ExponentialConeT<>(), PowerConeT<>(.3),
+                       PowerConeT<>(.3), PowerConeT<>(.6)};
+  const int n = 3 * int(cones.size());
+  Eigen::SparseMatrix<double> A(n, 1);
+  V b = V::Zero(n), e = V::Ones(n), h = V::Zero(n);
+  detail::ConeSystem system;
+  int degree = 1;
+  system.setup(cones, A, b, e, h, degree);
+  V s = h, z = h, ds = V::Constant(n, .1), dz = V::Constant(n, -.2);
+  system.initialize(s, z);
+  // Same point, different power exponents.
+  s.tail<3>() = s.segment<3>(9);
+  z.tail<3>() = z.segment<3>(9);
+  ds[6] += .25;
+  dz[12] -= .125;
+  for (bool split : {false, true}) {
+    if (split) {
+      s[3] -= .125;
+      z[12] += .25;
+    }
+    for (bool dual : {false, true}) {
+      system.dual = dual;
+      system.scale(s, z, h, .5);
+      V offset = s;
+      system.correct(offset, z, ds, dz, .75, .2);
+      const size_t owners[] = {0, 0, 0, 3, 3, 5};
+      for (size_t k = 0; k < cones.size(); ++k) {
+        const int i = 3 * int(k);
+        detail::Barrier independent;
+        const auto H = independent.scale(cones[k], s.segment<3>(i),
+                                         z.segment<3>(i), .5, dual);
+        const auto corr = independent.correction(
+            cones[k], z.segment<3>(i), ds.segment<3>(i), .75 * dz.segment<3>(i));
+        const Eigen::Vector3d expected =
+            s.segment<3>(i) + (.2 * independent.grad - corr);
+        if (system.blocks[k].scaling != (split ? k : owners[k]) ||
+            !system.values[k].isApprox(H, 1e-13) ||
+            !h.segment<3>(i).isApprox(H.diagonal(), 1e-13) ||
+            !offset.segment<3>(i).isApprox(expected, 1e-13)) {
+          ++failures;
+          std::cerr << "Repeated cone mismatch at block " << k << "\n";
+        }
+      }
+    }
+  }
+}
+// With 85 decimal digits of working precision, evaluate the correction
+// of -log(z1-z0+z0*log(-z0/z2)) - log(-z0) - log(z2). Differentiate
+// H(z+t*v) at t=0, then multiply by H(z)^-1 ds / 2.
+void exponentialCorrection() {
+  detail::Barrier barrier;
+  ExponentialConeT<> cone;
+  const Eigen::Vector3d z(-2., 3., 1.), ds(1., -.5, .25), v(.75, -1., .5);
+  const Eigen::Vector3d expected(.5263600697625122, -.05347235341994248,
+                                 -.1618628002151483);
+  barrier.scale(cone, Eigen::Vector3d(0., 1., 2.), z, 1., true);
+  const auto correction = barrier.correction(cone, z, ds, v);
+  if (!correction.isApprox(expected, 1e-12)) {
+    ++failures;
+    std::cerr << "Exponential correction mismatch " << correction.transpose()
+              << "\n";
+  }
+}
 // The fast arithmetic/harmonic bounds must preserve strict membership
 // on both sides of the boundary, including when the bounds coincide.
 void powerInterior() {
@@ -65,6 +132,8 @@ void powerInterior() {
 }
 } // namespace
 int main() {
+  repeatedBlocks();
+  exponentialCorrection();
   powerInterior();
   D I = D::Identity(3, 3), O = D::Zero(3, 3);
   D P(3, 3), A(9, 3);
