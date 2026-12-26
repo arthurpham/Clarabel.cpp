@@ -313,8 +313,18 @@ public:
     constexpr double retryShift = 1e-8;
     const bool retry = opt.static_regularization_enable &&
                        opt.dynamic_regularization_enable && reg < retryShift;
-    if (!factorNumeric(reg, retry))
-      factorNumeric(retryShift, false);
+    if (!factorNumeric(reg, retry)) {
+      try {
+        factorNumeric(retryShift, false);
+      } catch (const Failure &) {
+        // A nearly singular cone Hessian can dwarf the nominal retry.
+        // Recover only if that retry failed and the rounding scale is larger.
+        const double floor = 16 * std::numeric_limits<double>::epsilon() * norm;
+        if (blocks.empty() || !(floor > retryShift) || !std::isfinite(floor))
+          throw;
+        factorNumeric(floor, false);
+      }
+    }
   }
 
 private:

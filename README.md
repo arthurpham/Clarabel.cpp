@@ -157,6 +157,10 @@ modes are enabled and the shift is below 1e-8, the first factorization
 caps each inequality shift at 1% of its slack-to-multiplier ratio. This
 keeps the shift small as constraints become active. A nonfinite or
 wrong-sign pivot triggers one retry with a full shift of 1e-8.
+For nonpolyhedral cones, if this retry also fails and a large curvature
+term can make the fixed shift round away, the solver makes one last
+attempt with 16 times machine epsilon times the largest absolute KKT
+diagonal. Iterative refinement still uses the original unshifted matrix.
 When refinement is enabled, the solver tries one correction even if the initial residual is
 small, subject to the iteration limit. Termination checks complementarity
 as well as the objective gap. Infeasibility certificates must pass residual
