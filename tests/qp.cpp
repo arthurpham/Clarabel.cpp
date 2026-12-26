@@ -322,7 +322,80 @@ void unpenalizedDirection() {
         "iteration budget");
 }
 
+void homogeneousPresolve() {
+  // Interleave cone types. Each group has a fixed variable, two linked
+  // substitutions, a bound implied by an equality, and an active bound.
+  constexpr int groups = 16, n = 8 * groups, m = 14 * groups;
+  M P(n, n), A(m, n);
+  P.setIdentity();
+  V optimum(n), b = V::Zero(m), z = V::Zero(m);
+  std::vector<SupportedConeT<>> cones;
+  for (int k = 0; k < groups; ++k) {
+    const int i = 14 * k, j = 8 * k;
+    optimum.segment(j, 8) << 0, 2, 1, 2, 3, 4, 1, 0;
+    z.segment(i, 4) << 2, -3, 1, .5;
+    z[i + 11] = 2;
+    A.insert(i, j) = 1;
+    A.insert(i + 1, j + 1) = 1;
+    A.insert(i + 1, j + 2) = -2;
+    A.insert(i + 2, j + 3) = 1;
+    A.insert(i + 2, j + 1) = -1;
+    A.insert(i + 2, j) = -1;
+    A.insert(i + 3, j + 2) = 1;
+    A.insert(i + 3, j + 4) = 1;
+    A.insert(i + 3, j + 5) = -1;
+    for (int h = 0; h < 8; ++h)
+      A.insert(i + 4 + h, j + h) = -1;
+    A.insert(i + 12, j + 1) = -2;
+    b[i + 12] = 1;
+    A.insert(i + 13, j + 7) = -2;
+    cones.emplace_back(ZeroConeT<>(4));
+    cones.emplace_back(NonnegativeConeT<>(10));
+  }
+  A.makeCompressed();
+  V q = -optimum - A.transpose() * z;
+  DefaultSolver<> solver(P, q, A, b, cones);
+  for (bool enabled : {false, true, true}) {
+    auto o = solver.get_settings();
+    o.presolve_enable = enabled;
+    solver.update_settings(o);
+    solved(solver);
+    auto r = solver.solution();
+    check((r.x - optimum).norm() < 1e-5 && (A * r.x + r.s - b).norm() < 1e-7 &&
+              (P * r.x + q + A.transpose() * r.z).norm() < 1e-7 &&
+              std::abs(r.obj_val - (.5 * optimum + q).dot(optimum)) < 1e-5,
+          "restored solution");
+    for (int i = 0; i < m; i += 14)
+      check(r.s.segment(i, 4).isZero(0) &&
+                r.s.segment(i + 4, 10).minCoeff() >= 0 &&
+                r.z.segment(i + 4, 10).minCoeff() >= 0 &&
+                (!enabled ||
+                 (r.z[i + 9] == 0 && r.z[i + 12] == 0 && r.z[i + 13] == 0)),
+            "restored bounds");
+    const auto nnz = solver.info().linsolver.nnzA;
+    check(enabled ? nnz < size_t(n + m + A.nonZeros())
+                  : nnz >= size_t(n + m + A.nonZeros()),
+          "presolve should shrink the KKT system");
+  }
+  auto o = solver.get_settings();
+  o.max_iter = 1;
+  solver.update_settings(o);
+  solver.solve();
+  check(solver.info().iterations <= 1 &&
+            solver.info().status == Status::MaxIterations,
+        "presolve budget");
+  // A contradictory row on a fixed zero must survive presolve.
+  b[4] = -1;
+  DefaultSolver<> infeasible(P, q, A, b, cones);
+  infeasible.solve();
+  auto ray = infeasible.solution();
+  check(ray.status == Status::PrimalInfeasible &&
+            std::abs(b.dot(ray.z) + 1) < 1e-8 &&
+            (A.transpose() * ray.z).norm() <= 1e-8,
+        "fixed-variable contradiction");
+}
 int main() {
+  homogeneousPresolve();
   unpenalizedDirection();
   singularEquality();
   extremeEqualities();
