@@ -10,6 +10,7 @@
 #include <optional>
 #include <sstream>
 #include <type_traits>
+#include <utility>
 namespace clarabel {
 enum class SolverStatus {
   Unsolved,
@@ -115,6 +116,9 @@ template <class T = double> class DefaultSolver {
   void solve_ipm(bool rowOnly, double alreadyElapsed, const DefaultSettings<> &);
   bool dropped_zeros = false;
   std::function<bool(const DefaultInfo<T> &)> termination_callback;
+  // Only print_to_buffer() exposes an internal buffer. A supplied stream
+  // can also be an ostringstream, but belongs to the caller.
+  struct PrintBuffer final : std::ostringstream {};
   std::shared_ptr<std::ostream> owned_output;
   std::ostream *output = &std::cout;
   DefaultSolver(const M &, const V &, const M &, const V &,
@@ -172,20 +176,26 @@ public:
     owned_output.reset();
     output = &std::cout;
   }
-  void print_to_buffer() {
-    owned_output = std::make_shared<std::ostringstream>();
+  void print_to_stream(std::shared_ptr<std::ostream> stream) {
+    if (!stream)
+      throw std::invalid_argument("null print stream");
+    owned_output = std::move(stream);
     output = owned_output.get();
   }
+  void print_to_sink() {
+    // An ostream without a stream buffer discards writes without storing them.
+    print_to_stream(std::make_shared<std::ostream>(nullptr));
+  }
+  void print_to_buffer() { print_to_stream(std::make_shared<PrintBuffer>()); }
   void print_to_file(const std::string &path) {
     auto file = std::make_shared<std::ofstream>(path);
     if (!*file)
       throw std::runtime_error("cannot open log file");
     file->setf(std::ios::unitbuf);
-    owned_output = file;
-    output = file.get();
+    print_to_stream(std::move(file));
   }
   std::string get_print_buffer() const {
-    auto buf = dynamic_cast<std::ostringstream *>(output);
+    auto buf = dynamic_cast<PrintBuffer *>(output);
     if (!buf)
       throw std::logic_error("no print buffer");
     return buf->str();

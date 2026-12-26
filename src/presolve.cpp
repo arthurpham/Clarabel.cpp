@@ -198,6 +198,54 @@ bool removeRedundant(const M &rows, const V &b,
   }
   return true;
 }
+
+// Given nonnegative variables and a positive row a'x = b, each term
+// satisfies a_j x_j <= b. A looser singleton upper bound is redundant.
+bool removeLooseBounds(const M &rows, const V &b,
+                       const std::vector<bool> &inequality,
+                       std::vector<bool> &drop) {
+  std::vector<bool> nonnegative(rows.rows(), false);
+  for (int i = 0; i < rows.cols(); ++i) {
+    if (!inequality[i] || b[i] > 0)
+      continue;
+    M::InnerIterator it(rows, i);
+    if (it && it.value() < 0) {
+      const int j = it.row();
+      if (!(++it))
+        nonnegative[j] = true;
+    }
+  }
+  V upper = V::Constant(rows.rows(), std::numeric_limits<double>::infinity());
+  for (int i = 0; i < rows.cols(); ++i) {
+    if (inequality[i] || b[i] <= 0)
+      continue;
+    M::InnerIterator check(rows, i);
+    for (; check; ++check)
+      if (check.value() <= 0 || !nonnegative[check.row()])
+        break;
+    if (check)
+      continue;
+    for (M::InnerIterator it(rows, i); it; ++it) {
+      double &u = upper[it.row()];
+      u = std::min(u, b[i] / it.value());
+    }
+  }
+  int removed = 0;
+  for (int i = 0; i < rows.cols(); ++i) {
+    if (!inequality[i] || b[i] <= 0)
+      continue;
+    M::InnerIterator it(rows, i);
+    if (!it || it.value() <= 0)
+      continue;
+    const double limit = upper[it.row()], bound = b[i] / it.value();
+    if (!(++it) && std::isnormal(limit) && std::isnormal(bound) &&
+        bound > limit * (1 + 16 * std::numeric_limits<double>::epsilon())) {
+      drop[i] = true;
+      ++removed;
+    }
+  }
+  return removed >= rows.rows() / 8;
+}
 } // namespace
 
 // Nearly dependent equations can admit a large solution even when the
@@ -329,33 +377,49 @@ template <> bool DefaultSolver<double>::solve_small_equalities() {
 template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
   const auto start = std::chrono::steady_clock::now();
   const int m = b.size();
-  int candidates = 0;
-  bool mixed = false;
+  int candidates = 0, upper = 0, lower = 0, positive = 0;
   for (int i = 0; i < m; ++i) {
-    mixed |= inequality[i];
-    candidates += !inequality[i] && b[i] == 0;
+    if (inequality[i]) {
+      if (b[i] > 0)
+        ++upper;
+      else
+        ++lower;
+    } else {
+      candidates += b[i] == 0;
+      positive += b[i] > 0;
+    }
   }
-  // Only form the sparse projection if at least one eighth of the
-  // columns could be eliminated. Check the actual count in build().
-  if (!mixed || candidates < q.size() / 8)
+  // Require a substantial reduction to offset the second setup.
+  const int minimum = q.size() / 8;
+  const bool project = candidates >= minimum;
+  if (!(upper + lower) ||
+      (!project && (!positive || upper < minimum || lower < minimum)))
     return false;
 
   std::vector<bool> drop(m, false);
   Projection projection;
-  const M rows = A.transpose();
-  if (!projection.build(rows, b, inequality, drop))
-    return false;
   const auto &t = projection.transpose;
-  M reducedRows = t * rows;
-  if (!reducedRows.coeffs().allFinite())
-    return false;
-  reducedRows.prune(0.);
-  if (!removeRedundant(reducedRows, b, inequality, drop))
+  M reducedRows = A.transpose(), hessian;
+  V linear;
+  if (project) {
+    if (!projection.build(reducedRows, b, inequality, drop))
+      return false;
+    reducedRows = t * reducedRows;
+    if (!reducedRows.coeffs().allFinite())
+      return false;
+    reducedRows.prune(0.);
+    if (!removeRedundant(reducedRows, b, inequality, drop))
+      return false;
+    hessian = t * P * t.transpose();
+    linear = t * q;
+    if (!linear.allFinite() || !hessian.coeffs().allFinite())
+      return false;
+  } else if (!removeLooseBounds(reducedRows, b, inequality, drop))
     return false;
 
   const int kept = int(std::count(drop.begin(), drop.end(), false));
   V rhs(kept);
-  M compact(t.rows(), kept);
+  M compact(reducedRows.rows(), kept);
   compact.reserve(reducedRows.nonZeros());
   auto cones = cone_specs;
   int i = 0, k = 0;
@@ -373,13 +437,9 @@ template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
     }
   }
   compact.finalize();
-  const M hessian = t * P * t.transpose();
-  const V linear = t * q;
-  if (!linear.allFinite() || !hessian.coeffs().allFinite())
-    return false;
-
-  DefaultSolver<> sub(hessian, linear, compact.transpose(), rhs, cones,
-                      settings, infinity_limit);
+  DefaultSolver<> sub(project ? hessian : P, project ? linear : q,
+                      compact.transpose(), rhs, cones, settings,
+                      infinity_limit);
   sub.settings.presolve_enable = false;
   sub.settings.time_limit =
       settings.time_limit - alreadyElapsed -
@@ -392,7 +452,10 @@ template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
   stats.iterations = sub.stats.iterations;
   if (sub.stats.status != SolverStatus::Solved)
     return false;
-  x = t.transpose() * sub.x;
+  if (project)
+    x = t.transpose() * sub.x;
+  else
+    x = sub.x;
   z.setZero();
   s.setZero();
   const V px = P * x;
@@ -409,8 +472,10 @@ template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
         return false;
     }
   }
-  V gradient = px + q + A.transpose() * z;
-  projection.recoverDual(gradient, z);
+  if (project) {
+    V gradient = px + q + A.transpose() * z;
+    projection.recoverDual(gradient, z);
+  }
 
   // The reduced stopping test does not imply the original one. Validate
   // the restored KKT system and report residuals in original coordinates.

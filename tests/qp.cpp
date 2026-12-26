@@ -382,6 +382,37 @@ void unpenalizedDirection() {
         "iteration budget");
 }
 
+void impliedUpperBounds() {
+  // Nonnegative pairs with x + 2y = 4 imply x <= 4, y <= 2.
+  // An explicit tighter bound must stay active. In the last pair x
+  // can be negative, so the upper bound on y cannot be deduced.
+  constexpr int pairs = 40, n = pairs * 2, m = pairs + 2 * n;
+  M P(n, n), A(m, n);
+  P.setIdentity();
+  V q = V::Zero(n), b = V::Zero(m);
+  b.head(pairs).setConstant(4.);
+  b.segment(pairs, n).setConstant(8.);
+  for (int j = 0; j < n; ++j) {
+    A.insert(j / 2, j) = 1 + (j % 2);
+    A.insert(pairs + j, j) = 1;
+    A.insert(pairs + n + j, j) = -1;
+  }
+  b[pairs] = .5;
+  q[0] = -4.;
+  b[pairs + n - 1] = 3.;
+  b[m - 2] = 5.;
+  q[n - 1] = -20.;
+  DefaultSolver<> solver(P, q, A, b,
+                         {ZeroConeT<>(pairs), NonnegativeConeT<>(2 * n)});
+  solved(solver);
+  auto r = solver.solution();
+  check(std::abs(r.x[0] - .5) < 1e-6 && std::abs(r.x[n - 1] - 3.) < 1e-6 &&
+            r.z[pairs] > 0 && r.z[pairs + n - 1] > 0 &&
+            r.z.segment(pairs + 1, n - 3).isZero(0) &&
+            (A * r.x + r.s - b).norm() < 1e-7 &&
+            (P * r.x + q + A.transpose() * r.z).norm() < 1e-7,
+        "implied upper bounds");
+}
 void homogeneousPresolve() {
   // Interleave cone types. Each group has a fixed variable, two linked
   // substitutions, a bound implied by an equality, and an active bound.
@@ -480,6 +511,7 @@ void nearlyDependentEqualities() {
 }
 
 int main() {
+  impliedUpperBounds();
   largeEqualitySolutions();
   contradictoryEqualities();
   nearlyDependentEqualities();

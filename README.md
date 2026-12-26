@@ -119,7 +119,10 @@ numerical error, the iterate has no optimality guarantee.
   `const DefaultInfo<>&` each iteration. Returning true stops the solve with
   `CallbackTerminated`. The two-argument callback and userdata API also works.
 - Use `print_to_buffer()`, `get_print_buffer()`, `print_to_file(path)` and
-  `print_to_stdout()` with `verbose = true`.
+  `print_to_stdout()` with `verbose = true`. Pass a non-null
+  `std::shared_ptr<std::ostream>` to `print_to_stream()` to share a custom
+  stream with the solver and its copies. Use `print_to_sink()` to discard
+  output without changing verbosity.
 - Check `is_data_update_allowed()` before calling `update_P`, `update_q`,
   `update_A`, `update_b` or `update_data`. Matrix updates preserve CSC
   sparsity. Value indices are zero-based and count only the upper triangle
@@ -132,14 +135,18 @@ numerical error, the iterate has no optimality guarantee.
 
 With `presolve_enable` on, the solver can eliminate variables fixed at zero
 and substitute proportional variables from homogeneous equalities. It removes
-redundant simple bounds after substitution. This is a sparse projection of
+redundant simple bounds after substitution. It can also discard upper
+bounds implied by positive equalities over nonnegative variables. For
+example, if both variables are nonnegative and `x + 2y = 4`, adding
+`y <= 5` is redundant. These steps form a sparse projection of
 the original objective and constraints. The solver restores equality
 multipliers in reverse order and checks feasibility, complementarity and
 the duality gap against the original data. If a reduced solve fails these
 checks, the solver uses the remaining budget on the original problem.
 
 This path applies to mixed polyhedral problems with at least 64 variables
-and enough eliminations to reduce the column count by about one eighth.
+and enough eliminations to remove about one eighth of the variable count
+in columns or redundant bounds.
 Callbacks and verbose output keep the original iteration sequence. Set
 `presolve_enable = false` to skip presolve. The linear solver statistics
 and internal iteration diagnostics describe the system actually factored.

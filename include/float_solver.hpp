@@ -28,6 +28,10 @@ public:
   void set_termination_callback(int (*)(DefaultInfo<float> &, void *), void *);
   void unset_termination_callback() { core.unset_termination_callback(); }
   void print_to_stdout() { core.print_to_stdout(); }
+  void print_to_stream(std::shared_ptr<std::ostream> stream) {
+    core.print_to_stream(std::move(stream));
+  }
+  void print_to_sink() { core.print_to_sink(); }
   void print_to_buffer() { core.print_to_buffer(); }
   void print_to_file(const std::string &path) { core.print_to_file(path); }
   std::string get_print_buffer() const { return core.get_print_buffer(); }

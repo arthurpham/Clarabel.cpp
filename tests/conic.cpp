@@ -242,6 +242,10 @@ int main() {
   V x = check("SOC", P, q, A, b, soc, Status::Solved, -.84590, 1e-4);
   if ((x - Eigen::Vector3d(-.5, .435603, -.245459)).norm() > 1e-4)
     ++failures;
+  // Same data, with the last six rows forming one sparse SOC.
+  check("sparse SOC", P, q, A, b,
+        {NonnegativeConeT<>(3), SecondOrderConeT<>(6)}, Status::Solved,
+        -.3032109473);
   b[6] = -10;
   check("SOC infeasible", P, q, A, b, soc, Status::PrimalInfeasible);
   A.resize(5, 3);
