@@ -104,6 +104,8 @@ template <class T = double> class DefaultSolver {
   V q, b, x, z, s;
   std::vector<bool> inequality;
   DefaultSettings<T> settings;
+  // A later set_infinity() must not change the meaning of stored bounds.
+  double infinity_limit;
   DefaultInfo<T> stats;
   std::vector<SupportedConeT<T>> cone_specs;
   bool conic = false;
@@ -112,6 +114,9 @@ template <class T = double> class DefaultSolver {
   std::function<bool(const DefaultInfo<T> &)> termination_callback;
   std::shared_ptr<std::ostream> owned_output;
   std::ostream *output = &std::cout;
+  DefaultSolver(const M &, const V &, const M &, const V &,
+                const std::vector<SupportedConeT<T>> &, DefaultSettings<T>,
+                double bound);
 
 public:
   DefaultSolver(const M &, const V &, const M &, const V &,
@@ -201,6 +206,12 @@ DefaultSolver<double>::DefaultSolver(
     const Eigen::SparseMatrix<double> &, const Eigen::VectorXd &,
     const Eigen::SparseMatrix<double> &, const Eigen::VectorXd &,
     const std::vector<SupportedConeT<double>> &, DefaultSettings<double>);
+template <>
+DefaultSolver<double>::DefaultSolver(
+    const Eigen::SparseMatrix<double> &, const Eigen::VectorXd &,
+    const Eigen::SparseMatrix<double> &, const Eigen::VectorXd &,
+    const std::vector<SupportedConeT<double>> &, DefaultSettings<double>,
+    double);
 template <> void DefaultSolver<double>::solve();
 template <> bool DefaultSolver<double>::solve_chordal();
 #ifdef FEATURE_SERDE

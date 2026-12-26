@@ -1,7 +1,9 @@
 """Reproduce conic objective, residual, and single-thread timing checks."""
 import argparse
+from collections import Counter
 import csv
 import subprocess
+import sys
 from pathlib import Path
 from statistics import median
 
@@ -82,6 +84,40 @@ def generated():
                 yield f"{title}-{i}-{test}", cones, p, q, a, b, None
 
 
+def check_generated(case, result):
+    """Check both cones, stationarity, and the dual bound without Rust."""
+    label, cones, p, q, a, b, _ = case
+    x, z, s = np.split(result[7:], [len(q), len(q) + len(b)])
+    norm = np.linalg.norm
+    primal = norm(a @ x + s - b) / max(1., norm(b, np.inf) + norm(x) + norm(s))
+    g = q + a.T @ z
+    dual = norm(p @ x + g) / max(1., norm(q, np.inf) + norm(x) + norm(z))
+    cost = x @ (.5 * p @ x + q)
+    # P is positive definite by construction. Minimize the Lagrangian
+    # over x at the returned multiplier to compute the dual objective.
+    lower = -.5 * g @ np.linalg.solve(p, g) - b @ z
+    gap = max(abs(cost - lower), abs(cost - result[1])) / max(1., abs(cost))
+    if not (primal <= 1e-8 and dual <= 1e-8 and gap <= 1e-6):
+        raise RuntimeError(f"KKT failure on {label}: {primal=} {dual=} {gap=}")
+    start = 0
+    for spec, _ in cones:
+        kind, dim, *args = spec.split()
+        end = start + int(dim)
+        for v, is_dual in ((s[start:end], False), (z[start:end], True)):
+            if kind == "s":
+                margin = v[0] - norm(v[1:])
+            elif kind == "g":
+                w = np.array(args[1:], dtype=float)
+                head = v[:len(w)] / (w if is_dual else 1.)
+                margin = min(head.min(), np.prod(np.maximum(head, 0.) ** w) - norm(v[len(w):]))
+            else:
+                raise ValueError(f"Unexpected generated cone {kind}")
+            if not margin >= -1e-8 * max(1., norm(v)):
+                raise RuntimeError(f"Cone violation on {label}: {spec} {is_dual=} {margin=}")
+        start = end
+    return gap
+
+
 def compare(child, case, opts, repeats):
     label, cones, p, q, a, b, known = case
     specs, types = zip(*cones)
@@ -100,37 +136,59 @@ def compare(child, case, opts, repeats):
         print("!", file=child.stdin, flush=True)
         line = child.stdout.readline()
         data = np.fromstring(line, dtype=float, sep=" ")
-        if len(data) != len(q) + 7:
+        if len(data) != len(q) + 7 + (2 * len(b) if known is None else 0):
             raise RuntimeError(f"Missing result on {label}: {line}")
         return data
 
+    def reference():
+        try:
+            return cb.DefaultSolver(*rust_data).solve()
+        except BaseException as exc:
+            # PyO3's PanicException inherits directly from BaseException.
+            # Only classify the observed 0.11.1 generalized power assertion.
+            if (type(exc).__module__ != "pyo3_runtime" or
+                    type(exc).__name__ != "PanicException" or
+                    str(exc) != "assertion failed: ζ > T::zero()" or
+                    not any(spec.startswith("g ") for spec in specs)):
+                raise
+            print(f"Rust reference panic on {label}: {exc}", file=sys.stderr)
+            return None
+
+    panic = False
     for i in range(runs):
         if i % 2 == 0:
             c = cpp()
-            r = cb.DefaultSolver(*rust_data).solve()
+            r = reference()
         else:
-            r = cb.DefaultSolver(*rust_data).solve()
+            r = reference()
             c = cpp()
+        panic |= r is None
         if not (np.isfinite(c).all() and c[0] == 1 and max(c[3], c[4]) <= 1e-8):
             raise RuntimeError(f"Native convergence failure on {label}: {c[:7]}")
         if i:
             cpp_time.append(c[6])
-            rust_time.append(r.solve_time)
-    scaled = abs(c[1] - r.obj_val) / max(1., abs(r.obj_val))
-    xdiff = np.linalg.norm(c[7:] - r.x) / max(1., np.linalg.norm(r.x))
+            if r is not None:
+                rust_time.append(r.solve_time)
+    scaled = xdiff = checked_gap = None
+    if not panic:
+        scaled = abs(c[1] - r.obj_val) / max(1., abs(r.obj_val))
+        xdiff = np.linalg.norm(c[7:7+len(q)] - r.x) / max(1., np.linalg.norm(r.x))
     cpp_ok = c[0] == 1 and max(c[3], c[4]) <= 1e-8
     if known is not None:
         cpp_ok &= abs(c[1] - known) < 1e-6 * max(1., abs(known))
-    paired = (cpp_ok and r.status == cb.SolverStatus.Solved and
+    else:
+        checked_gap = check_generated(case, c)
+    paired = (cpp_ok and not panic and r.status == cb.SolverStatus.Solved and
               max(r.r_prim, r.r_dual) <= 1e-8 and scaled <= 1e-6)
     return dict(name=label, expected=known, cpp_ok=int(cpp_ok), strict_match=int(paired),
-                cpp_status=int(c[0]), rust_status=str(r.status),
-                cpp_cost=c[1], rust_cost=r.obj_val, scaled_cost_difference=scaled,
+                cpp_status=int(c[0]), rust_status="ReferencePanic" if panic else str(r.status),
+                cpp_cost=c[1], rust_cost=None if panic else r.obj_val, scaled_cost_difference=scaled,
                 relative_x_distance=xdiff, cpp_primal=c[3], cpp_dual=c[4],
-                rust_primal=r.r_prim, rust_dual=r.r_dual,
-                cpp_iters=int(c[5]), rust_iters=r.iterations,
+                checked_gap=checked_gap, rust_primal=None if panic else r.r_prim,
+                rust_dual=None if panic else r.r_dual,
+                cpp_iters=int(c[5]), rust_iters=None if panic else r.iterations,
                 cpp_seconds=median(cpp_time) if cpp_time else None,
-                rust_seconds=median(rust_time) if rust_time else None,
+                rust_seconds=median(rust_time) if rust_time and not panic else None,
                 timing_ratio=median(cpp_time)/median(rust_time) if paired and cpp_time else None)
 
 
@@ -168,6 +226,9 @@ def main():
             summary += f", median C++/Rust {median(timings):.3f}"
         print(name, summary)
     print("Total", len(results), "problems")
+    print("Rust status counts", dict(Counter(r["rust_status"] for r in results)))
+    print("Maximum independent scaled gap",
+          max(r["checked_gap"] for r in results if r["checked_gap"] is not None))
     if any(r["rust_status"] == "Solved" and not r["strict_match"] for r in results):
         raise SystemExit("Jointly solved cases failed the numerical comparison")
     if any(not r["cpp_ok"] for r in results):

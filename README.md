@@ -112,6 +112,9 @@ numerical error, the iterate has no optimality guarantee.
 - Change tolerances, iteration and time limits using `DefaultSettings<>` or
   `DefaultSettingsBuilder<>::default_settings().max_iter(50).build()`.
   Call `update_settings` to change settings on a solver.
+- Each solver keeps the value of `get_infinity()` from construction for
+  presolve and data updates. Use `set_infinity(value)` or
+  `default_infinity()` to change the threshold for future solvers.
 - Register a predicate with `set_termination_callback`. It receives a
   `const DefaultInfo<>&` each iteration. Returning true stops the solve with
   `CallbackTerminated`. The two-argument callback and userdata API also works.

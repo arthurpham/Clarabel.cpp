@@ -126,3 +126,12 @@ the known objective and measures setup plus solve time with a warmup and
 seven repetitions. The CSV records all status differences. When Rust
 reports Solved, each pair must match the QP cost and residual thresholds.
 The timing summaries only use strict matches.
+
+For all 240 generated problems the script independently checks both
+cone vectors and recomputes primal and dual residuals from the input.
+It also computes a dual bound by minimizing the Lagrangian with a dense
+solve, and checks the scaled objective gap against 1e-6. The Rust 0.11.1
+generalized-power solver can panic on a positive-margin assertion. The
+script records this specific failure as `ReferencePanic` and prints the
+problem name. That row cannot count as a strict match or enter timing
+ratios. All native checks still apply, and other exceptions fail the job.

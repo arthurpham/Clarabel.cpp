@@ -23,6 +23,42 @@ template <class F> void rejected(F attempt) {
   throw std::runtime_error("expected invalid API request to be rejected");
 }
 
+void infinitySnapshot() {
+  M P(1, 1), A(1, 1), B(2, 1);
+  P.setIdentity();
+  A.setIdentity();
+  B.insert(0, 0) = 1;
+  B.insert(1, 0) = 1;
+  const V q = V::Constant(1, -50);
+  const double inf = std::numeric_limits<double>::infinity();
+  DefaultSolver<> reduced(P, q, B, Eigen::Vector2d(inf, 40),
+                          {NonnegativeConeT<>(2)});
+  DefaultSolver<> updated(P, q, A, V::Ones(1), {NonnegativeConeT<>(1)});
+  set_infinity(10);
+  DefaultSolver<> unboundedRow(P, q, A, V::Constant(1, inf),
+                               {NonnegativeConeT<>(1)});
+  auto expect = [](DefaultSolver<> &solver, double expected) {
+    solver.solve();
+    check(solver.info().status == Status::Solved &&
+              std::abs(solver.solution().x[0] - expected) < 1e-5,
+          "solver infinity bound changed");
+  };
+  // The reduced subproblem must retain the original finite upper bound.
+  expect(reduced, 40);
+  updated.update_b(V::Constant(1, 40));
+  expect(updated, 40);
+  uintptr_t index = 0;
+  const double limit = 30;
+  updated.update_b(&index, &limit, 1);
+  expect(updated, 30);
+  expect(unboundedRow, 50);
+  default_infinity();
+  expect(unboundedRow, 50);
+  check(!unboundedRow.is_data_update_allowed() &&
+            unboundedRow.solution().s[0] == 10,
+        "presolve map uses original infinity bound");
+}
+
 void controls() {
   M P(1, 1), A(1, 1);
   P.setIdentity();
@@ -243,6 +279,7 @@ void updates() {
 } // namespace
 
 int main() {
+  infinitySnapshot();
   controls();
   residuals();
   updates();

@@ -79,10 +79,14 @@ int main(int argc, char **argv) {
       double elapsed =
           std::chrono::duration<double>(Clock::now() - start).count();
       std::cout << int(r.status) << " " << r.obj_val << " ";
-      if (timing)
+      if (timing) {
         std::cout << r.obj_val_dual << " " << r.r_prim << " " << r.r_dual << " "
                   << r.iterations << " " << elapsed << " " << r.x.transpose();
-      else
+        // Single runs are untimed stress tests. Return both cone vectors
+        // for independent KKT checks, including when the reference fails.
+        if (runs == 1)
+          std::cout << " " << r.z.transpose() << " " << r.s.transpose();
+      } else
         std::cout << r.r_prim << " " << r.r_dual << " " << r.obj_val_dual << " "
                   << r.x.transpose() << " " << r.z.transpose() << " "
                   << r.s.transpose();

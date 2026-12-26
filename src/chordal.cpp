@@ -221,7 +221,7 @@ template <> bool DefaultSolver<double>::solve_chordal() {
     return std::chrono::duration<double>(Clock::now() - start).count();
   };
   opt.time_limit = std::max(0., opt.time_limit - elapsed());
-  DefaultSolver<> sub(H, cost, B, rhs, cones, opt);
+  DefaultSolver<> sub(H, cost, B, rhs, cones, opt, infinity_limit);
   if (termination_callback)
     sub.termination_callback = std::ref(termination_callback);
   sub.output = output;

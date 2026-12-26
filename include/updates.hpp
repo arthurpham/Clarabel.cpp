@@ -19,15 +19,14 @@ public:
     if (count && !index)
       throw std::invalid_argument("missing update indices");
   }
-  void apply(bool allowed, T *target, uintptr_t size, bool rhs = false) const {
+  void apply(bool allowed, T *target, uintptr_t size,
+             T bound = std::numeric_limits<T>::infinity()) const {
     if (!allowed)
       throw std::logic_error("problem structure changed during preprocessing");
     if (!count)
       return;
     if (!values || (!index && size != count))
       throw std::invalid_argument("incorrect number of values");
-    const T bound =
-        rhs ? T(get_infinity()) : std::numeric_limits<T>::infinity();
     for (uintptr_t k = 0; k < count; ++k) {
       if (index && index[k] >= size)
         throw std::invalid_argument("update index out of range");
@@ -72,7 +71,7 @@ template <class T> bool DefaultSolver<T>::is_data_update_allowed() const {
     return false;
   if (settings.presolve_enable) {
     const double cutoff =
-        get_infinity() * (1 - 10 * std::numeric_limits<double>::epsilon());
+        infinity_limit * (1 - 10 * std::numeric_limits<double>::epsilon());
     Eigen::Index row = 0;
     for (const auto &cone : cone_specs) {
       if (cone.kind == ConeKind::Nonnegative && cone.dim &&
@@ -171,7 +170,7 @@ template <class T> void DefaultSolver<T>::update_b(Values values) {
 template <class T>
 void DefaultSolver<T>::update_b(const T *values, uintptr_t count) {
   detail::ValueUpdate<T>(values, count)
-      .apply(is_data_update_allowed(), b.data(), b.size(), true);
+      .apply(is_data_update_allowed(), b.data(), b.size(), infinity_limit);
 }
 template <class T>
 void DefaultSolver<T>::update_b(Indices index, Values values) {
@@ -182,7 +181,7 @@ template <class T>
 void DefaultSolver<T>::update_b(const uintptr_t *index, const T *values,
                                 uintptr_t count) {
   detail::ValueUpdate<T>(index, values, count)
-      .apply(is_data_update_allowed(), b.data(), b.size(), true);
+      .apply(is_data_update_allowed(), b.data(), b.size(), infinity_limit);
 }
 
 template <class T>

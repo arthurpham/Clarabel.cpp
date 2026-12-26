@@ -26,8 +26,15 @@ template <>
 DefaultSolver<double>::DefaultSolver(
     const M &p, const V &linear, const M &a, const V &rhs,
     const std::vector<SupportedConeT<double>> &cones, DefaultSettings<> opt)
+    : DefaultSolver(p, linear, a, rhs, cones, std::move(opt), get_infinity()) {}
+
+template <>
+DefaultSolver<double>::DefaultSolver(
+    const M &p, const V &linear, const M &a, const V &rhs,
+    const std::vector<SupportedConeT<double>> &cones, DefaultSettings<> opt,
+    double bound)
     : A(a), q(linear), b(rhs), x(V::Zero(q.size())), z(V::Zero(b.size())), s(z),
-      settings(opt), cone_specs(cones) {
+      settings(opt), infinity_limit(bound), cone_specs(cones) {
   if (!q.size() || p.cols() != q.size() || p.rows() != q.size() ||
       A.cols() != q.size() || A.rows() != b.size())
     throw std::invalid_argument("QP dimensions");
@@ -53,7 +60,6 @@ DefaultSolver<double>::DefaultSolver(
     A.prune(0.);
     dropped_zeros = P.nonZeros() != oldP || A.nonZeros() != oldA;
   }
-  const double bound = get_infinity();
   for (double &v : b)
     v = std::min(v, bound);
   if (!finite(P) || !finite(A) || !q.allFinite() || !b.allFinite())
@@ -106,7 +112,7 @@ template <> void DefaultSolver<double>::solve() {
   const int n = q.size(), m = b.size();
   // Eliminate only unbounded nonnegative rows. Retain the original data
   // for repeated solves and restore solution vectors in input row order.
-  const double bound = get_infinity();
+  const double bound = infinity_limit;
   const double cutoff =
       bound * (1 - 10 * std::numeric_limits<double>::epsilon());
   if (o.presolve_enable && m && b.maxCoeff() > cutoff) {
@@ -138,7 +144,7 @@ template <> void DefaultSolver<double>::solve() {
       for (int i = 0; i < m; ++i)
         if (index[i] >= 0)
           rhs[index[i]] = b[i];
-      DefaultSolver<> sub(P, q, reduced, rhs, cones, o);
+      DefaultSolver<> sub(P, q, reduced, rhs, cones, o, bound);
       sub.settings.presolve_enable = false;
       sub.settings.time_limit = std::max(0., o.time_limit - elapsed());
       if (termination_callback)
