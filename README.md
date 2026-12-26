@@ -185,6 +185,9 @@ The full 138-problem comparison is available through a manual workflow run.
 Windows and Linux jobs also publish repeated timing measurements against
 single-threaded Rust QDLDL. Both 32-bit and 64-bit C++ programs run as
 separate processes alongside the official 64-bit Python wheel.
+The 32-bit jobs also [compare 54 problems with a 32-bit build of the
+official Rust crate](benchmarks/README.md#comparing-two-32-bit-solvers).
+Only this additional benchmark requires a Rust toolchain.
 
 The [native performance comparison](benchmarks/README.md#comparing-two-native-builds)
 also measures changes against the base of each solver PR on the same
