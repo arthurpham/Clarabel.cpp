@@ -510,7 +510,143 @@ void nearlyDependentEqualities() {
         "nearly dependent equality rows");
 }
 
+void explicitSlacks() {
+  // Each equation has two bounded slacks. Alternate active and
+  // inactive equations, with the bounds on either side in row order.
+  constexpr int groups = 24, n = 3 * groups, m = 3 * groups + 1;
+  M P(n, n), A(m, n);
+  V b = V::Zero(m), q = V::Zero(n);
+  for (int i = 0; i < groups; ++i) {
+    P.insert(i, i) = 1;
+    q[i] = i % 2 ? -2 : 0;
+    b[groups + i] = 1;
+    A.insert(groups + i, i) = 1;
+    A.insert(i, groups + i) = -3;
+    A.insert(groups + i, groups + i) = 2;
+    A.insert(groups + i, 2 * groups + i) = 4;
+    A.insert(2 * groups + i, 2 * groups + i) = -5;
+  }
+  // With another coefficient in the bound row it is not a slack.
+  A.insert(0, 0) = 1;
+  // Retain an equality whose multiplier is negative.
+  A.insert(m - 1, 0) = 1;
+  b[m - 1] = .25;
+  A.makeCompressed();
+  std::vector<SupportedConeT<>> cones{
+      NonnegativeConeT<>(groups), ZeroConeT<>(groups),
+      NonnegativeConeT<>(groups), ZeroConeT<>(1)};
+  DefaultSolver<> solver(P, q, A, b, cones);
+  for (bool enabled : {false, true}) {
+    auto o = solver.get_settings();
+    o.presolve_enable = enabled;
+    solver.update_settings(o);
+    solved(solver);
+    auto r = solver.solution();
+    check((A * r.x + r.s - b).norm() < 1e-7 &&
+              (P * r.x + q + A.transpose() * r.z).norm() < 1e-7 &&
+              r.z[m - 1] < 0 && r.s[m - 1] == 0 &&
+              r.s.segment(groups, groups).isZero(0) && r.s.minCoeff() >= 0 &&
+              r.z.head(groups).minCoeff() >= 0 &&
+              r.z.segment(2 * groups, groups).minCoeff() >= 0,
+          "explicit slack recovery");
+    check(std::abs(r.obj_val - (.03125 - 1.5 * (groups / 2))) < 1e-6,
+          "explicit slack objective");
+    if (enabled)
+      check(solver.info().linsolver.nnzA < size_t(n + m),
+            "explicit slacks should shrink the factorization");
+  }
+}
+
+void weakCurvature() {
+  M P(2, 2), A(4, 2);
+  P.insert(0, 0) = 1e-10;
+  P.insert(1, 1) = 1e-10;
+  A.insert(0, 0) = A.insert(1, 1) = 1;
+  A.insert(2, 0) = A.insert(3, 1) = -1;
+  V b(4), q(2);
+  b << 1, 2, 0, 0;
+  q << -1, 1;
+  DefaultSolver<> solver(P, q, A, b, {NonnegativeConeT<>(4)});
+  solved(solver);
+  auto r = solver.solution();
+  check(std::abs(r.x[0] - 1) + std::abs(r.x[1]) < 1e-7 &&
+            (A * r.x + r.s - b).norm() < 1e-7 &&
+            (P * r.x + q + A.transpose() * r.z).norm() < 1e-7,
+        "weak curvature with a feasible origin");
+}
+
+void signPresolve() {
+  // Dense negative rows follow from the lower bounds. A mixed-sign
+  // row is necessary for the optimum and must survive the reduction.
+  {
+    constexpr int n = 6, m = 100;
+    M P(n, n), A(m, n);
+    P.setIdentity();
+    V q = V::Constant(n, -1), b = V::Zero(m);
+    for (int j = 0; j < n; ++j) {
+      A.insert(j, j) = -2;
+      for (int i = n; i < m; ++i)
+        A.insert(i, j) = i == n && j == 0 ? 1 : -0.1;
+    }
+    DefaultSolver<> solver(P, q, A, b, {NonnegativeConeT<>(m)});
+    solved(solver);
+    auto r = solver.solution();
+    check((A * r.x + r.s - b).norm() < 1e-7 &&
+              (r.x + q + A.transpose() * r.z).norm() < 1e-7 &&
+              r.z[n] > .1 && r.z.tail(m - n - 1).isZero(0) &&
+              r.s.minCoeff() >= 0,
+          "redundant sign constraints");
+  }
+  // Recover multipliers on nonunit lower bounds. The last coordinate
+  // has negative cost and must remain free to move away from zero.
+  {
+    constexpr int n = 80, m = n + 4;
+    M P(n, n), A(m, n);
+    P.setIdentity();
+    V q = V::Constant(n, 2), b = V::Zero(m);
+    q[n - 1] = -3;
+    b.tail(4).setOnes();
+    for (int j = 0; j < n; ++j) {
+      A.insert(j, j) = -2;
+      for (int i = n; i < m; ++i)
+        A.insert(i, j) = 1;
+    }
+    DefaultSolver<> solver(P, q, A, b, {NonnegativeConeT<>(m)});
+    solved(solver);
+    auto r = solver.solution();
+    check(r.x.head(n - 1).isZero(0) && std::abs(r.x[n - 1] - 1) < 1e-7 &&
+              (r.x + q + A.transpose() * r.z).norm() < 1e-7 &&
+              r.z.minCoeff() >= 0,
+          "monotone variables and restored multipliers");
+  }
+}
+
+void explicitResiduals() {
+  // The repeated design rows fit their mean. The two residuals for
+  // each fitted coordinate have opposite signs and magnitude one.
+  constexpr int p = 24, m = 2 * p, n = p + m;
+  M P(n, n), A(m, n);
+  V b(m);
+  for (int i = 0; i < m; ++i) {
+    P.insert(p + i, p + i) = 1;
+    A.insert(i, i % p) = 1;
+    A.insert(i, p + i) = 1;
+    b[i] = i % p + (i < p ? -1 : 1);
+  }
+  DefaultSolver<> solver(P, V::Zero(n), A, b, {ZeroConeT<>(m)});
+  solved(solver);
+  auto r = solver.solution();
+  check(std::abs(r.obj_val - p) < 1e-10 &&
+            (A * r.x - b).norm() < 1e-10 &&
+            (P * r.x + A.transpose() * r.z).norm() < 1e-10,
+        "least-squares residuals and multipliers");
+}
+
 int main() {
+  explicitResiduals();
+  signPresolve();
+  explicitSlacks();
+  weakCurvature();
   impliedUpperBounds();
   largeEqualitySolutions();
   contradictoryEqualities();
