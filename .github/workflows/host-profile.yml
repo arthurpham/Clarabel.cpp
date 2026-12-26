@@ -1,4 +1,4 @@
-name: Compare Win32 sparse panel access across runner models
+name: Compare MSVC Win32 and Rust across runner models
 on:
   push:
     branches: [perf/win32-host-profiles]
@@ -24,21 +24,34 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Prepare identical inputs and compile the candidates
+      - uses: actions/checkout@v4
+        with:
+          ref: 3dd7134e743e07b43954fd88dcc6c56fbf70a520
+          path: candidate-src
+          persist-credentials: false
+      - name: Build unmodified Win32 Rust reference
+        shell: bash
+        run: |
+          mkdir -p bin
+          target=i686-pc-windows-msvc
+          rustup target add "$target"
+          cargo build --manifest-path benchmarks/rust32/Cargo.toml --target-dir build-rust --release --target "$target"
+          cp "build-rust/$target/release/clarabel-reference32.exe" bin/official.exe
+      - name: Prepare identical inputs and compile both C++ versions
         shell: bash
         env:
           OPENBLAS_NUM_THREADS: 1
         run: |
           python -m pip install cmeel-eigen==3.4.1 clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
-          mkdir -p bin
           python benchmarks/pack_probes.py
-          python benchmarks/variants.py
           prefix=$(python -c 'import sysconfig, pathlib; print((pathlib.Path(sysconfig.get_path("purelib")) / "cmeel.prefix").as_posix())')
-          cmake -S . -B build -A Win32 -DCMAKE_PREFIX_PATH="$prefix" -DCLARABEL_EXPECTED_BITS=32 -DCLARABEL_REFERENCE_TESTS=ON
-          cmake --build build --config Release --parallel 3 --target variants
-          cp build/Release/benchmark_driver.exe bin/plain.exe
-          cp build/Release/*.exe bin/
-          cp benchmarks/{run_probes,cpp_probe,variants}.py bin/
+          for src in . candidate-src; do
+            cmake -S "$src" -B "$src/build" -A Win32 -DCMAKE_PREFIX_PATH="$prefix" -DCLARABEL_EXPECTED_BITS=32 -DCLARABEL_REFERENCE_TESTS=ON
+            cmake --build "$src/build" --config Release --parallel 3 --target benchmark_driver
+          done
+          cp build/Release/benchmark_driver.exe bin/base.exe
+          cp candidate-src/build/Release/benchmark_driver.exe bin/candidate.exe
+          cp benchmarks/{run_three,run_probes,cpp_probe}.py bin/
       - uses: actions/upload-artifact@v4
         with:
           name: probes
@@ -56,7 +69,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: probes
-      - name: Time the candidates
+      - name: Validate and time all three solvers
         run: |
           (Get-CimInstance Win32_Processor).Name
-          python variants.py measure
+          python run_three.py
