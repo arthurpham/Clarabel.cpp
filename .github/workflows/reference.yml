@@ -94,6 +94,10 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then
             python benchmarks/conic.py build-clang/Release/reference_driver.exe --output conic-clang.csv
           fi
+      - name: Identify the Win32 processor
+        if: runner.os == 'Windows' && matrix.bits == 32
+        shell: pwsh
+        run: Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores
       - name: Compare against 32-bit Rust QDLDL
         if: matrix.bits == 32
         run: |

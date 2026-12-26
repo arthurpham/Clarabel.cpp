@@ -20,6 +20,25 @@ void checkRetryScale() {
     throw std::runtime_error("cone retry contaminated an independent pivot");
 }
 
+// The residual gather visits at least one entry per column. Include an
+// empty equality row, whose only structural entry is its zero diagonal.
+void checkDiagonalColumns() {
+  M P(3, 3), A(2, 3);
+  P.setIdentity();
+  DefaultSettings<> settings;
+  DefaultInfo<> info;
+  KKT kkt(P, A, settings, info);
+  kkt.factor((V(2) << 0., 4.).finished());
+  V a(5), b(5), u, v;
+  a << 2., 0., -3., 0., 4.;
+  b << 0., 1., 0., 0., -8.;
+  kkt.solvePair(a, u, b, v);
+  a[4] = -1.;
+  b[4] = 2.;
+  if (!u.isApprox(a, 1e-13) || !v.isApprox(b, 1e-13))
+    throw std::runtime_error("diagonal-only refinement failed");
+}
+
 // Exercise column prefixes on both sides of the SIMD threshold, with
 // odd tails and gaps in the sparse case. Use the unrefined direction so
 // that iterative refinement cannot mask an incorrect factor update.
@@ -102,6 +121,7 @@ void checkPair(int n, unsigned refinements, bool expanded) {
 int main() {
   checkRetryScale();
   checkFactorColumns();
+  checkDiagonalColumns();
   // Check each lane, misaligned starts, scalar tails and empty input.
   const double largest = std::numeric_limits<double>::max();
   const double inf = std::numeric_limits<double>::infinity();

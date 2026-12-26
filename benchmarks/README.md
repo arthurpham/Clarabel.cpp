@@ -214,6 +214,25 @@ time. A value below one indicates improvement. Short solves and shared
 hardware can make differences of a few percent noisy. The separate
 **Compare with official Clarabel** workflow measures C++ against Rust.
 
+For Win32 MSVC, the paired job also runs both C++ versions and the
+official 32-bit Rust adapter on the same host. The three drivers solve
+the ten public QPs in all six execution orders. After one warmup cycle,
+the script records five cycles (30 observations per solver per QP) in
+`qp32.csv`. Every solve must return Solved with both residuals at most
+1e-8 and satisfy the same scaled objective check against Rust. The log
+indicates whether the two C++ versions returned exactly the same status,
+cost, residuals and iteration count across all recorded trials.
+
+To repeat on just the two QPs with especially short factor columns,
+build the Rust adapter as below and run the following from the source root.
+
+```sh
+python benchmarks/compare_qp32.py ../baseline/build/Release/benchmark_driver.exe \
+  build/Release/benchmark_driver.exe \
+  build-rust/i686-pc-windows-msvc/release/clarabel-reference32.exe \
+  ../maros-data/data --cases QRECIPE QSC205
+```
+
 ## Comparing two 32-bit solvers
 
 The 32-bit Linux and Windows jobs also build the official Clarabel 0.11.1
