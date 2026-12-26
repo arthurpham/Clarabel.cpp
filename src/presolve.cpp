@@ -804,8 +804,9 @@ template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
   const bool translated = equalities >= minimum &&
                           equalities - candidates >= n / 16 &&
                           (upper < minimum || lower < minimum);
-  const bool slopes = n >= 64 && equalities == 0 && upper >= minimum &&
-                      zero >= minimum && A.nonZeros() / m <= 3;
+  const bool slopes = !monotone && n >= 64 && equalities == 0 &&
+                      upper >= minimum && zero >= minimum &&
+                      A.nonZeros() / m <= 3;
   const bool linked =
       monotone || (n >= 64 && (candidates >= minimum || translated));
   if (!(upper + lower) || (!linked && !slopes && !(signs && m / 2 > n) &&
@@ -833,7 +834,8 @@ template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
       return false;
     // At most two entries in each row of T, so the Hessian product
     // can have up to four entries per original nonzero.
-    if (n >= 64 && positive >= minimum &&
+    // On small boxes the extra sparse products exceed the saving.
+    if (n >= 128 && positive >= minimum &&
         P.nonZeros() <= std::numeric_limits<int>::max() / 4 &&
         A.nonZeros() <= std::numeric_limits<int>::max() / 2)
       box = projection.affineBox(reducedRows, b, inequality, drop);
@@ -888,7 +890,7 @@ template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
                       infinity_limit);
   // Leave margin for the objective offset and for reconstruction of
   // omitted bounds. Still validate the result in original coordinates.
-  if (shifted.size())
+  if (shifted.size() && !monotone)
     sub.settings.tol_gap_rel /= 16;
   if (slopes) {
     // Implications can span an entire chain of slope differences.

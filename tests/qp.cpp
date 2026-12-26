@@ -452,7 +452,7 @@ void slopeBounds() {
 // Eliminate the third member of each independent box-constrained triple.
 // The solution is interior with one multiplier of 1/2 per equality.
 void affineBox() {
-  constexpr int groups = 24, n = 3 * groups, m = groups + 2 * n;
+  constexpr int groups = 48, n = 3 * groups, m = groups + 2 * n;
   M P(n, n), A(m, n);
   P.setIdentity();
   V b = V::Zero(m), q(n);
