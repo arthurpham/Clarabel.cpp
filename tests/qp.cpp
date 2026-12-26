@@ -52,6 +52,41 @@ void small() {
   }
   check(rejected, "invalid cones");
 }
+// A loose bound is six orders of magnitude larger than the curvature.
+// The optimizer and both active multipliers are known in original units.
+void largeBoundUnits() {
+  M P(3, 3), A(4, 3);
+  P.insert(0, 0) = 1;
+  A.insert(0, 0) = 1;
+  A.insert(0, 1) = -1;
+  A.insert(1, 1) = 1;
+  A.insert(2, 1) = -1;
+  A.insert(3, 2) = 1;
+  V q(3), b(4);
+  q << 0, -1, -1;
+  b << 0, 1e6, 0, 2;
+  DefaultSolver<> solver(P, q, A, b, {ZeroConeT<>(1), NonnegativeConeT<>(3)});
+  solved(solver);
+  auto r = solver.solution();
+  check(r.x.isApprox((V(3) << 1, 1, 2).finished(), 1e-7) &&
+            r.z.isApprox((V(4) << -1, 0, 0, 1).finished(), 1e-7) &&
+            std::abs(r.s[1] - (1e6 - 1)) < 1e-6 &&
+            std::abs(r.obj_val + 2.5) < 1e-7,
+        "primal, dual and slack units for large bounds");
+
+  // A dominant linear term and a nonzero equality require a different
+  // objective scaling. In particular the active bound must stay tight.
+  b << 1, 1000, 0, 2;
+  q << 0, -2, -1000;
+  DefaultSolver<> weak(P, q, A, b, {ZeroConeT<>(1), NonnegativeConeT<>(3)});
+  solved(weak);
+  r = weak.solution();
+  check((A * r.x + r.s - b).lpNorm<Eigen::Infinity>() < 1e-6 &&
+            (P * r.x + q + A.transpose() * r.z).norm() < 1e-5 &&
+            r.x[2] <= 2 + 1e-8 && std::abs(r.obj_val + 2000) < 2e-5,
+        "weak curvature with large linear cost");
+}
+
 void certificates() {
   M P(1, 1), A(2, 1);
   A.insert(0, 0) = 1;
@@ -382,6 +417,91 @@ void unpenalizedDirection() {
         "iteration budget");
 }
 
+// Convexity makes the rightmost slope an upper bound and the leftmost
+// a lower bound. Fit a line steeper than allowed in either direction.
+void slopeBounds() {
+  constexpr int n = 64, m = 3 * n - 4;
+  M P(n, n), A(m, n);
+  P.setIdentity();
+  V b = V::Zero(m);
+  b.head(2 * n - 2).setOnes();
+  for (int j = 0; j < n - 1; ++j) {
+    A.insert(j, j) = -1;
+    A.insert(j, j + 1) = 1;
+    A.insert(n - 1 + j, j) = 1;
+    A.insert(n - 1 + j, j + 1) = -1;
+    if (j < n - 2) {
+      A.insert(2 * n - 2 + j, j) = -1;
+      A.insert(2 * n - 2 + j, j + 1) = 2;
+      A.insert(2 * n - 2 + j, j + 2) = -1;
+    }
+  }
+  for (double sign : {-1., 1.}) {
+    const V expected = sign * V::LinSpaced(n, -.5 * (n - 1), .5 * (n - 1));
+    DefaultSolver<> solver(P, -2 * expected, A, b, {NonnegativeConeT<>(m)});
+    solved(solver);
+    const auto r = solver.solution();
+    check((r.x - expected).lpNorm<Eigen::Infinity>() < 1e-5 &&
+              r.z.head(n - 2).isZero(0) && r.z.segment(n, n - 2).isZero(0) &&
+              (A * r.x + r.s - b).norm() < 1e-6 &&
+              (r.x - 2 * expected + A.transpose() * r.z).norm() < 1e-6,
+          "bounds implied by monotone first differences");
+  }
+}
+
+// Eliminate the third member of each independent box-constrained triple.
+// The solution is interior with one multiplier of 1/2 per equality.
+void affineBox() {
+  constexpr int groups = 24, n = 3 * groups, m = groups + 2 * n;
+  M P(n, n), A(m, n);
+  P.setIdentity();
+  V b = V::Zero(m), q(n);
+  b.head(groups).setConstant(6.);
+  b.segment(groups, n).setConstant(8.);
+  for (int j = 0; j < n; ++j) {
+    const double a = 1. + (j % 3);
+    A.insert(j / 3, j) = a;
+    A.insert(groups + j, j) = 1;
+    A.insert(groups + n + j, j) = -1;
+    q[j] = -1. - .5 * a;
+  }
+  DefaultSolver<> solver(P, q, A, b,
+                         {ZeroConeT<>(groups), NonnegativeConeT<>(2 * n)});
+  solved(solver);
+  const auto r = solver.solution();
+  check(solver.info().linsolver.nnzA < 4 * n &&
+            (r.x.array() - 1.).abs().maxCoeff() < 1e-6 &&
+            (r.z.head(groups).array() - .5).abs().maxCoeff() < 1e-6 &&
+            (A * r.x + r.s - b).norm() < 1e-6 &&
+            (r.x + q + A.transpose() * r.z).norm() < 1e-6,
+        "affine box substitution and multiplier recovery");
+}
+
+// Single lower bounds leave some entries at their unconstrained minima
+// and others exactly at zero. The remaining entries have active uppers.
+void independentCoordinates() {
+  constexpr int n = 96, m = n + n / 2;
+  M P(n, n), A(m, n);
+  P.setIdentity();
+  V q(n), b = V::Zero(m);
+  b.tail(n / 2).setConstant(2.);
+  for (int j = 0; j < n; ++j) {
+    A.insert(j, j) = -1;
+    q[j] = j < n / 4 ? -1 : j < n / 2 ? 1 : -3;
+    if (j >= n / 2)
+      A.insert(j + n / 2, j) = 1;
+  }
+  DefaultSolver<> solver(P, q, A, b, {NonnegativeConeT<>(m)});
+  solved(solver);
+  const auto r = solver.solution();
+  check(r.z.head(n / 4).isZero(0) && r.s.segment(n / 4, n / 4).isZero(0) &&
+            (r.x.head(n / 4).array() - 1.).abs().maxCoeff() < 1e-8 &&
+            (r.x.tail(n / 2).array() - 2.).abs().maxCoeff() < 1e-7 &&
+            (A * r.x + r.s - b).norm() < 1e-6 &&
+            (r.x + q + A.transpose() * r.z).norm() < 1e-6,
+        "independent lower bound elimination");
+}
+
 void impliedUpperBounds() {
   // Nonnegative pairs with x + 2y = 4 imply x <= 4, y <= 2.
   // An explicit tighter bound must stay active. In the last pair x
@@ -642,11 +762,85 @@ void explicitResiduals() {
         "least-squares residuals and multipliers");
 }
 
+void affinePresolve() {
+  // Fixed variables and two linked substitutions with nonzero RHS.
+  // Cross terms in P and an active bound on a shifted variable exercise
+  // both the translated linear cost and dual recovery.
+  constexpr int groups = 16, n = 5 * groups, m = 5 * groups;
+  M P(n, n), A(m, n);
+  P.setIdentity();
+  V point(n), z(m);
+  for (int k = 0; k < groups; ++k) {
+    const int j = 5 * k, i = 3 * k, r = 3 * groups + 2 * k;
+    point.segment(j, 5) << 2, 1, 1, 3, .5;
+    z.segment(i, 3) << 2, -3, 1;
+    z.segment(r, 2) << .75, .5;
+    P.insert(j, j + 4) = .25;
+    P.insert(j + 1, j + 2) = .25;
+    A.insert(i, j) = 1;
+    A.insert(i + 1, j + 1) = 1;
+    A.insert(i + 1, j + 2) = 2;
+    A.insert(i + 2, j + 1) = 1;
+    A.insert(i + 2, j + 3) = 1;
+    A.insert(r, j + 3) = 1;
+    A.insert(r + 1, j) = 1;
+    A.insert(r + 1, j + 4) = 1;
+  }
+  const M full = P.selfadjointView<Eigen::Upper>();
+  const V q = -(full * point + A.transpose() * z), b = A * point;
+  DefaultSolver<> solver(P, q, A, b, {ZeroConeT<>(3 * groups),
+                                     NonnegativeConeT<>(2 * groups)});
+  solved(solver);
+  auto r = solver.solution();
+  check((r.x - point).norm() < 1e-6 && (A * r.x + r.s - b).norm() < 1e-7 &&
+            (full * r.x + q + A.transpose() * r.z).norm() < 1e-7 &&
+            r.z.tail(2 * groups).minCoeff() >= 0 &&
+            solver.info().linsolver.nnzA < size_t(n + m),
+        "affine variable recovery");
+}
+
+void singletonFallback() {
+  // Nine fixed variables are below the usual threshold for linked
+  // substitutions. Other equalities have three independent entries.
+  constexpr int n = 96, m = 16;
+  M P(n, n), A(m, n);
+  P.setIdentity();
+  V x = V::Zero(n), z = V::Zero(m);
+  for (int j = 0; j < 9; ++j) {
+    A.insert(j, j) = 2;
+    z[j] = j - 4;
+  }
+  for (int i = 9; i < 12; ++i) {
+    const int first = 9 + 3 * (i - 9);
+    x.segment(first, 3) << 1, 1, -2;
+    for (int j = first; j < first + 3; ++j)
+      A.insert(i, j) = 1;
+  }
+  for (int i = 12; i < m; ++i) {
+    A.insert(i, i + 6) = 1;
+    z[i] = 1;
+  }
+  V q = -(x + A.transpose() * z);
+  DefaultSolver<> solver(P, q, A, V::Zero(m),
+                         {ZeroConeT<>(12), NonnegativeConeT<>(4)});
+  solved(solver);
+  auto r = solver.solution();
+  check((r.x - x).norm() < 1e-6 && (A * r.x + r.s).norm() < 1e-7 &&
+            (r.x + q + A.transpose() * r.z).norm() < 1e-7 &&
+            solver.info().linsolver.nnzA < size_t(n + m),
+        "singleton fallback and dual recovery");
+}
+
 int main() {
+  singletonFallback();
+  affinePresolve();
   explicitResiduals();
   signPresolve();
   explicitSlacks();
   weakCurvature();
+  slopeBounds();
+  affineBox();
+  independentCoordinates();
   impliedUpperBounds();
   largeEqualitySolutions();
   contradictoryEqualities();
@@ -660,6 +854,7 @@ int main() {
   apiChecks();
   scalingSweep();
   small();
+  largeBoundUnits();
   certificates();
   synthetic();
 }
