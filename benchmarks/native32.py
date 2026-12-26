@@ -59,9 +59,9 @@ def compare(args, rust, cpp):
         p, q, a, b, e = problem
         cones = [{"ZeroConeT": e}, {"NonnegativeConeT": b.size - e}]
         solve = prepare(rust, p, q, a, b, cones)
-        c, r, ci, ri = timing.compare(args.qp.resolve(), problem, 120., 7, solve)
+        c, r, ci, ri = timing.compare(args.qp.resolve(), problem, 120., 24, solve)
         yield "qp", label, c, r, ci, ri
-    for case, repeats in conic.problems(7):
+    for case, repeats in conic.problems(24):
         label, cones, p, q, a, b, _ = case
         # BLAS-free subset with strict convergence on the reference suite.
         if not repeats or not all(spec[0] in ("e", "p", "s") for spec, _ in cones):

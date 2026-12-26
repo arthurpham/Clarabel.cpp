@@ -27,7 +27,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             verbose: false,
             max_threads: 1,
             direct_solve_method: "qdldl".into(),
-            time_limit: 120.,
+            time_limit: 360.,
             ..DefaultSettings::default()
         };
         let start = Instant::now();
