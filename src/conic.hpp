@@ -31,6 +31,7 @@ struct ConeSystem {
   std::vector<KKTBlock> pattern;
   std::vector<Eigen::MatrixXd> values;
   bool asymmetric = false, dual = false, onlyExponential = true;
+  bool onlyPower = true;
   void setup(const std::vector<SupportedConeT<>> &, M &A, V &b, V &e, V &h,
              int &degree);
   void initialize(V &s, V &z) const;
@@ -39,6 +40,6 @@ struct ConeSystem {
                Eigen::Ref<const V> dz, double weight, double target) const;
   double limit(Eigen::Ref<const V> s, Eigen::Ref<const V> z,
                Eigen::Ref<const V> ds, Eigen::Ref<const V> dz, double step,
-               double backtrack) const;
+               double backtrack, bool refine = false) const;
 };
 } // namespace clarabel::detail

@@ -143,6 +143,83 @@ void exponentialEnvelopes() {
   }
 }
 
+// Dyadic entries keep the fixtures identical across standard libraries.
+double denseEntry(uint32_t &state) {
+  state = 1664525u * state + 1013904223u;
+  return .25 * (int(state >> 28) - 7.5);
+}
+
+// The first coordinates of two power cones require opposite linear
+// forms to be at most -1. Check the original normalized separating ray.
+void conflictingPowerHeads() {
+  constexpr int n = 4, count = 8, m = 3 * count;
+  uint32_t state = 943 * 97 + 19;
+  D A(m, n);
+  for (int i = 0; i < m; ++i)
+    for (int j = 0; j < n; ++j)
+      A(i, j) = denseEntry(state);
+  V q(n);
+  for (int j = 0; j < n; ++j)
+    q[j] = denseEntry(state);
+  A.row(3) = -A.row(0);
+  V b = A * V::LinSpaced(n, .25, 1.);
+  Cones cones;
+  for (int i = 0; i < count; ++i) {
+    b.segment<2>(3 * i).array() += 1.;
+    cones.emplace_back(PowerConeT<>(.25 * (1 + i % 3)));
+  }
+  b[0] = b[3] = -1.;
+  check("conflicting power heads", D::Identity(n, n) + D::Constant(n, n, .125),
+        q, A, b, cones, Status::PrimalInfeasible);
+}
+
+// Simultaneously active smooth faces. The constructed slacks and
+// multipliers lie on complementary rays. Choosing b and q from these
+// vectors makes the prescribed x optimal, with nonunique multipliers.
+void activeFaces() {
+  constexpr int n = 4, count = 16, m = 3 * count;
+  for (bool power : {true, false}) {
+    uint32_t state = (power ? 59 : 41) * 97 + 19;
+    D A(m, n);
+    for (int i = 0; i < m; ++i)
+      for (int j = 0; j < n; ++j)
+        A(i, j) = denseEntry(state);
+    V x(n), s(m), z(m);
+    x << .25, .5, .75, 1.;
+    Cones cones;
+    for (int i = 0; i < count; ++i) {
+      const double u = 1 + .25 * (i % 5);
+      if (power) {
+        const double a = .25 * (1 + i % 3), sign = i % 2 ? 1. : -1.;
+        s.segment<3>(3 * i) << u, u, sign * u;
+        z.segment<3>(3 * i) << a, 1 - a, -sign;
+        cones.emplace_back(PowerConeT<>(a));
+      } else {
+        s.segment<3>(3 * i) << 0., u, u;
+        z.segment<3>(3 * i) << -1., -1., 1.;
+        cones.emplace_back(ExponentialConeT<>());
+      }
+      // Rescale each complementary pair without changing stationarity.
+      const double scale = std::ldexp(1., power ? i % 7 - 3 : i % 11 - 5);
+      A.middleRows(3 * i, 3) *= scale;
+      s.segment<3>(3 * i) *= scale;
+      z.segment<3>(3 * i) /= scale;
+    }
+    D P = D::Identity(n, n) + D::Constant(n, n, .125);
+    for (int j = 0; j < n; ++j) {
+      const double scale = std::ldexp(1., 4 * j - 6);
+      A.col(j) *= scale;
+      P.col(j) *= scale;
+      P.row(j) *= scale;
+      x[j] /= scale;
+    }
+    const V q = -P * x - A.transpose() * z, b = A * x + s;
+    const V result = check("simultaneously active cones", P, q, A, b, cones,
+                           Status::Solved, x.dot(.5 * P * x + q));
+    if ((result - x).norm() > 1e-6)
+      ++failures;
+  }
+}
 // u + log(1+u) = p is well conditioned even when 1+p rounds to 1.
 void exponentialScaling() {
   auto checkOmega = [](double p) {
@@ -252,6 +329,41 @@ void exponentialLimits() {
     std::cerr << "Exponential step bound mismatch\n";
   }
 }
+// Strict primal and dual limits interspersed with linear rows. With
+// enough blocks the geometric search should refine its first safe step.
+void refinedLimits() {
+  for (bool power : {true, false}) {
+    Cones specs;
+    for (int k = 0; k < 4; ++k) {
+      specs.emplace_back(ZeroConeT<>(1));
+      if (power)
+        specs.emplace_back(PowerConeT<>(.5));
+      else
+        specs.emplace_back(ExponentialConeT<>());
+    }
+    detail::ConeSystem cones;
+    Eigen::SparseMatrix<double> A(16, 1);
+    V s = V::Zero(16), z = s, ds = s, dz = s, b = s, h = s, e = V::Ones(16);
+    int degree = 1;
+    cones.setup(specs, A, b, e, h, degree);
+    for (int i : {1, 5, 9, 13}) {
+      if (power) {
+        s.segment<3>(i) << 1., 1., 0.;
+        z.segment<3>(i) << .5, .5, 0.;
+      } else {
+        s.segment<3>(i) << 0., 1., 2.;
+        z.segment<3>(i) << -1., 0., 1.;
+      }
+    }
+    ds[power ? 3 : 1] = 2.;
+    dz[power ? 15 : 14] = power ? 4. : -4.;
+    const double a = cones.limit(s, z, ds, dz, .75, .8, true);
+    if (!(a > .247 && a < .25)) {
+      ++failures;
+      std::cerr << "Refined asymmetric step bound mismatch\n";
+    }
+  }
+}
 // The fast arithmetic/harmonic bounds must preserve strict membership
 // on both sides of the boundary, including when the bounds coincide.
 void powerInterior() {
@@ -283,8 +395,11 @@ int main() {
   repeatedBlocks();
   exponentialEnvelopes();
   exponentialScaling();
+  activeFaces();
+  conflictingPowerHeads();
   exponentialCorrection();
   exponentialLimits();
+  refinedLimits();
   powerInterior();
   D I = D::Identity(3, 3), O = D::Zero(3, 3);
   D P(3, 3), A(9, 3);

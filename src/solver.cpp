@@ -119,7 +119,7 @@ void detail::validate_settings(const DefaultSettings<> &opt) {
     throw std::invalid_argument("invalid scaling or kappa/tau tolerance");
 }
 template <>
-void DefaultSolver<double>::solve_ipm(bool, double, const DefaultSettings<> &);
+bool DefaultSolver<double>::solve_ipm(bool, double, const DefaultSettings<> &);
 template <> void DefaultSolver<double>::solve() {
   auto start = std::chrono::steady_clock::now();
   auto elapsed = [&] {
@@ -216,18 +216,39 @@ template <> void DefaultSolver<double>::solve() {
     I.solve_time = elapsed();
     return;
   }
-  solve_ipm(false, elapsed(), o);
-  if (!conic && o.equilibrate_enable && o.equilibrate_max_iter &&
-      (I.status == Status::NumericalError ||
-       I.status == Status::InsufficientProgress ||
-       I.status == Status::AlmostSolved) &&
-      I.iterations < o.max_iter && elapsed() < o.time_limit &&
-      std::find(inequality.begin(), inequality.end(), true) != inequality.end()) {
-    // Count the second initialization as a fresh iterate so callbacks
+  const bool canRestart = solve_ipm(false, elapsed(), o);
+  // If the original-unit retry also stalls while approaching a ray,
+  // allow a final pass with equilibration and geometric backtracking.
+  for (int pass = 0; canRestart && pass < 2 && I.iterations < o.max_iter &&
+                     elapsed() < o.time_limit;
+       ++pass) {
+    const bool ray = I.status == Status::AlmostPrimalInfeasible ||
+                     I.status == Status::AlmostDualInfeasible;
+    if (I.status != Status::NumericalError &&
+        I.status != Status::InsufficientProgress &&
+        I.status != Status::AlmostSolved && !(conic && ray))
+      break;
+    if (pass && (!conic || I.ktratio <= 1))
+      break;
+    const bool conservative = ray || pass;
+    // For overdetermined active faces, first try a few Newton corrections.
+    // Keep callbacks on the ordinary iterates and charge every correction
+    // to the same iteration and time budgets as the restart.
+    if (conic && !conservative && !termination_callback && !o.verbose &&
+        I.ktratio <= 1 && I.res_primal <= o.reduced_tol_feas &&
+        I.res_dual <= o.reduced_tol_feas && o.max_iter - I.iterations >= 3) {
+      if (polish_active(elapsed()) || I.iterations >= o.max_iter ||
+          elapsed() >= o.time_limit) {
+        I.solve_time = elapsed();
+        return;
+      }
+    }
+    // Count each initialization as a fresh iterate so callbacks
     // and both resource limits remain continuous across the restart.
     const auto previous = I;
     V oldX, oldS, oldZ;
-    if (I.status == Status::AlmostSolved) {
+    const bool preserve = I.status == Status::AlmostSolved || ray;
+    if (preserve) {
       oldX = x;
       oldS = s;
       oldZ = z;
@@ -238,17 +259,25 @@ template <> void DefaultSolver<double>::solve() {
     // When the gap stalls with a small but persistent primal residual,
     // nearly dependent equations can cause cancellation in the Newton
     // step. Use the signed retry shift from the first recovery factor.
-    if (previous.iterations >= stallThreshold &&
+    if (!conic && previous.iterations >= stallThreshold &&
         previous.res_primal <= o.tol_feas &&
         previous.res_dual < previous.res_primal &&
         o.static_regularization_enable && o.dynamic_regularization_enable)
       retry.static_regularization_constant =
           std::max(o.static_regularization_constant, KKT::retryShift);
+    // When multiple cone faces are active, even moderate differences
+    // in the equilibration factors can magnify cancellation. Retry in
+    // original units while retaining the same termination tolerances.
+    if (conic && !conservative) {
+      retry.equilibrate_enable = false;
+      // Leave a larger margin from the boundary on the recovery pass.
+      retry.max_step_fraction = std::min(o.max_step_fraction, .95);
+    }
     solve_ipm(true, elapsed(), retry);
-    if (previous.status == Status::AlmostSolved &&
-        (I.status == Status::NumericalError ||
-         I.status == Status::InsufficientProgress ||
-         I.status == Status::MaxIterations)) {
+    if (preserve && (I.status == Status::NumericalError ||
+                     I.status == Status::InsufficientProgress ||
+                     I.status == Status::MaxTime ||
+                     I.status == Status::MaxIterations)) {
       const auto count = I.iterations;
       I = previous;
       I.iterations = count;
@@ -256,12 +285,14 @@ template <> void DefaultSolver<double>::solve() {
       z.swap(oldZ);
       s.swap(oldS);
     }
+    if (conservative)
+      break;
   }
   I.solve_time = elapsed();
 }
 
 template <>
-void DefaultSolver<double>::solve_ipm(bool rowOnly, double alreadyElapsed,
+bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
                                       const DefaultSettings<> &o) {
   const auto start = std::chrono::steady_clock::now();
   auto elapsed = [&] {
@@ -270,7 +301,10 @@ void DefaultSolver<double>::solve_ipm(bool rowOnly, double alreadyElapsed,
                .count();
   };
   auto &I = stats;
+  // An unsuccessful presolve can consume iterations before the first
+  // full solve. Only explicit restarts change the IPM strategy.
   const auto first = I.iterations;
+  const bool rowOnly = restart && !conic;
   const int n = q.size(), m = b.size();
   M H = P, B = A;
   V g = q, f = b;
@@ -283,6 +317,12 @@ void DefaultSolver<double>::solve_ipm(bool rowOnly, double alreadyElapsed,
     cones.setup(cone_specs, B, f, sc.e, h, degree);
   constant << -g, f;
   KKT kkt(H, B, o, I, cones.pattern);
+  const bool denseAsymmetric =
+      kkt.denseTriples() && (cones.onlyPower || cones.onlyExponential);
+  // Only a certificate retry keeps equilibration enabled. Shorter
+  // geometric steps can help when the homogeneous scale tends to zero.
+  const bool refineCorrector =
+      denseAsymmetric && (!restart || !o.equilibrate_enable);
   x.setZero();
   s.setZero();
   z.setZero();
@@ -313,8 +353,8 @@ void DefaultSolver<double>::solve_ipm(bool rowOnly, double alreadyElapsed,
     row += count;
   }
   const bool mixed = !conic && !ranges.empty();
-  const bool canRestart = mixed && !rowOnly && o.equilibrate_enable &&
-                          o.equilibrate_max_iter;
+  const bool canRestart = !restart && (mixed || denseAsymmetric) &&
+                          o.equilibrate_enable && o.equilibrate_max_iter;
   double best = std::numeric_limits<double>::infinity();
   unsigned lastProgress = 0;
   double objectiveScale = 1;
@@ -550,9 +590,12 @@ void DefaultSolver<double>::solve_ipm(bool rowOnly, double alreadyElapsed,
           limit(S, d.s, i, count);
           limit(Z, d.z, i, count);
         }
+        // Preserve the affine step used to determine centering. Refine
+        // only the corrector step that advances the actual iterates.
         if (conic)
           d.alpha =
-              cones.limit(S, Z, d.s, d.z, d.alpha, o.linesearch_backtrack_step);
+              cones.limit(S, Z, d.s, d.z, d.alpha, o.linesearch_backtrack_step,
+                          pred && refineCorrector);
       };
       direction(affine, 0, nullptr);
       I.sigma = std::pow(1 - affine.alpha, 3);
@@ -639,5 +682,6 @@ void DefaultSolver<double>::solve_ipm(bool rowOnly, double alreadyElapsed,
     I.cost_primal = I.cost_dual = NAN;
   }
   I.solve_time = elapsed();
+  return canRestart;
 }
 } // namespace clarabel

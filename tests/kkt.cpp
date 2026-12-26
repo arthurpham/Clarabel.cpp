@@ -96,6 +96,62 @@ void checkPermutedRows() {
   }
 }
 
+// Dense constraints over 3-row cone blocks form a dense trailing Schur
+// complement. Straddle the ordering threshold (N=32), test both SIMD
+// widths and compare to known directions before and after refinement.
+void checkDenseTriples() {
+  using Dense = Eigen::MatrixXd;
+  for (int m : {12, 21, 36})
+    for (int n : {10, 11, 12})
+      for (bool refine : {false, true}) {
+        Dense P = Dense::Constant(n, n, .125);
+        P.diagonal().array() += 2.;
+        Dense A(m, n);
+        for (int j = 0; j < n; ++j)
+          for (int i = 0; i < m; ++i)
+            A(i, j) = ((j + i * (j + 1)) % 11 - 5.5) * .125;
+        std::vector<KKTBlock> pattern;
+        for (int i = 0; i < m; i += 3)
+          pattern.push_back({i, 3});
+        DefaultSettings<> settings;
+        settings.iterative_refinement_enable = refine;
+        settings.static_regularization_enable = refine;
+        settings.static_regularization_constant = 1e-7;
+        DefaultInfo<> info;
+        KKT kkt(P.sparseView(), A.sparseView(), settings, info, pattern);
+        if (!kkt.denseTriples())
+          throw std::runtime_error("dense triple layout not recognized");
+        V expected = V::LinSpaced(n + m, -2., 1.);
+        const auto x = expected.head(n), z = expected.tail(m);
+        for (double scale : {.5, 2.}) {
+          std::vector<Dense> updates;
+          V h(m), rhs(n + m), other(n + m), u, v;
+          rhs << P * x + A.transpose() * z, A * x;
+          other << P * x - A.transpose() * z, A * x;
+          for (int i = 0; i < m; i += 3) {
+            Eigen::Matrix3d block;
+            block << 2., -.5, .25, -.5, 3., -.125, .25, -.125, 1.;
+            block *= scale * (i + 1);
+            h.segment<3>(i) = block.diagonal();
+            rhs.segment<3>(n + i) -= block * z.segment<3>(i);
+            other.segment<3>(n + i) += block * z.segment<3>(i);
+            updates.push_back(block);
+          }
+          kkt.factor(h, updates);
+          kkt.solvePair(rhs, u, other, v);
+          if (!kkt.solve(rhs).isApprox(expected, 1e-12) ||
+              !u.isApprox(expected, 1e-12) || !v.head(n).isApprox(x, 1e-12) ||
+              !v.tail(m).isApprox(-z, 1e-12))
+            throw std::runtime_error("dense triple KKT direction mismatch");
+        }
+        // A single missing entry breaks the contiguous runs.
+        A(0, 0) = 0;
+        KKT sparse(P.sparseView(), A.sparseView(), settings, info, pattern);
+        if (sparse.denseTriples())
+          throw std::runtime_error("sparse matrix entered dense triple path");
+      }
+}
+
 // Exercise column prefixes on both sides of the SIMD threshold, with
 // odd tails and gaps in the sparse case. Use the unrefined direction so
 // that iterative refinement cannot mask an incorrect factor update.
@@ -179,6 +235,7 @@ int main() {
   checkEquilibrationBounds();
   checkRetryScale();
   checkFactorColumns();
+  checkDenseTriples();
   checkDiagonalColumns();
   checkPermutedRows();
   // Check each lane, misaligned starts, scalar tails and empty input.
