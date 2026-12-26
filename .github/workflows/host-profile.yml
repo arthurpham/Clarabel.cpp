@@ -1,4 +1,4 @@
-name: Full 9V74 comparison with MSVC Win32 and native Clarabel.rs
+name: All 318 native Win32 cones on 9V74 with MSVC Win32 and native Clarabel.rs
 on:
   push:
     branches: [perf/win32-full-profile]
@@ -28,17 +28,34 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Compile the official Rust solver for 32-bit Windows
+      - name: Prepare single-thread 32-bit OpenBLAS for the official SDP feature
+        shell: pwsh
         run: |
-          mkdir -p bin/data
+          New-Item -ItemType Directory -Force bin
+          "numpy==1.24.4 --hash=sha256:4979217d7de511a8d57f4b4b5b2b965f707768440c17cb70fbf254c4b225238d" | Out-File -Encoding ascii wheel.txt
+          python -m pip download --only-binary=:all: --platform win32 --python-version 311 --no-deps --require-hashes -r wheel.txt
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python -m zipfile -e numpy-1.24.4-cp311-cp311-win32.whl wheel
+          Copy-Item wheel/numpy/.libs/libopenblas*.dll bin/openblas.dll
+          "LIBRARY openblas.dll","EXPORTS" | Set-Content -Encoding ascii openblas.def
+          foreach ($kind in @("s", "d")) {
+            foreach ($fn in @("syevr","potrf","potrs","gesdd","gesvd","gemm","gemv","symv","syrk","syr2k","gesv")) {
+              "$kind$fn`_" | Add-Content -Encoding ascii openblas.def
+            }
+          }
+          $tool = Get-ChildItem 'C:/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Tools/MSVC/*/bin/Hostx64/x86/lib.exe' | Sort-Object FullName | Select-Object -Last 1
+          & $tool.FullName /def:openblas.def /machine:x86 /out:openblas.lib
+      - name: Compile Clarabel.rs 0.11.1 with PSD support
+        run: |
           target=i686-pc-windows-msvc
           rustup target add "$target"
           manifest=benchmarks/rust32/Cargo.toml
-          cargo tree --manifest-path "$manifest" --target "$target" -p clarabel@0.11.1 --depth 0
-          cargo build --manifest-path "$manifest" --target-dir build-rust --locked --release --target "$target"
-          cp "build-rust/$target/release/clarabel-reference32.exe" bin/official.exe
-      - name: Build MSVC Win32 and prepare numerical comparisons
+          cargo rustc --manifest-path "$manifest" --target-dir build-rust --features clarabel/sdp,clarabel/blas-src,clarabel/lapack-src --release --target "$target" -- -L "native=$(pwd -W)" -l dylib=openblas
+          cp "build-rust/$target/release/clarabel-reference32.exe" bin/sdp.exe
+          bin/sdp.exe < /dev/null
+      - name: Build native drivers
         run: |
+          mkdir -p bin/data
           python -m pip install cmeel-eigen==3.4.1 clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
           prefix=$(python -c 'import sysconfig, pathlib; print((pathlib.Path(sysconfig.get_path("purelib")) / "cmeel.prefix").as_posix())')
           cmake -S . -B build -A Win32 -DCMAKE_PREFIX_PATH="$prefix" -DCLARABEL_EXPECTED_BITS=32 -DCLARABEL_REFERENCE_TESTS=ON
@@ -58,7 +75,6 @@ jobs:
       fail-fast: false
       matrix:
         sample: [1, 2, 3, 4, 5, 6, 7, 8]
-        size: [large, standard]
     timeout-minutes: 55
     steps:
       - name: Identify CPU before installing or running
@@ -77,21 +93,18 @@ jobs:
       - name: Install comparison tools
         if: env.TARGET == 'true'
         run: python -m pip install clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
-      - name: Native Win32 paired benchmarks
-        if: env.TARGET == 'true' && matrix.size == 'standard'
-        run: |
-          python native32.py official.exe benchmark_driver.exe reference_driver.exe data timings.csv --compiler MSVC
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          Get-Content timings.csv
-      - name: Check conic solutions
-        if: always() && env.TARGET == 'true' && matrix.size == 'standard'
-        run: python conic.py reference_driver.exe --repeats 1 --output conic.csv
-      - name: Compare all QPs
+      - name: Compare native Win32 cones
+        if: env.TARGET == 'true'
+        run: python fullcone.py
+      - name: Check independent QP bounds
         if: always() && env.TARGET == 'true'
-        run: python fullqp.py ${{ matrix.size }}
+        run: |
+          python optimality.py benchmark_driver.exe data --output bounds.csv
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Get-Content bounds.csv
       - uses: actions/upload-artifact@v4
         if: always() && env.TARGET == 'true'
         with:
-          name: timings-${{ matrix.size }}-${{ matrix.sample }}
+          name: cones-${{ matrix.sample }}
           path: '*.csv'
           retention-days: 30
