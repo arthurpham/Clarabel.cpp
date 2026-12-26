@@ -222,6 +222,18 @@ template <> void DefaultSolver<double>::solve() {
        I.status == Status::InsufficientProgress ||
        I.status == Status::AlmostSolved) &&
       I.iterations < o.max_iter && elapsed() < o.time_limit) {
+    // For overdetermined active faces, first try a few Newton corrections.
+    // Keep callbacks on the ordinary iterates and charge every correction
+    // to the same iteration and time budgets as the restart.
+    if (conic && !termination_callback && !o.verbose &&
+        I.ktratio <= 1 && I.res_primal <= o.reduced_tol_feas &&
+        I.res_dual <= o.reduced_tol_feas && o.max_iter - I.iterations >= 3) {
+      if (polish_active(elapsed()) || I.iterations >= o.max_iter ||
+          elapsed() >= o.time_limit) {
+        I.solve_time = elapsed();
+        return;
+      }
+    }
     // Count the second initialization as a fresh iterate so callbacks
     // and both resource limits remain continuous across the restart.
     const auto previous = I;

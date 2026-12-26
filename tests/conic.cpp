@@ -149,7 +149,7 @@ void exponentialEnvelopes() {
 void activeFaces() {
   constexpr int n = 4, count = 16, m = 3 * count;
   for (bool power : {true, false}) {
-    uint32_t state = (power ? 3 : 4) * 97 + 19;
+    uint32_t state = (power ? 59 : 41) * 97 + 19;
     D A(m, n);
     for (int i = 0; i < m; ++i)
       for (int j = 0; j < n; ++j) {
@@ -171,8 +171,20 @@ void activeFaces() {
         z.segment<3>(3 * i) << -1., -1., 1.;
         cones.emplace_back(ExponentialConeT<>());
       }
+      // Rescale each complementary pair without changing stationarity.
+      const double scale = std::ldexp(1., power ? i % 7 - 3 : i % 11 - 5);
+      A.middleRows(3 * i, 3) *= scale;
+      s.segment<3>(3 * i) *= scale;
+      z.segment<3>(3 * i) /= scale;
     }
-    const D P = D::Identity(n, n) + D::Constant(n, n, .125);
+    D P = D::Identity(n, n) + D::Constant(n, n, .125);
+    for (int j = 0; j < n; ++j) {
+      const double scale = std::ldexp(1., 4 * j - 6);
+      A.col(j) *= scale;
+      P.col(j) *= scale;
+      P.row(j) *= scale;
+      x[j] /= scale;
+    }
     const V q = -P * x - A.transpose() * z, b = A * x + s;
     const V result = check("simultaneously active cones", P, q, A, b, cones,
                            Status::Solved, x.dot(.5 * P * x + q));
