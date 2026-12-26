@@ -16,7 +16,7 @@ def run(exe, names):
         for name in names:
             prob=maros.load(Path("data")/(name+".mat"))
             repeats=36 if len(prob[1])<260 else 12
-            pairs=list(compare_qp32.compare(rust,(Path('benchmark_driver.exe'),Path(exe+'.exe')),prob,repeats))
+            pairs=list(compare_qp32.compare(rust,(Path('baseline.exe'),Path(exe+'.exe')),prob,repeats))
             times=[median(s[5] for s in solver) for solver in zip(*pairs)]
             o,c,r=times
             emit([name,repeats,*times,*(s[4] for s in pairs[0]),o/r,c/r,c/o,max(a[2] for _,a,_ in pairs),max(a[3] for _,a,_ in pairs),max(abs(a[1]-b[1])/max(1.,abs(b[1])) for _,a,b in pairs),int(all(o[:5]==a[:5] for o,a,_ in pairs))])

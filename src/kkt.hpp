@@ -54,7 +54,7 @@ class KKT {
   std::vector<KKTBlock> pattern;
   std::vector<int> auxSign;
   bool hasDenseBlocks = false;
-  bool retried = false;
+  bool retried = false, cancelledBorder = false;
   bool hasLongColumns = false;
   double diagNorm = 0;
   static int extendedSize(int size, const std::vector<KKTBlock> &blocks) {
@@ -741,6 +741,13 @@ private:
   template <bool GroupColumns>
   bool factorSweep(double reg, bool retry, bool localFloor) {
     const bool limitShift = retry && reg < retryShift;
+    const double primalShift = limitShift && retried && !cancelledBorder
+                                   ? std::sqrt(reg * retryShift)
+                                   : reg;
+    const double equalityShift = limitShift && retried
+        ? (cancelledBorder ? 8 * std::sqrt(std::numeric_limits<double>::epsilon())
+                           : std::sqrt(primalShift * retryShift))
+        : reg;
     next = colPtr;
     work.head(N).setZero();
     // Cache the sparse buffers across the numeric sweep. In particular
@@ -786,10 +793,12 @@ private:
         // Consecutive Newton systems often lose the same pivot sign.
         // On mixed QPs reuse a stronger shift after a failed sweep,
         // keeping the active-inequality cap and the full safety retry.
-        if (limitShift && retried)
-          shift = retryShift;
+        if (sign > 0)
+          shift = primalShift;
+        else if (!d)
+          shift = equalityShift;
         if (limitShift && sign < 0 && d < 0)
-          shift = std::min(shift, -0.01 * d);
+          shift = std::min(reg, -0.01 * d);
         // Near a cone boundary the largest curvature can be many orders
         // above other pivots. Keep the retry shift representable on each
         // diagonal without perturbing every row by the largest scale.
@@ -860,6 +869,12 @@ private:
         throw Failure{};
       }
       if (retry && sign * d <= 0) {
+        // A cancelled final equality pivot can lose O(eps / shift)
+        // after all eliminations. Use the existing recovery floor on
+        // subsequent equality diagonals only.
+        if (limitShift && diagNorm && k == N - 1 && sign < 0 &&
+            a[diagIndex[k]] == 0)
+          cancelledBorder = true;
         if (k >= primalStart)
           return false;
         // A cancelled pivot in an isolated dual triple can be shifted

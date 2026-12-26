@@ -468,7 +468,7 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
           for (int i = 0; i < m; ++i) {
             const double error = ax[i] - b[i];
             if ((inequality[i] ? error - s[i] : std::abs(error)) >
-                tol * std::max(1., std::abs(b[i])))
+                tol + 16 * std::numeric_limits<double>::epsilon() * std::abs(b[i]))
               return false;
           }
         return true;

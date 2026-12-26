@@ -115,18 +115,49 @@ struct Scaling {
     if (rowScale.size())
       e.array() *= rowScale.array();
     if (!inequality.empty() && P.nonZeros() && b.size())
-      balanceRhs(P, q, b, opt, inequality);
+      balanceRhs(P, q, A, b, opt, inequality);
   }
 
 private:
   // Ruiz equilibrates the matrix. Large right-hand sides can still leave
   // a badly scaled initial point for the homogeneous embedding.
-  void balanceRhs(M &P, V &q, V &b, const DefaultSettings<> &opt,
+  void balanceRhs(M &P, V &q, const M &A, V &b, const DefaultSettings<> &opt,
                   const std::vector<bool> &inequality) {
     const double rhs = b.lpNorm<Eigen::Infinity>();
     const double threshold = std::sqrt(opt.equilibrate_max_scaling);
-    if (!(rhs > threshold))
+    if (rhs <= threshold) {
+      // For an underdetermined standard-form QP with positive costs,
+      // spread the RHS scale over the variables per equation. This
+      // starts the embedding closer to the nonnegative boundary.
+      const int n = q.size(), equations = b.size() - n;
+      if (n < 64 || equations <= 0 || equations >= n || !(rhs > 0) ||
+          rhs * equations >= n || !(q.minCoeff() > 0) ||
+          std::count(inequality.begin(), inequality.end(), true) != n)
+        return;
+      std::vector<bool> used(b.size());
+      for (int j = 0; j < n; ++j) {
+        bool bound = false;
+        for (M::InnerIterator a(A, j); a; ++a)
+          if (inequality[a.row()]) {
+            if (bound || used[a.row()] || a.value() >= 0 || b[a.row()] != 0)
+              return;
+            bound = used[a.row()] = true;
+          }
+        if (!bound)
+          return;
+      }
+      const double t = rhs * equations / n;
+      if (std::isnormal(t) && t >= opt.equilibrate_min_scaling / d.minCoeff() &&
+          t >= e.maxCoeff() / opt.equilibrate_max_scaling &&
+          t >= cost / opt.equilibrate_max_scaling) {
+        P *= t;
+        b /= t;
+        d *= t;
+        e /= t;
+        cost /= t;
+      }
       return;
+    }
     bool equations = false, bounds = false, homogeneous = true;
     for (int i = 0; i < b.size(); ++i) {
       if (inequality[i]) {
@@ -144,34 +175,46 @@ private:
       return;
     const double cap = std::min(opt.equilibrate_max_scaling / d.maxCoeff(),
                                 e.minCoeff() / opt.equilibrate_min_scaling);
-    // x = t y, constraint rows divided by t, so A is unchanged. For
-    // homogeneous equations divide the cost by t as well to balance the
-    // Hessian and bounds. If the quadratic term is weak, keep the cost
-    // multiplier and damp the change of units to limit Hessian growth.
-    // If even the scaled RHS admits unit-size errors at the requested
-    // tolerance, retain the original Ruiz scaling.
-    if (homogeneous && rhs > opt.equilibrate_max_scaling) {
-      const double t = std::min({std::sqrt(rhs / peak), cap,
-                                 cost / opt.equilibrate_min_scaling});
-      if (t > 1 && std::isfinite(t) && (rhs / t) * opt.tol_feas <= 1) {
-        P *= t;
-        balanced = true;
-        b /= t;
-        d *= t;
-        e /= t;
-        cost /= t;
+    // x = t y and row scaling by 1/t leave A unchanged. With
+    // homogeneous equations also divide the cost by t to balance
+    // the Hessian against the bounds. For weak curvature damp the
+    // change of units, since the Hessian then grows as t squared.
+    const bool divideCost = homogeneous && rhs > opt.equilibrate_max_scaling;
+    double t;
+    if (divideCost) {
+      t = std::min({std::sqrt(rhs / peak), cap,
+                    cost / opt.equilibrate_min_scaling});
+    } else {
+      if (!(peak * threshold < q.lpNorm<Eigen::Infinity>()))
+        return;
+      // If Ruiz already enlarged the primal coordinates, increase
+      // only the objective scale to avoid amplifying row errors.
+      if (d.maxCoeff() > 1) {
+        const double u = std::min(std::sqrt(threshold),
+                                  opt.equilibrate_max_scaling / cost);
+        if (u > 1 && std::isfinite(u) && rhs * opt.tol_feas <= 1) {
+          P *= u;
+          q *= u;
+          cost *= u;
+          balanced = true;
+        }
+        return;
       }
-    } else if (peak * threshold < q.lpNorm<Eigen::Infinity>()) {
-      const double t = std::min(std::sqrt(std::sqrt(rhs)), cap);
-      if (t > 1 && std::isfinite(t) && (rhs / t) * opt.tol_feas <= 1) {
-        P *= t * t;
-        q *= t;
-        balanced = true;
-        b /= t;
-        d *= t;
-        e /= t;
-      }
+      t = std::min(std::sqrt(std::sqrt(rhs)), cap);
     }
+    // Retain Ruiz scaling when even the new RHS could mask a
+    // unit-sized error at the requested relative tolerance.
+    if (!(t > 1 && std::isfinite(t) && (rhs / t) * opt.tol_feas <= 1))
+      return;
+    if (divideCost)
+      cost /= t;
+    else
+      q *= t;
+    P *= divideCost ? t : t * t;
+    b /= t;
+    d *= t;
+    e /= t;
+    balanced = true;
   }
 };
 } // namespace clarabel::detail

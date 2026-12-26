@@ -73,6 +73,18 @@ void largeBoundUnits() {
             std::abs(r.s[1] - (1e6 - 1)) < 1e-6 &&
             std::abs(r.obj_val + 2.5) < 1e-7,
         "primal, dual and slack units for large bounds");
+
+  // A dominant linear term and a nonzero equality require a different
+  // objective scaling. In particular the active bound must stay tight.
+  b << 1, 1000, 0, 2;
+  q << 0, -2, -1000;
+  DefaultSolver<> weak(P, q, A, b, {ZeroConeT<>(1), NonnegativeConeT<>(3)});
+  solved(weak);
+  r = weak.solution();
+  check((A * r.x + r.s - b).lpNorm<Eigen::Infinity>() < 1e-6 &&
+            (P * r.x + q + A.transpose() * r.z).norm() < 1e-5 &&
+            r.x[2] <= 2 + 1e-8 && std::abs(r.obj_val + 2000) < 2e-5,
+        "weak curvature with large linear cost");
 }
 
 void certificates() {

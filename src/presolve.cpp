@@ -888,10 +888,14 @@ template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
                       infinity_limit);
   // Leave margin for the objective offset and for reconstruction of
   // omitted bounds. Still validate the result in original coordinates.
-  if (slopes || shifted.size())
+  if (shifted.size())
     sub.settings.tol_gap_rel /= 16;
-  if (slopes)
+  if (slopes) {
+    // Implications can span an entire chain of slope differences.
     sub.settings.tol_feas /= 16;
+    sub.settings.tol_gap_rel /= 256;
+    sub.settings.tol_gap_abs /= 16;
+  }
   const std::chrono::duration<double> setup =
       std::chrono::steady_clock::now() - start;
   if (!run_reduced(sub, alreadyElapsed + setup.count()))
