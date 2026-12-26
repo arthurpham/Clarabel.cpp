@@ -1,18 +1,23 @@
-name: Compare MSVC Win32 and Rust across runner models
+name: Measure 60 problems with MSVC Win32 and native Clarabel.rs
 on:
   push:
     branches: [perf/win32-host-profiles]
-env:
-  PYTHONUTF8: "1"
 permissions:
   contents: read
+env:
+  OPENBLAS_NUM_THREADS: 1
+  PYTHONUTF8: '1'
 jobs:
   build:
     runs-on: windows-2022
-    timeout-minutes: 14
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: 1a13f311bab44e1b457876632cc9127648a947c1
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
@@ -24,66 +29,32 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - uses: actions/checkout@v4
-        with:
-          ref: c24f9177a5f028524502ae7d37357f4a7e4bcf94
-          path: base-src
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          ref: fdadee73dab816336cf8e4be307d287c0b0cd32e
-          path: candidate-src
-          persist-credentials: false
-      - name: Emit all solution vectors after the benchmark timers
-        shell: bash
+      - name: Compile the official Rust solver for 32-bit Windows
         run: |
-          python - <<'PY'
-          from pathlib import Path
-
-          def replace(path, old, new):
-              text = path.read_text(encoding="utf-8")
-              if text.count(old) != 1:
-                  raise ValueError(f"{path} expected a single {old}")
-              path.write_text(text.replace(old, new), encoding="utf-8")
-
-          # Only the benchmark adapters change. Keep both solver sources intact.
-          replace(Path("benchmarks/rust32/src/main.rs"), "&s.x,", "&s.x, &s.s, &s.z,")
-          for src in ("base-src", "candidate-src"):
-              driver = Path(src, "benchmarks/driver.cpp")
-              replace(driver, 'if (argc == 2 && std::string_view(argv[1]) == "--vectors")',
-                      'if (stream)')
-              replace(driver, 'for (auto value : r.z)',
-                      "for (auto value : r.s) std::cout << value << ' ';\n"
-                      "      for (auto value : r.z)")
-          PY
-      - name: Build native Win32 Clarabel.rs 0.11.1
-        shell: bash
-        run: |
-          mkdir -p bin
+          mkdir -p bin/data
           target=i686-pc-windows-msvc
           rustup target add "$target"
           manifest=benchmarks/rust32/Cargo.toml
           cargo tree --manifest-path "$manifest" --target "$target" -p clarabel@0.11.1 --depth 0
           cargo build --manifest-path "$manifest" --target-dir build-rust --locked --release --target "$target"
           cp "build-rust/$target/release/clarabel-reference32.exe" bin/official.exe
-      - name: Prepare identical inputs and compile both C++ versions
-        shell: bash
-        env:
-          OPENBLAS_NUM_THREADS: 1
+      - name: Build MSVC Win32 and prepare numerical comparisons
         run: |
           python -m pip install cmeel-eigen==3.4.1 clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
-          python benchmarks/pack_probes.py
           prefix=$(python -c 'import sysconfig, pathlib; print((pathlib.Path(sysconfig.get_path("purelib")) / "cmeel.prefix").as_posix())')
-          for src in base-src candidate-src; do
-            cmake -S "$src" -B "$src/build" -A Win32 -DCMAKE_PREFIX_PATH="$prefix" -DCLARABEL_EXPECTED_BITS=32 -DCLARABEL_REFERENCE_TESTS=ON
-            cmake --build "$src/build" --config Release --parallel 3 --target benchmark_driver
-          done
-          cp base-src/build/Release/benchmark_driver.exe bin/base.exe
-          cp candidate-src/build/Release/benchmark_driver.exe bin/candidate.exe
-          cp benchmarks/run_three.py bin/
+          cmake -S . -B build -A Win32 -DCMAKE_PREFIX_PATH="$prefix" -DCLARABEL_EXPECTED_BITS=32 -DCLARABEL_REFERENCE_TESTS=ON
+          cmake --build build --config Release --parallel 3 --target benchmark_driver reference_driver
+          cp build/Release/{benchmark_driver,reference_driver}.exe bin/
+          cp benchmarks/*.py bin/
+          cd bin
+          python - <<'PY'
+          import maros, shutil
+          for name in maros.SMOKE:
+              shutil.copyfile('../maros-data/data/'+name+'.mat','data/'+name+'.mat')
+          PY
       - uses: actions/upload-artifact@v4
         with:
-          name: probes
+          name: solvers
           path: bin/
           retention-days: 1
   measure:
@@ -93,12 +64,18 @@ jobs:
       fail-fast: false
       matrix:
         sample: [1, 2, 3, 4, 5, 6]
-    timeout-minutes: 5
+    timeout-minutes: 7
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: probes
-      - name: Validate and time all three solvers
+          name: solvers
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify and compare identical solvers on each host
         run: |
           (Get-CimInstance Win32_Processor).Name
-          python run_three.py
+          python -m pip install clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
+          python native32.py official.exe benchmark_driver.exe reference_driver.exe data timings.csv --compiler MSVC
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Get-Content timings.csv
