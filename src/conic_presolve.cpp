@@ -1,5 +1,6 @@
 #include "asymmetric.hpp"
 #include "clarabel.hpp"
+#include <Eigen/QR>
 #include <chrono>
 #include <map>
 
@@ -220,5 +221,122 @@ bool DefaultSolver<double>::solve_reduced_soc(double alreadyElapsed) {
     z[i] = weight[i] * sub.z[index[i]];
   }
   return accept_reduced(sub.stats, P * x, A * x);
+}
+
+// Several simultaneously active smooth cones can fix a small primal
+// vector while leaving many dual solutions. On a stalled solve, fit all
+// boundary equations by Newton least squares and correct stationarity
+// with the minimum change to the estimated normal multipliers.
+template <> bool DefaultSolver<double>::polish_active(double alreadyElapsed) {
+  const int n = q.size(), k = cone_specs.size();
+  if (k <= n || k > 256 || n > 64 || !x.allFinite() || !z.allFinite())
+    return false;
+  for (const auto &c : cone_specs)
+    if (c.kind != ConeKind::Power && c.kind != ConeKind::Exponential)
+      return false;
+  const auto start = std::chrono::steady_clock::now();
+  auto expired = [&] {
+    return alreadyElapsed + std::chrono::duration<double>(
+                                std::chrono::steady_clock::now() - start)
+                                .count() >=
+           settings.time_limit;
+  };
+  using D = Eigen::MatrixXd;
+  V point = x, slack(3 * k), normal(3 * k), residual(k), lambda(k);
+  D jac(k, n);
+  Eigen::ColPivHouseholderQR<D> qr;
+  // With the inward normal g = grad F, homogeneity gives F(s)=g's.
+  // Hence the linearization of F(b-Ax)=0 is (g'A) dx = F(s).
+  for (int iter = 0; iter <= 3; ++iter) {
+    if (expired())
+      return false;
+    slack = b - A * point;
+    for (int i = 0; i < k; ++i) {
+      auto r = slack.segment<3>(3 * i), g = normal.segment<3>(3 * i);
+      const auto &c = cone_specs[i];
+      if (c.kind == ConeKind::Exponential) {
+        if (!(r[1] > 0 && r[2] > 0))
+          return false;
+        g << -1., std::log(r[2] / r[1]) - 1., r[1] / r[2];
+      } else {
+        if (!(r[0] > 0 && r[1] > 0 && r[2] != 0))
+          return false;
+        const double t =
+            std::exp(c.alpha[0] * std::log(r[0]) + c.alpha[1] * std::log(r[1]));
+        g << c.alpha[0] * t / r[0], c.alpha[1] * t / r[1],
+            -std::copysign(1., r[2]);
+      }
+      residual[i] = g.dot(r);
+      if (!std::isfinite(residual[i]) ||
+          std::abs(residual[i]) > 1e-3 * std::max(1., r.cwiseAbs().maxCoeff()))
+        return false;
+    }
+    jac.setZero();
+    for (int j = 0; j < n; ++j)
+      for (M::InnerIterator it(A, j); it; ++it)
+        jac(it.row() / 3, j) += it.value() * normal[it.row()];
+    if (!jac.allFinite())
+      return false;
+    qr.compute(jac);
+    if (qr.rank() != n)
+      return false;
+    if (iter < 3) {
+      if (stats.iterations >= settings.max_iter)
+        return false;
+      ++stats.iterations;
+      point += qr.solve(residual);
+      if (!point.allFinite())
+        return false;
+    }
+  }
+
+  for (int i = 0; i < k; ++i) {
+    auto g = normal.segment<3>(3 * i);
+    lambda[i] = z.segment<3>(3 * i).dot(g) / g.squaredNorm();
+  }
+  // With J Pi = Q R, the least-norm correction satisfying J' dl = rhs
+  // is Q [R_top^(-T) Pi' rhs; 0]. Reject changes of active set.
+  const V px = P * point;
+  V adj = V::Zero(k);
+  adj.head(n) =
+      -(qr.colsPermutation().transpose() * (px + q + jac.transpose() * lambda));
+  qr.matrixR()
+      .topLeftCorner(n, n)
+      .transpose()
+      .triangularView<Eigen::Lower>()
+      .solveInPlace(adj.head(n));
+  lambda += qr.householderQ() * adj;
+  if (!lambda.allFinite() || !(lambda.minCoeff() > 0))
+    return false;
+  // Move a few ulps inside both cones to absorb rounding of the tangent.
+  constexpr double guard = 64 * std::numeric_limits<double>::epsilon();
+  detail::Barrier barrier;
+  for (int i = 0; i < k; ++i) {
+    auto r = slack.segment<3>(3 * i), g = normal.segment<3>(3 * i);
+    const auto &c = cone_specs[i];
+    if (c.kind == ConeKind::Exponential) {
+      r[0] = r[1] * (1 + g[1] - guard * (1 + std::abs(g[1])));
+      g[1] += guard * (1 + std::abs(g[1]));
+    } else {
+      r[2] = -g[2] * (g[0] * r[0] + g[1] * r[1]) * (1 - guard);
+      g[2] *= 1 - guard;
+    }
+    g *= lambda[i];
+    if (!barrier.interior(c, r, false) || !barrier.interior(c, g, true))
+      return false;
+  }
+  if (expired())
+    return false;
+  x.swap(point);
+  s.swap(slack);
+  z.swap(normal);
+  auto info = stats;
+  info.status = SolverStatus::Solved;
+  if (accept_reduced(info, px, A * x))
+    return true;
+  x.swap(point);
+  s.swap(slack);
+  z.swap(normal);
+  return false;
 }
 } // namespace clarabel
