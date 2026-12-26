@@ -55,6 +55,7 @@ class KKT {
   std::vector<int> auxSign;
   bool hasDenseBlocks = false;
   bool hasLongColumns = false;
+  double diagNorm = 0;
   static int extendedSize(int size, const std::vector<KKTBlock> &blocks) {
     for (const auto &block : blocks) {
       if (!block.expanded)
@@ -568,7 +569,7 @@ public:
   }
 
   void factor(const V &h, const std::vector<Eigen::MatrixXd> &blocks = {},
-              bool recovery = false) {
+              bool recovery = false, bool normwise = false) {
     if (blocks.size() != pattern.size())
       throw std::invalid_argument("missing KKT block values");
     size_t pos = 0, aux = 0;
@@ -610,6 +611,7 @@ public:
         d = -h[i - n];
       norm = std::max(norm, std::abs(d));
     }
+    diagNorm = normwise ? norm : 0;
     double reg = opt.static_regularization_enable
                      ? opt.static_regularization_constant +
                            opt.static_regularization_proportional * norm
@@ -882,7 +884,7 @@ private:
     substitute<Width>(sol.data());
     if (opt.iterative_refinement_enable && opt.iterative_refinement_max_iter) {
       auto norm = computeResidual<Width>(sol, base, res);
-      std::array<double, Width> tol;
+      std::array<double, Width> tol, guard{};
       tol.fill(opt.iterative_refinement_abstol);
       // Try the first correction even below tolerance. Refine each RHS
       // independently: a zero norm freezes an accepted or rejected result,
@@ -905,10 +907,25 @@ private:
 
           // Most corrections already meet absolute tolerance. Only
           // scan an RHS for its norm if relative tolerance can matter.
-          if (i == 0 && candidate > tol[c])
-            tol[c] += opt.iterative_refinement_reltol *
-                      rhs[c]->template lpNorm<Eigen::Infinity>();
-          if (candidate > tol[c] &&
+          if (i == 0 && candidate > tol[c]) {
+            const double b = rhs[c]->template lpNorm<Eigen::Infinity>();
+            tol[c] += opt.iterative_refinement_reltol * b;
+            const double cap = std::min(
+                opt.tol_feas, std::sqrt(std::numeric_limits<double>::epsilon()));
+            guard[c] = cap * std::max(1., b);
+          }
+          // On mixed QPs a shrinking slack may coexist with a large
+          // diagonal on another row. Use a conservative normwise
+          // backward error test: max |diag(K)| is a lower bound for
+          // ||K||_inf. Recheck the scale on each improved candidate.
+          double limit = tol[c];
+          if (candidate > limit && candidate <= guard[c] && diagNorm > 0) {
+            const double scale = opt.iterative_refinement_reltol * diagNorm *
+                                 tmp.row(c).abs().maxCoeff();
+            if (std::isfinite(scale))
+              limit += scale;
+          }
+          if (candidate > limit &&
               opt.iterative_refinement_stop_ratio * candidate <= norm[c]) {
             more = true;
             norm[c] = candidate;
