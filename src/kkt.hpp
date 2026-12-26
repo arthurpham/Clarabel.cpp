@@ -71,7 +71,6 @@ class KKT {
       throw std::length_error("KKT workspace exceeds addressable size");
     return size;
   }
-  static constexpr double retryShift = 1e-8;
   M K;
   Eigen::PermutationMatrix<Eigen::Dynamic> perm;
   std::vector<int> diag, blockIndex;
@@ -267,6 +266,7 @@ class KKT {
   }
 
 public:
+  static constexpr double retryShift = 1e-8;
   KKT(const M &P, const M &A, const DefaultSettings<> &cfg, DefaultInfo<> &info,
       const std::vector<KKTBlock> &blocks = {})
       : opt(cfg), n(P.cols()), original(n + A.rows()),

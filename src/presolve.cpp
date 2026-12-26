@@ -1,4 +1,5 @@
 #include "clarabel.hpp"
+#include <Eigen/LU>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -198,6 +199,111 @@ bool removeRedundant(const M &rows, const V &b,
   return true;
 }
 } // namespace
+
+// Nearly dependent equations can admit a large solution even when the
+// embedding appears to have found a separating ray. For small equality
+// problems find a feasible basis, then minimize over its null space.
+template <> bool DefaultSolver<double>::solve_small_equalities() {
+  using D = Eigen::MatrixXd;
+  const int m = A.rows(), n = A.cols();
+  int rank = m;
+  Eigen::VectorXi rows = Eigen::VectorXi::LinSpaced(m, 0, m - 1);
+  D basis(A);
+  V columnScale = V::Ones(n);
+  Eigen::VectorXi order = Eigen::VectorXi::LinSpaced(n, 0, n - 1);
+  if (m < n) {
+    // Normalize before selecting columns so a tiny independent column
+    // can still enter the basis. Factor the basis in original column order.
+    for (int j = 0; j < n; ++j) {
+      double largest = basis.col(j).cwiseAbs().maxCoeff();
+      if (largest > 0) {
+        columnScale[j] = largest;
+        basis.col(j) /= largest;
+      }
+    }
+    Eigen::FullPivLU<D> select(basis);
+    rank = select.rank();
+    if (!rank)
+      return false;
+    order = select.permutationQ().indices();
+    rows = (select.permutationP() * rows).eval();
+    std::sort(rows.data(), rows.data() + rank);
+    std::sort(order.data(), order.data() + rank);
+    basis = basis(rows.head(rank), order.head(rank)).eval();
+  }
+  Eigen::PartialPivLU<D> lu(basis);
+  if (!(lu.matrixLU().diagonal().cwiseAbs().minCoeff() > 0))
+    return false;
+  const int free = n - rank;
+  const auto basic = order.head(rank);
+  const auto active = rows.head(rank);
+  V point = V::Zero(n);
+  point(basic) = lu.solve(b(active)).cwiseQuotient(columnScale(basic));
+  if (free) {
+    // x = point + N y, where A N = 0. The reduced Hessian can
+    // also be singular. Verify stationarity before accepting its solution.
+    D kernel = D::Zero(n, free);
+    const auto rest = order.tail(free);
+    kernel(rest, Eigen::all).setIdentity();
+    const D rhs = -(A * kernel);
+    kernel(basic, Eigen::all) = lu.solve(rhs(active, Eigen::all)).eval();
+    for (int i = 0; i < rank; ++i)
+      kernel.row(basic[i]) /= columnScale[basic[i]];
+    const D h = kernel.transpose() * (P * kernel);
+    if (!kernel.allFinite() || !h.allFinite() || !point.allFinite())
+      return false;
+    Eigen::FullPivLU<D> reduced(h);
+    const V gradient = kernel.transpose() * (P * point + q);
+    const V y = reduced.solve(-gradient);
+    if (!y.allFinite() ||
+        (h * y + gradient).stableNorm() >
+            settings.tol_feas * std::max(1., gradient.stableNorm()))
+      return false;
+    point.noalias() += kernel * y;
+  }
+  const V px = P * point;
+  const V rhs = -(px + q).cwiseQuotient(columnScale);
+  V multiplier = V::Zero(m);
+  multiplier(active) = lu.transpose().solve(rhs(basic)).eval();
+  const V atz = A.transpose() * multiplier;
+  const double nb = b.lpNorm<Eigen::Infinity>(),
+               nq = q.lpNorm<Eigen::Infinity>();
+  const double primal = (A * point - b).stableNorm();
+  const double dual = (px + q + atz).stableNorm();
+  const double nx = point.stableNorm(), nz = multiplier.stableNorm();
+  // Include the magnitudes of individual products in the backward error.
+  // Entries of A' z can nearly cancel when the two rows are almost parallel.
+  const double npx = px.stableNorm();
+  const double products =
+      (A.cwiseAbs().transpose() * multiplier.cwiseAbs()).eval().stableNorm();
+  const double quad = .5 * point.dot(px);
+  const double cost = quad + q.dot(point), bound = -quad - b.dot(multiplier);
+  const double gap = std::abs(cost - bound);
+  const double scale = std::max(1., std::min(std::abs(cost), std::abs(bound)));
+  if (!std::isfinite(nx + nz + npx + products + primal + dual + gap) ||
+      primal > settings.tol_feas * std::max(1., nb) ||
+      dual > settings.tol_feas * std::max({1., nq, npx, products}) ||
+      dual > settings.tol_feas * std::max(1., nq + nx + nz) ||
+      gap > std::max(settings.tol_gap_abs, settings.tol_gap_rel * scale))
+    return false;
+
+  x = point;
+  z = multiplier;
+  s.setZero();
+  stats.status = SolverStatus::Solved;
+  stats.cost_primal = cost;
+  stats.cost_dual = bound;
+  stats.gap_abs = gap;
+  stats.gap_rel = gap / scale;
+  stats.res_primal = primal / std::max(1., nb + nx);
+  stats.res_dual = dual / std::max(1., nq + nx + nz);
+  stats.linsolver.name = "lu";
+  stats.linsolver.nnzA = A.nonZeros();
+  for (int j = 0; j < rank; ++j)
+    stats.linsolver.nnzL +=
+        (lu.matrixLU().col(j).tail(rank - j - 1).array() != 0).count();
+  return true;
+}
 
 template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
   const auto start = std::chrono::steady_clock::now();

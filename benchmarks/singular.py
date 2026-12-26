@@ -1,5 +1,6 @@
 """Generate singular QPs with a known optimum and verify both solvers."""
 import argparse
+from itertools import product
 import csv
 from pathlib import Path
 import subprocess
@@ -77,6 +78,36 @@ def problem(family, i):
     return p, q, a, b, e, x @ (0.5 * p @ x + q)
 
 
+def equalities():
+    # The last equation differs from the first by one dyadic coefficient.
+    # This fixes the last variable even when it must be very large.
+    for n, h, rhs, cost, mixed in product((2, 3, 6), range(10, 52, 2),
+                                         (0., 1., -5., 32., 2.**-10),
+                                         (0., 1., 65536.), (0, 1)):
+        a = np.eye(n)
+        a[0, -1] = mixed
+        a[-1] = a[0]
+        a[-1, -1] += 2.**-h
+        b, x = np.zeros(n), np.zeros(n)
+        b[-1] = rhs
+        x[-1] = rhs * 2.**h
+        x[0] = -mixed * x[-1]
+        yield (cost * np.eye(n), np.zeros(n), a, b, n, .5 * cost * (x @ x)), x
+
+    # Extend weak systems with a duplicate equation and a new variable.
+    # The equations determine its value, leaving the old optimum unchanged
+    # apart from the new variable's quadratic cost.
+    for i, h in product((12, 30, 47, 52, 69, 70, 98, 105, 124, 263, 267),
+                        range(10, 52, 4)):
+        p, q, a, b, e, optimum = problem("weak", i)
+        p = np.pad(p, ((0, 1), (0, 1)))
+        p[-1, -1] = 1.
+        a = np.pad(np.vstack((a, a[0])), ((0, 0), (0, 1)))
+        a[-1, -1] = 2.**-h
+        data = (p, np.r_[q, 0.], a, np.r_[b, b[0] + 1], e + 1, optimum + 2.**(2*h - 1))
+        yield data, np.array([2.**h])
+
+
 def check(data, solved, rp, rd, x, z, s):
     p, q, a, b, e, optimum = data
     if not (solved and 0 <= rp <= 1e-8 and 0 <= rd <= 1e-8):
@@ -99,7 +130,7 @@ def check(data, solved, rp, rd, x, z, s):
     return bool(worst <= 1e-6), float(worst)
 
 
-def compare(driver, data, settings):
+def compare(driver, data, settings, expected=None):
     p, q, a, b, e, optimum = data
     n, m = len(q), len(b)
     values = np.concatenate((p.T.ravel(), a.T.ravel(), q, b))
@@ -115,6 +146,12 @@ def compare(driver, data, settings):
                                  b, cones, settings).solve()
     rust = check(data, ref.status == clarabel.SolverStatus.Solved,
                  ref.r_prim, ref.r_dual, ref.x, ref.z, ref.s)
+    if expected is not None:
+        def variables(result, values):
+            diff = np.abs(np.asarray(values)[-len(expected):] - expected)
+            error = float(np.max(diff / np.maximum(1., np.abs(expected))))
+            return result[0] and error <= 1e-8, max(error, result[1] or 0.)
+        cpp, rust = variables(cpp, x), variables(rust, ref.x)
     return [optimum, *cpp, int(row[0]), row[1], *rust, str(ref.status), ref.obj_val]
 
 
@@ -133,16 +170,18 @@ def main():
         writer.writerow(["family", "index", "optimum", "cpp_pass", "cpp_error",
                          "cpp_status", "cpp_cost", "rust_pass", "rust_error",
                          "rust_status", "rust_cost"])
-        for family in FAMILIES:
+        for family in (*FAMILIES, "parallel"):
             cpp = rust = 0
-            for i in range(270):
-                result = compare(driver, problem(family, i), settings)
+            cases = (equalities() if family == "parallel" else
+                     ((problem(family, i), None) for i in range(270)))
+            for i, (data, expected) in enumerate(cases):
+                result = compare(driver, data, settings, expected)
                 writer.writerow([family, i, *result])
                 cpp += result[1]
                 rust += result[5]
                 if not result[1]:
                     missed.append((family, i, result[:5]))
-            print(f"{family} C++ {cpp}/270, Rust {rust}/270")
+            print(f"{family} C++ {cpp}/{i + 1}, Rust {rust}/{i + 1}")
     if driver.returncode or missed:
         raise RuntimeError(f"Native exit code {driver.returncode}, failed cases {missed}")
 
