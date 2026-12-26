@@ -39,6 +39,40 @@ void checkDiagonalColumns() {
     throw std::runtime_error("diagonal-only refinement failed");
 }
 
+// Duplicate constraint rows, explicit zeros and nontrivial AMD ordering.
+// Reuse the symbolic pattern for distinct diagonal scalings.
+void checkPermutedRows() {
+  constexpr int n = 11, m = 2 * n;
+  M P(n, n), A(m, n);
+  P.setIdentity();
+  for (int i = m - 1; i >= 0; --i) {
+    A.insert(i, i % n) = (i % n) % 5 ? 2. : 0.;
+    A.insert(i, (i + 5) % n) = .5;
+  }
+  A.makeCompressed();
+  DefaultSettings<> settings;
+  settings.static_regularization_constant = 1e-3;
+  DefaultInfo<> info;
+  KKT kkt(P, A, settings, info);
+  if (info.linsolver.nnzA != n + m + 2 * m)
+    throw std::runtime_error("KKT lost a structural zero");
+  const V x = V::LinSpaced(n, -1., 1.), z = V::LinSpaced(m, 2., -3.);
+  V expected(n + m), rhs(n + m), second(n + m), u, v;
+  expected << x, z;
+  for (double scale : {1., 8.}) {
+    const V h = V::LinSpaced(m, scale, 2. * scale);
+    kkt.factor(h);
+    rhs << x + A.transpose() * z, A * x - h.cwiseProduct(z);
+    // Flip the dual sign in the second lane to catch incorrect strides.
+    second << x - A.transpose() * z, A * x + h.cwiseProduct(z);
+    kkt.solvePair(rhs, u, second, v);
+    if (!kkt.solve(rhs).isApprox(expected, 1e-11) ||
+        !u.isApprox(expected, 1e-11) || !v.head(n).isApprox(x, 1e-11) ||
+        !v.tail(m).isApprox(-z, 1e-11))
+      throw std::runtime_error("permuted KKT refinement failed");
+  }
+}
+
 // Exercise column prefixes on both sides of the SIMD threshold, with
 // odd tails and gaps in the sparse case. Use the unrefined direction so
 // that iterative refinement cannot mask an incorrect factor update.
@@ -122,6 +156,7 @@ int main() {
   checkRetryScale();
   checkFactorColumns();
   checkDiagonalColumns();
+  checkPermutedRows();
   // Check each lane, misaligned starts, scalar tails and empty input.
   const double largest = std::numeric_limits<double>::max();
   const double inf = std::numeric_limits<double>::infinity();

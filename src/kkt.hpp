@@ -130,11 +130,49 @@ class KKT {
   // Interleave the constant and affine RHS. The two independent
   // substitutions then take one pass through the sparse columns.
   template <int Width> void substitute(double *data) const {
-    Panel<Width> y(data, Width, N);
     const auto *pivot = D.data();
     const auto *l = value.data();
     const auto *r = row.data();
     const auto *col = colPtr.data();
+#if defined(EIGEN_VECTORIZE_SSE2) && (defined(_M_IX86) || defined(__i386__))
+    // On 32-bit x86 MSVC emits null checks and spills partial sums
+    // inside the Eigen column loops. Access the scalar or interleaved
+    // pair directly, preserving the order of every row update.
+    if constexpr (Width == 2) {
+      for (int j = 0; j < N; ++j) {
+        const auto v = _mm_loadu_pd(data + 2 * j);
+        const size_t end = col[j + 1];
+        for (size_t p = col[j]; p < end; ++p) {
+          auto *d = data + 2 * r[p];
+          const auto product = _mm_mul_pd(_mm_set1_pd(l[p]), v);
+          _mm_storeu_pd(d, _mm_sub_pd(_mm_loadu_pd(d), product));
+        }
+      }
+      for (int j = N - 1; j >= 0; --j) {
+        auto v = _mm_div_pd(_mm_loadu_pd(data + 2 * j), _mm_set1_pd(pivot[j]));
+        const size_t end = col[j + 1];
+        for (size_t p = col[j]; p < end; ++p)
+          v = _mm_sub_pd(
+              v, _mm_mul_pd(_mm_set1_pd(l[p]), _mm_loadu_pd(data + 2 * r[p])));
+        _mm_storeu_pd(data + 2 * j, v);
+      }
+    } else {
+      for (int j = 0; j < N; ++j) {
+        const auto v = data[j];
+        const size_t end = col[j + 1];
+        for (size_t p = col[j]; p < end; ++p)
+          data[r[p]] -= l[p] * v;
+      }
+      for (int j = N - 1; j >= 0; --j) {
+        auto v = data[j] / pivot[j];
+        const size_t end = col[j + 1];
+        for (size_t p = col[j]; p < end; ++p)
+          v -= l[p] * data[r[p]];
+        data[j] = v;
+      }
+    }
+#else
+    Panel<Width> y(data, Width, N);
     for (int j = 0; j < N; ++j) {
       const auto v = y.col(j).eval();
       for (size_t p = col[j]; p < col[j + 1]; ++p)
@@ -148,6 +186,7 @@ class KKT {
         v -= l[p] * y.col(r[p]);
       y.col(j) = v;
     }
+#endif
   }
 
   template <int Width>
@@ -159,6 +198,40 @@ class KKT {
     if (!hasDenseBlocks) {
       // In polyhedral and expanded KKT matrices both triangles are
       // identical. Gather each row from its sorted CSC column.
+#if defined(EIGEN_VECTORIZE_SSE2) && (defined(_M_IX86) || defined(__i386__))
+      const double *point = sol.data(), *base = rhs.data();
+      double *out = res.data();
+      if constexpr (Width == 2) {
+        auto largest = _mm_setzero_pd();
+        const auto sign = _mm_set1_pd(-0.);
+        for (int j = 0; j < N; ++j) {
+          auto v = _mm_setzero_pd();
+          int p = col[j];
+          const int end = col[j + 1];
+          do {
+            v = _mm_add_pd(v, _mm_mul_pd(_mm_set1_pd(a[p]),
+                                         _mm_loadu_pd(point + 2 * r[p])));
+          } while (++p < end);
+          v = _mm_sub_pd(_mm_loadu_pd(base + 2 * j), v);
+          _mm_storeu_pd(out + 2 * j, v);
+          largest = _mm_max_pd(_mm_andnot_pd(sign, v), largest);
+        }
+        Eigen::Array2d norm;
+        _mm_storeu_pd(norm.data(), largest);
+        return norm;
+      } else {
+        for (int j = 0; j < N; ++j) {
+          double v = 0;
+          int p = col[j];
+          const int end = col[j + 1];
+          do {
+            v += a[p] * point[r[p]];
+          } while (++p < end);
+          out[j] = base[j] - v;
+        }
+        return residualNorm<Width>(res);
+      }
+#else
       Eigen::Array<double, Width, 1> norm;
       norm.setZero();
       for (int j = 0; j < N; ++j) {
@@ -178,6 +251,7 @@ class KKT {
       if constexpr (Width == 2)
         return norm;
       return residualNorm<Width>(res);
+#endif
     }
     // Cone Hessians can be asymmetric at machine precision. Retain the
     // original column traversal and evaluate both products together.
