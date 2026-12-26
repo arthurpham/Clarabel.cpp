@@ -42,12 +42,14 @@ def run(child, target):
     elif not all(abs(value - known) <= 1e-6 * max(1., abs(known))
                  for value in (obj, dual, x[0])):
         raise ValueError(f"Expected {known}, got {line}")
-    return ("Solved" if code == 1 else "Failed", obj, rp, rd, int(iters), seconds)
+    status = {1: "Solved", 4: "AlmostSolved"}.get(code, "Failed")
+    return (status, obj, rp, rd, int(iters), seconds)
 
 
 def measure(paths, payload, target, repeats):
     times = [[], []]
     max_error = max_residual = 0.
+    matched = True
     with ExitStack() as stack:
         children = []
         for path in paths:
@@ -63,7 +65,15 @@ def measure(paths, payload, target, repeats):
             results = [None, None]
             for i in (k % 2, 1 - k % 2):
                 r = results[i] = run(children[i], target)
-                if not (r[0] == "Solved" and math.isfinite(r[1]) and
+                # A newly added generated case may expose a convergence
+                # problem in the base revision. Keep its numerical checks
+                # and exclude that pair from the timing comparison.
+                base_only = i == 0 and target is not None and target[1] is None
+                if base_only and r[0] == "AlmostSolved":
+                    matched = False
+                elif r[0] != "Solved":
+                    raise ValueError(f"Solver failed in {paths[i]}: {r}")
+                if not (math.isfinite(r[1]) and
                         all(0 <= v <= 1e-8 for v in r[2:4]) and 0 < r[5] < math.inf):
                     raise ValueError(f"Invalid result in {paths[i]}: {r}")
                 max_residual = max(max_residual, r[2], r[3])
@@ -77,7 +87,9 @@ def measure(paths, payload, target, repeats):
     if any(child.returncode for child in children):
         raise RuntimeError("A benchmark process exited unsuccessfully")
     before, after = map(median, times)
-    return dict(base_seconds=before, candidate_seconds=after, candidate_over_base=after/before,
+    return dict(base_status="Solved" if matched else "AlmostSolved",
+                base_seconds=before, candidate_seconds=after,
+                candidate_over_base=after/before if matched else None,
                 base_iterations=base[4], candidate_iterations=new[4],
                 max_scaled_cost_change=max_error, max_residual=max_residual)
 
@@ -102,6 +114,9 @@ def main():
             writer.writerow(dict(family=group, case=name, **row))
             out.flush()
             ratio = row["candidate_over_base"]
+            if ratio is None:
+                print(f"base {row['base_status']}, candidate Solved, excluded from timing ratios")
+                continue
             groups.setdefault(group, []).append(ratio)
             print(f"base {1e3*row['base_seconds']:.5f} ms, candidate "
                   f"{1e3*row['candidate_seconds']:.5f} ms, ratio {ratio:.4f}, "

@@ -159,8 +159,11 @@ python benchmarks/compare_builds.py ../baseline/build build ../maros-data/data
 
 The comparison uses 13 public QPs and all 78 timed cone problems.
 Persistent processes construct fresh solvers each time. Two warmup pairs
-are discarded. The next 12 pairs alternate execution order. Every solve
-must return Solved with both normalized residuals at most 1e-8. Objectives
+are discarded. The next 12 pairs alternate execution order. Every candidate must
+return Solved. The base must also return Solved to enter the timing
+comparison. A generated problem where only the base returns AlmostSolved
+is recorded with an empty ratio. Both builds must still meet the residual
+threshold of 1e-8 and the objective and gap checks. Objectives
 must agree with the base within the same 1e-6 scaled threshold as the
 reference suite. For analytic cases the script also checks both objectives
 and x against the known optimum. It checks the primal–dual gap on the

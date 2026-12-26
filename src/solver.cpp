@@ -203,15 +203,22 @@ template <> void DefaultSolver<double>::solve() {
   const double normb = m ? b.lpNorm<Eigen::Infinity>() : 0,
                normq = q.lpNorm<Eigen::Infinity>();
   // Read whole runs from the cone list, including adjacent linear blocks.
-  std::vector<std::pair<int, int>> ranges;
+  std::vector<std::pair<int, int>> ranges, linearRows;
   int row = 0;
   for (const auto &cone : cone_specs) {
     const int count = static_cast<int>(cone.dim);
-    if (count && cone.kind == ConeKind::Nonnegative) {
-      if (!ranges.empty() && ranges.back().first + ranges.back().second == row)
-        ranges.back().second += count;
+    if (!count)
+      continue;
+    auto append = [&](auto &runs) {
+      if (!runs.empty() && runs.back().first + runs.back().second == row)
+        runs.back().second += count;
       else
-        ranges.emplace_back(row, count);
+        runs.emplace_back(row, count);
+    };
+    if (conic && (cone.kind == ConeKind::Zero || cone.kind == ConeKind::Nonnegative))
+      append(linearRows);
+    if (cone.kind == ConeKind::Nonnegative) {
+      append(ranges);
       if (!conic) {
         h.segment(row, count).setOnes();
         degree += count;
@@ -386,15 +393,17 @@ template <> void DefaultSolver<double>::solve() {
         d.kappa = -(tk + kappa * d.tau) / tau;
         d.x = v.head(n) + d.tau * wx;
         d.z = v.tail(m) + d.tau * wz;
-        d.s = -offset - h.cwiseProduct(d.z);
         if (conic) {
-          // The primal Newton equation gives the same slack step without
-          // subtracting nearly equal terms in H*dz near a cone boundary.
-          auto ds = rhs.tail(m);
-          ds.noalias() = B * d.x;
-          ds = d.tau * f - (1 - sigma) * rz - ds;
-          for (const auto &block : cones.blocks)
-            d.s.segment(block.row, block.n) = ds.segment(block.row, block.n);
+          // Form the primal Newton step directly for every nonlinear cone.
+          // This avoids cancellation in H*dz near the boundary and a
+          // separate copy for each small cone. Restore linear rows below.
+          d.s.noalias() = B * d.x;
+          d.s = d.tau * f - (1 - sigma) * rz - d.s;
+          for (auto [i, count] : linearRows)
+            d.s.segment(i, count) = -offset.segment(i, count) -
+                h.segment(i, count).cwiseProduct(d.z.segment(i, count));
+        } else {
+          d.s = -offset - h.cwiseProduct(d.z);
         }
         if (!std::isfinite(d.tau + d.kappa) ||
             !finiteEntries(d.x.data(), d.x.size()) ||

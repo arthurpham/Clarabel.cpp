@@ -354,20 +354,12 @@ public:
     constexpr double retryShift = 1e-8;
     const bool retry = opt.static_regularization_enable &&
                        opt.dynamic_regularization_enable && reg < retryShift;
-    if (!factorNumeric(reg, retry)) {
-      // A dense cone Hessian can dwarf the nominal shift. Use a representable
-      // shift on the retry, before dynamic pivot replacements can hide a
-      // failed factorization. Leave the initial factor and QP retry unchanged.
-      const double floor = 16 * std::numeric_limits<double>::epsilon() * norm;
-      const double shift = !blocks.empty() && std::isfinite(floor)
-                               ? std::max(retryShift, floor)
-                               : retryShift;
-      factorNumeric(shift, false);
-    }
+    if (!factorNumeric(reg, retry))
+      factorNumeric(retryShift, false, !blocks.empty());
   }
 
 private:
-  bool factorNumeric(double reg, bool retry) {
+  bool factorNumeric(double reg, bool retry, bool localFloor = false) {
     next = colPtr;
     V &y = work;
     y.head(N).setZero();
@@ -386,6 +378,12 @@ private:
       double shift = reg;
       if (retry && sign < 0 && d < 0)
         shift = std::min(reg, -0.01 * d);
+      // Near a cone boundary the largest curvature can be many orders
+      // above other pivots. Keep the retry shift representable on each
+      // diagonal without perturbing every row by the largest scale.
+      if (localFloor)
+        shift = std::max(shift, 16 * std::numeric_limits<double>::epsilon() *
+                                   std::abs(d));
       d += sign * shift;
       for (size_t p = reachPtr[k]; p < reachPtr[k + 1]; ++p) {
         int i = reach[p];

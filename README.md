@@ -157,10 +157,10 @@ modes are enabled and the shift is below 1e-8, the first factorization
 caps each inequality shift at 1% of its slack-to-multiplier ratio. This
 keeps the shift small as constraints become active. A nonfinite or
 wrong-sign pivot triggers one retry with a full shift of 1e-8. For
-nonpolyhedral problems the retry uses the larger of 1e-8 and 16 times
-machine epsilon times the largest absolute KKT diagonal. This keeps
-the shift representable near cone boundaries. Iterative refinement
-still uses the original unshifted matrix.
+nonpolyhedral problems each diagonal gets the larger of 1e-8 and
+16 times machine epsilon times its own magnitude. The shift stays
+representable near a cone boundary without imposing that cone's scale
+on unrelated rows. Refinement uses the original unshifted matrix.
 When refinement is enabled, the solver tries one correction even if the initial residual is
 small, subject to the iteration limit. Termination checks complementarity
 as well as the objective gap. Infeasibility certificates must pass residual
@@ -194,7 +194,9 @@ also measures changes against the base of each solver PR on the same
 runner. The constant and predictor right-hand sides share a traversal
 of the sparse factors, with independent refinement decisions for each.
 This uses four extra doubles per expanded KKT row. Exponential and power
-cones reuse fixed-size workspaces. For PSD blocks the solver uses
+cones reuse fixed-size workspaces. Consecutive blocks share derivatives
+only while the cone parameters and both iterates agree exactly. Sharing
+a correction also requires identical directions. For PSD blocks the solver uses
 specialized kernels at orders one through three. It first tests a
 conservatively shifted trial matrix by Cholesky factorization and falls
 back to the generalized eigenvalue calculation near a step boundary.

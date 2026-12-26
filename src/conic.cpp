@@ -201,7 +201,7 @@ void ConeSystem::scale(Eigen::Ref<const V> s, Eigen::Ref<const V> z, V &h,
       }
     }
     b.scale(s.segment(b.row, b.n), z.segment(b.row, b.n), mu, dual, H);
-    if (!H.allFinite())
+    if (!finiteEntries(H.data(), H.size()))
       throw Failure{};
     if (b.cone.kind == Kind::GenPower) {
       h.segment(b.row, b.n) = b.barrier.diagonal;
