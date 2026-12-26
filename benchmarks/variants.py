@@ -1,88 +1,118 @@
 from pathlib import Path
-import subprocess,sys
-variants = ['plain','compact','forward','flat','both','sorted','upperflat','sched','upperseq']
-
+import sys
+variants = ['plain','direct','stackless','scalar','packets','paironly','fused','single','aligned']
+sub='''
+    if constexpr (Width == 2) {
+      for (int j=0;j<N;++j) {
+        const auto v = _mm_loadu_pd(data+2*j);
+        const size_t end = col[j+1];
+        for (size_t p=col[j];p<end;++p) {
+          auto *d = data + 2*r[p];
+          auto product = _mm_mul_pd(_mm_set1_pd(l[p]), v);
+          _mm_storeu_pd(d, _mm_sub_pd(_mm_loadu_pd(d),product));
+        }
+      }
+      for (int j=N-1;j>=0;--j) {
+        auto v = _mm_div_pd(_mm_loadu_pd(data+2*j),_mm_set1_pd(pivot[j]));
+        const size_t end = col[j+1];
+        for (size_t p=col[j];p<end;++p)
+          v = _mm_sub_pd(v,_mm_mul_pd(_mm_set1_pd(l[p]),_mm_loadu_pd(data+2*r[p])));
+        _mm_storeu_pd(data+2*j,v);
+      }
+      return;
+    }
+'''
+ssub='''
+    if constexpr (Width == 1) {
+      for (int j=0;j<N;++j) {
+        const auto v = data[j];
+        const size_t end = col[j+1];
+        for (size_t p=col[j];p<end;++p)
+          data[r[p]] -= l[p]*v;
+      }
+      for (int j=N-1;j>=0;--j) {
+        auto v = data[j]/pivot[j];
+        const size_t end = col[j+1];
+        for (size_t p=col[j];p<end;++p)
+          v -= l[p]*data[r[p]];
+        data[j]=v;
+      }
+      return;
+    }
+'''
+res='''
+      if constexpr (Width == 2) {
+        const auto *xx=sol.data(), *bb=rhs.data();
+        auto *zz=res.data();
+        auto largest=_mm_setzero_pd();
+        auto sign=_mm_set1_pd(-0.);
+        for (int j=0;j<N;++j) {
+          auto v=_mm_setzero_pd();
+          int p=col[j];
+          const int end=col[j+1];
+          do {
+            v=_mm_add_pd(v,_mm_mul_pd(_mm_set1_pd(a[p]),_mm_loadu_pd(xx+2*r[p])));
+          } while (++p<end);
+          v=_mm_sub_pd(_mm_loadu_pd(bb+2*j),v);
+          _mm_storeu_pd(zz+2*j,v);
+          largest=_mm_max_pd(_mm_andnot_pd(sign,v),largest);
+        }
+        Eigen::Array2d m;
+        _mm_storeu_pd(m.data(),largest);
+        return m;
+      }
+'''
+sres='''
+      if constexpr (Width == 1) {
+        const auto *xx=sol.data(), *bb=rhs.data();
+        auto *zz=res.data();
+        for (int j=0;j<N;++j) {
+          double v=0;
+          int p=col[j];
+          const int end=col[j+1];
+          do {
+            v+=a[p]*xx[r[p]];
+          } while (++p<end);
+          zz[j]=bb[j]-v;
+        }
+        return residualNorm<Width>(res);
+      }
+'''
 def generate():
-    src=Path('src/kkt.hpp')
-    full=src.read_text()
-    subprocess.run(['git','apply','benchmarks/compact.patch'],check=True)
-    compact=src.read_text()
-    src.write_text(full)
+    full=Path('src/kkt.hpp').read_text()
     for name in variants[1:]:
-        t=full if name in ['sorted','flat','forward'] else compact
-        fields,init='',''
-        place=t.index('    for (int j = 0;',t.index('void substitute'))
-        end=t.index('    // Divide',place)
-        if name in ['forward','both','upperseq']:
-            fields+='  std::vector<int> source;\n'
-            init+="""
-    source.resize(row.size());
-    for (int i=0;i<N;++i)
-      std::fill(source.begin()+colPtr[i],source.begin()+colPtr[i+1],i);"""
-            t=t[:place]+"""    const auto *s = source.data();
-    const auto length = row.size();
-    for (size_t p=0; p<length; ++p)
-      y.col(r[p]) -= l[p]*y.col(s[p]);
-"""+t[end:]
-        if name=='sched':
-            fields+='  std::vector<int> schedule;\n'
-            init+="""
-    std::vector<int> levels(N), last(N), counts(1);
-    schedule.resize(N);
-    for (int i=0;i<N;++i) {
-      auto a=colPtr[i],b=colPtr[i+1];
-      int wave=last[i];
-      for (auto k=a;k<b;++k) wave=std::max(wave,last[row[k]]);
-      for (auto k=a;k<b;++k) last[row[k]]=wave+1;
-      int key=wave*6+int(std::min<size_t>(5,b-a));
-      levels[i]=key;
-      if (counts.size()<=key+1) counts.resize(key+2);
-      ++counts[key+1];
-    }
-    for (size_t i=1;i<counts.size();++i) counts[i]+=counts[i-1];
-    for (int i=0;i<N;++i) schedule[counts[levels[i]]++]=i;"""
-            t=t[:place]+t[place:].replace('for (int j = 0; j < N; ++j) {','for (int j : schedule) {',1).replace('for (int j = N - 1; j >= 0; --j) {','for (int w=N-1;w>=0;--w) { int j=schedule[w];',1)
-        if name=='sorted':
-            fields+='  std::vector<int> byLength;\n'
-            init+="""
-    std::array<int,17> freq{};
-    const int *c=K.outerIndexPtr();
-    byLength.resize(N);
-    for (int j=0;j<N;++j) ++freq[1+std::min(15,c[j+1]-c[j])];
-    for (int i=1;i<16;++i) freq[i]+=freq[i-1];
-    for (int j=0;j<N;++j) byLength[freq[std::min(15,c[j+1]-c[j])]++]=j;"""
-            b=t.index('if (!hasDenseBlocks)')
-            t=t[:b]+t[b:].replace('for (int j = 0; j < N; ++j) {','for (int j : byLength) {',1)
-        if name in ['flat','upperflat','upperseq']:
-            fields+='  std::vector<int> owner;\n'
-            init+="""
-    const int *c=K.outerIndexPtr();
-    owner.resize(K.nonZeros());
-    for(int j=0;j<N;++j)
-      std::fill(owner.begin()+c[j],owner.begin()+c[j+1],j);"""
-            b=t.index('    if (!hasDenseBlocks)')
-            e=t.index('    // Cone Hessians',b)
-            if name=='flat':
-                code="""    if (!hasDenseBlocks) {
-      res.setZero();
-      const int *j=owner.data();
-      const int length=K.nonZeros();
-      for(int p=0;p<length;++p) res.col(j[p]) += a[p]*sol.col(r[p]);"""
+        t=full
+        ins=t.index('    for (int j = 0;',t.index('void substitute'))
+        end=t.index('  template <int Width>',ins)
+        k=t.index('    if (!hasDenseBlocks) {',end)+len('    if (!hasDenseBlocks) {')
+        e=t.index('    // Cone Hessians',k)
+        if name in ['direct','stackless','single','scalar']:
+            b=t[ins:end]
+            c=t[k:e]
+            if name in ['direct','stackless','single']:
+                alias='using Slice = Eigen::Map<Eigen::Array<double,Width,1>>;'
+                b='    '+alias+'\n'+b.replace('y.col(j)', 'Slice(data + Width*j)').replace('y.col(r[p])','Slice(data + Width*r[p])')
+                c='\n      '+alias+'\n      auto *xx=sol.data(),*bb=rhs.data(),*zz=res.data();'+c.replace('sol.col(r[p])','Slice(xx+Width*r[p])').replace('rhs.col(j)','Slice(bb+Width*j)').replace('res.col(j)','Slice(zz+Width*j)')
+                if name in ['stackless','single']:
+                    b=b.replace('for (size_t p = col[j]; p < col[j + 1]; ++p)','const size_t end=col[j+1];\n      for (size_t p=col[j];p<end;++p)')
+                    c=c.replace('Slice(zz+Width*j) = Slice(bb+Width*j) - t;', 'const auto f = (Slice(bb+Width*j)-t).eval();\n        Slice(zz+Width*j) = f;').replace('norm.max(Slice(zz+Width*j).abs())','norm.max(f.abs())')
+                if name=='single': b=ssub+b;c=sres+c
             else:
-                code="""    if (pattern.empty()) {
-      res.setZero();
-      const int *j=owner.data();
-      const int length=K.nonZeros();
-      for(int p=0;p<length;++p) {
-        res.col(j[p]) += a[p]*sol.col(r[p]);
-        if(r[p]!=j[p]) res.col(r[p]) += a[p]*sol.col(j[p]);
-      }"""
-            t=t[:b]+code+"""
-      res=rhs-res;
-      return residualNorm<Width>(res);
-    }
-"""+t[e:]
-        t=t.replace('  V D, work,',fields+'  V D, work,').replace('row[next[reach[p]]++] = k;', 'row[next[reach[p]]++] = k;'+init)
+                b=ssub+b
+                c=sres+c
+            t=t[:ins]+b+t[end:k]+c+t[e:]
+        else:
+            b=sub
+            c=res
+            if name!='paironly':
+                b+=ssub
+                c+=sres
+            if name=='fused':
+                c=c.replace('          double v=0;', '          double v=0;').replace('        for (int j=0;j<N;++j) {\n          double v=0;', '        double largest=0;\n        for (int j=0;j<N;++j) {\n          double v=0;').replace('zz[j]=bb[j]-v;', 'zz[j]=bb[j]-v; largest=std::max(largest,std::abs(zz[j]));').replace('return residualNorm<Width>(res);','return Eigen::Array<double,1,1>::Constant(largest);')
+            if name=='aligned':
+                b=b.replace('loadu_pd','load_pd').replace('storeu_pd','store_pd')
+                c=c.replace('loadu_pd','load_pd').replace('storeu_pd','store_pd')
+            t=t[:ins]+b+t[ins:k]+c+t[k:]
         root=Path(name)
         root.mkdir(exist_ok=True)
         for f in ['solver.cpp','kkt.hpp','scaling.hpp','conic.hpp']:

@@ -1,4 +1,4 @@
-name: Compare Win32 KKT kernels across runner models
+name: Compare Win32 sparse panel access across runner models
 on:
   push:
     branches: [perf/win32-host-profiles]
