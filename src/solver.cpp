@@ -187,6 +187,13 @@ template <> void DefaultSolver<double>::solve() {
                   }) &&
       solve_chordal())
     return;
+  // A sparse projection and a second problem setup only pay off for
+  // substantial reductions. Leave callbacks on the original iterates.
+  if (!conic && o.presolve_enable && n >= 64 && !termination_callback &&
+      !o.verbose && o.max_iter && solve_reduced(elapsed())) {
+    I.solve_time = elapsed();
+    return;
+  }
   solve_ipm(false, elapsed());
   if (!conic && o.equilibrate_enable && o.equilibrate_max_iter &&
       (I.status == Status::NumericalError ||

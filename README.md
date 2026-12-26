@@ -128,6 +128,22 @@ numerical error, the iterate has no optimality guarantee.
   widens inputs to double for the solve. Diagnostics describe the iterate
   before rounding to float.
 
+## Presolve for sparse QPs
+
+With `presolve_enable` on, the solver can eliminate variables fixed at zero
+and substitute proportional variables from homogeneous equalities. It removes
+redundant simple bounds after substitution. This is a sparse projection of
+the original objective and constraints. The solver restores equality
+multipliers in reverse order and checks feasibility, complementarity and
+the duality gap against the original data. If a reduced solve fails these
+checks, the solver uses the remaining budget on the original problem.
+
+This path applies to mixed polyhedral problems with at least 64 variables
+and enough eliminations to reduce the column count by about one eighth.
+Callbacks and verbose output keep the original iteration sequence. Set
+`presolve_enable = false` to skip presolve. The linear solver statistics
+and internal iteration diagnostics describe the system actually factored.
+
 ## Implementation
 
 The homogeneous embedding and Mehrotra steps in src/solver.cpp adapt the

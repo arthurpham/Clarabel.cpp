@@ -6,7 +6,7 @@ if(DEFINED CLARABEL_EXPECTED_BITS AND NOT target_bits EQUAL CLARABEL_EXPECTED_BI
   message(FATAL_ERROR "Expected a ${CLARABEL_EXPECTED_BITS}-bit toolchain")
 endif()
 find_package(Eigen3 3.4 REQUIRED NO_MODULE)
-add_library(clarabel STATIC src/solver.cpp src/chordal.cpp src/conic.cpp
+add_library(clarabel STATIC src/solver.cpp src/presolve.cpp src/chordal.cpp src/conic.cpp
   src/asymmetric.cpp src/float_solver.cpp)
 add_library(clarabel::clarabel ALIAS clarabel)
 target_compile_features(clarabel PUBLIC cxx_std_17)
