@@ -1,4 +1,5 @@
 #include "qp_ray.hpp"
+#include "asymmetric.hpp"
 #include <Eigen/LU>
 
 namespace clarabel::detail {
@@ -28,6 +29,35 @@ bool accurate(const M &a, const V &ray, const V *slack, double tol) {
   }
   return residual.stableNorm() <= tol;
 }
+
+// For a primal certificate only the nonnegative rows need sign constraints
+// in the projection. Reject a correction that leaves any other dual cone.
+bool dualInterior(const std::vector<SupportedConeT<>> &cones, const V &z) {
+  Barrier barrier;
+  int row = 0;
+  for (const auto &cone : cones) {
+    const int n = static_cast<int>(cone.dim);
+    const auto v = z.segment(row, n);
+    row += n;
+    switch (cone.kind) {
+    case ConeKind::Zero:
+    case ConeKind::Nonnegative:
+      break;
+    case ConeKind::SecondOrder:
+      if (!n || !(v[0] > v.tail(n - 1).stableNorm()))
+        return false;
+      break;
+    case ConeKind::Exponential:
+    case ConeKind::Power:
+      if (!barrier.interior(cone, v, true))
+        return false;
+      break;
+    default:
+      return false;
+    }
+  }
+  return true;
+}
 } // namespace
 
 // Both ordinary products and compensated products must pass. A very
@@ -53,7 +83,8 @@ bool validQpRay(const M &P, const V &q, const M &A, const V &b, bool primal,
 // the homogeneous equations. Retain the free coordinates of the IPM ray.
 bool polishQpRay(const M &P, const V &q, const M &A, const V &b,
                  const std::vector<bool> &inequality, const Scaling &sc,
-                 const DefaultSettings<> &o, bool primal, V &x, V &s, V &z) {
+                 const DefaultSettings<> &o, bool primal, V &x, V &s, V &z,
+                 const std::vector<SupportedConeT<>> *cones) {
   const int n = q.size(), m = b.size();
   if (n > 128 || m > 128 - n)
     return false;
@@ -199,7 +230,7 @@ bool polishQpRay(const M &P, const V &q, const M &A, const V &b,
             added = active[i - n] = true;
           }
         }
-        if (!consistent)
+        if (!consistent || (cones && !dualInterior(*cones, ray)))
           continue;
         if (primal) {
           x.setZero();

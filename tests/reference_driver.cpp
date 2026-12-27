@@ -73,7 +73,18 @@ int main(int argc, char **argv) {
         return 1;
       using Clock = std::chrono::steady_clock;
       auto start = Clock::now();
-      DefaultSolver<> sol(H, q, B, b, cones);
+      DefaultSettings<> settings;
+      int mode;
+      std::cin >> mode;
+      if (mode > 0) {
+        settings.equilibrate_enable = (mode - 1) & 1;
+        settings.max_step_fraction = std::array<double, 4>{.99, .95, .9, .8}[((mode-1)/2)%4];
+        if ((mode-1)/8 == 1) settings.static_regularization_constant = 1e-14;
+        if ((mode-1)/8 == 2) settings.static_regularization_constant = 1e-12;
+        if ((mode-1)/8 == 3) settings.static_regularization_enable = false;
+        settings.max_iter = 100;
+      }
+      DefaultSolver<> sol(H, q, B, b, cones, settings);
       sol.solve();
       auto r = sol.solution();
       double elapsed =
@@ -81,7 +92,7 @@ int main(int argc, char **argv) {
       std::cout << int(r.status) << " " << r.obj_val << " ";
       if (timing) {
         std::cout << r.obj_val_dual << " " << r.r_prim << " " << r.r_dual << " "
-                  << r.iterations << " " << elapsed << " " << r.x.transpose();
+                  << r.iterations << " " << sol.info().ktratio << " " << r.x.transpose();
         // Single runs are untimed stress tests. Return both cone vectors
         // for independent KKT checks, including when the reference fails.
         if (runs == 1)
