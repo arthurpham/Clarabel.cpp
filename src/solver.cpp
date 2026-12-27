@@ -464,12 +464,19 @@ DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
     V px(n), ax(m), atz(n), w(n + m), rx(n), diff(n), temp(n);
     V offset(m), rhs(n + m), v(n + m);
     Step affine, d;
-    // Ruiz scaling preserves the sparsity pattern. Cache the nonempty
-    // columns for repeated products by the scaled and unscaled Hessian.
-    // Use ordinary CSC for dense columns or when more than a quarter
-    // of the columns are nonempty.
+    // Ruiz scaling preserves the sparsity pattern of P. A complete
+    // diagonal puts its values in vector order in both P and H.
+    // Check column offsets as well as row indices before mapping it.
+    bool diagonal = H.nonZeros() == n;
+    if (diagonal)
+      for (int j = 0; j < n; ++j)
+        if (H.outerIndexPtr()[j] != j || H.innerIndexPtr()[j] != j) {
+          diagonal = false;
+          break;
+        }
+    // Otherwise cache nonempty columns when most are empty.
     std::vector<int> active;
-    if (n >= 64 && H.nonZeros() && H.nonZeros() < 4 * int64_t(n)) {
+    if (!diagonal && n >= 64 && H.nonZeros() && H.nonZeros() < 4 * int64_t(n)) {
       for (int j = 0; j < n; ++j) {
         if (H.outerIndexPtr()[j + 1] != H.outerIndexPtr()[j]) {
           active.push_back(j);
@@ -481,6 +488,11 @@ DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
       }
     }
     auto multiply = [&](const M &matrix, const auto &u, V &out) {
+      if (diagonal) {
+        out.array() =
+            Eigen::Map<const V>(matrix.valuePtr(), n).array() * u.array();
+        return;
+      }
       if (active.empty()) {
         out.noalias() = matrix * u;
         return;
