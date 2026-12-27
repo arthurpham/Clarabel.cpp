@@ -138,7 +138,7 @@ def compare(driver, data, settings, family, idx):
     status = STATUSES[code - 1] if 1 <= code <= 3 else str(code)
     cpp = check(data, status, *row[1:5], x, z, s)
     if cpp != "pass":
-        print(f"UNMET {family} {idx} {cpp} {expected} {status} {int(row[5])} {len(q)} {specs} {optimum} {row[1:5]}")
+        print(f"UNMET {family} {idx} {cpp} {expected} {status} {int(row[5])} {len(q)} {specs} {data[-1]} {row[1:5]}")
         print(f"RAY {family} {idx} {b @ z} {np.linalg.norm(a.T @ z)} {q @ x} {np.linalg.norm(p @ x)} {np.linalg.norm(a @ x + s)} {s@z}")
         print(f"DUAL {family} {idx} {z.tolist()}")
         print(f"SLACK {family} {idx} {s.tolist()}")
