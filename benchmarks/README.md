@@ -109,6 +109,9 @@ described below. These retries never enter timing or default match counts.
 - For QBORE3D, QSHARE1B and QSIERRA, use SciPy HiGHS to minimize
   the objective's affine tangent over the original constraints. Verify
   the signs and stationarity of the LP multipliers and the dual value.
+  If cancellation leaves a rounding error in one LP equation, a
+  zero-RHS singleton multiplier can absorb it without changing the LP
+  objective. Recheck all LP equations at the same absolute tolerance.
   Convexity makes this a lower bound even with a singular Hessian.
   The upper bound uses the checked feasible point from C++.
 - For the 20 componentwise regression cases listed in `COMPONENT_CASES`,

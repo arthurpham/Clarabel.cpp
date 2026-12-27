@@ -106,6 +106,26 @@ def tangent_lower(p, q, a, b, e, x):
     y = -np.r_[lp.eqlin.marginals, lp.ineqlin.marginals]
     if not np.all(y[e:] >= -1e-9):
         raise AssertionError("Invalid inequality multiplier")
+    # On a large cancelling dot product the LP multiplier can be one
+    # ulp off (e.g. 1.49e-8 on QPILOTNO). A zero-RHS singleton bound
+    # can restore that equation without changing any other column or
+    # the dual objective. Only correct roundoff in the auxiliary LP.
+    residual = a.T @ y + c
+    bad = np.flatnonzero(abs(residual) > 1e-8)
+    if bad.size:
+        scale = abs(a.T) @ abs(y) + abs(c)
+        rows = a.tocsr()
+        for j in bad:
+            if abs(residual[j]) > np.finfo(float).eps * scale[j]:
+                continue
+            column = a[:, j].tocoo()
+            for i, value in zip(column.row, column.data):
+                if (i >= e and b[i] == 0 and value != 0 and
+                        rows.indptr[i + 1] - rows.indptr[i] == 1):
+                    updated = y[i] - residual[j] / value
+                    if updated >= 0:
+                        y[i] = updated
+                        break
     np.testing.assert_allclose(a.T @ y, -c, atol=1e-8, rtol=0.)
     np.testing.assert_allclose(lp.fun, -b @ y, atol=1e-8, rtol=1e-10)
     return -b @ y - .5 * (x @ px)
