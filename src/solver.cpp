@@ -272,7 +272,8 @@ template <> void DefaultSolver<double>::solve() {
   // Keep the iteration and time budgets across recovery attempts. A
   // second stall can require scaling the RHS on QPs or geometric
   // backtracking on an asymmetric cone approaching a ray.
-  for (int pass = 0; next == Retry::Recovery && pass < 2 &&
+  const bool small = next == Retry::SmallConic;
+  for (int pass = 0; (small || next == Retry::Recovery) && pass < 2 &&
                      I.iterations < o.max_iter && elapsed() < o.time_limit;
        ++pass) {
     const bool ray = I.status == Status::AlmostPrimalInfeasible ||
@@ -281,9 +282,9 @@ template <> void DefaultSolver<double>::solve() {
         I.status != Status::InsufficientProgress &&
         I.status != Status::AlmostSolved && !(conic && ray))
       break;
-    if (pass && conic && I.ktratio <= 1)
+    if (pass && conic && !small && I.ktratio <= 1)
       break;
-    const bool conservative = ray || pass;
+    const bool conservative = (ray && !small) || pass;
     // For overdetermined active faces, first try a few Newton corrections.
     // Keep callbacks on the ordinary iterates and charge every correction
     // to the same iteration and time budgets as the restart.
@@ -321,13 +322,11 @@ template <> void DefaultSolver<double>::solve() {
     // When multiple cone faces are active, even moderate differences
     // in the equilibration factors can magnify cancellation. Retry in
     // original units while retaining the same termination tolerances.
-    const bool retryRay = conic && ray && !termination_callback && !o.verbose &&
-                          smallConeSystem(cone_specs, q.size(), b.size());
-    if (conic && (!conservative || retryRay)) {
+    if (conic && (small || !conservative)) {
       retry.equilibrate_enable = false;
-      // Keep the full step for certificates. For active optima leave
-      // a larger margin from the boundary on the recovery pass.
-      if (!ray)
+      // On small sparse systems first change only the scaling. A shorter
+      // step can stall unnecessarily on a mixed cone boundary.
+      if (!small || pass)
         retry.max_step_fraction = std::min(o.max_step_fraction, .95);
     }
     const auto attempt = pass && !conic ? IpmMode::ScaleRhs : IpmMode::Recovery;
@@ -964,6 +963,8 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
   I.solve_time = elapsed();
   if (fixedTau && I.status != Status::Solved)
     return Retry::Embedding;
+  if (canRestart && smallConic && !denseAsymmetric)
+    return Retry::SmallConic;
   return canRestart || retryRows ? Retry::Recovery : Retry::Done;
 }
 } // namespace clarabel
