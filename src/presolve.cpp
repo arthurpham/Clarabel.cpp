@@ -26,7 +26,7 @@ struct Projection {
   V offset;
 
   bool build(const M &rows, const V &b, const std::vector<bool> &inequality,
-             std::vector<bool> &drop) {
+             std::vector<bool> &drop, bool allEquations = false) {
     const int n = rows.rows();
     // During elimination index[j] points to the substitution for column j.
     // Once elimination ends reuse the buffer for the reduced column number.
@@ -44,7 +44,8 @@ struct Projection {
         else
           ++fixed;
       }
-    const bool affine = fixed >= n / 16 && fixed >= homogeneous;
+    const bool affine =
+        allEquations || (fixed >= n / 16 && fixed >= homogeneous);
     if (affine)
       offset = V::Zero(n);
     // Prefer fixed variables to pairs. Bound both the number of passes
@@ -131,7 +132,7 @@ struct Projection {
     // singleton substitutions. These fix variables directly at zero
     // without introducing fill or scaling chains. Leave one pivot in
     // any row that would otherwise become an inconsistent constant.
-    int minimum = n / 8;
+    int minimum = allEquations ? 1 : n / 8;
     if (!affine && int(steps.size()) < minimum) {
       minimum = n / 16;
       int directCount = 0;
@@ -333,6 +334,117 @@ struct Projection {
     }
   }
 };
+
+// A diagonal cost stays diagonal when each original coordinate depends
+// on at most one free variable. Translate the bounds through x = c + T y,
+// then minimize each scalar quadratic on its own interval.
+bool solveBox(const M &P, const V &q, const M &A, const V &b,
+              const std::vector<bool> &inequality, const DefaultSettings<> &opt,
+              V &x, V &s, V &z) {
+  const M rows = A.transpose();
+  std::vector<bool> drop(b.size());
+  for (int i = 0; i < b.size(); ++i)
+    if (rows.innerVector(i).nonZeros() > (inequality[i] ? 1 : 2))
+      return false;
+  Projection projection;
+  if (!projection.build(rows, b, inequality, drop, true) ||
+      !projection.offset.allFinite())
+    return false;
+  const auto &t = projection.transpose;
+  const auto &c = projection.offset;
+  struct Bound {
+    double value, scale = 0;
+    int row = -1;
+  };
+  const double inf = std::numeric_limits<double>::infinity();
+  std::vector<Bound> lower(t.rows(), {-inf}), upper(t.rows(), {inf});
+  V curvature = V::Zero(t.rows());
+  for (int j = 0; j < q.size(); ++j) {
+    M::InnerIterator p(P, j), w(t, j);
+    if (p && (p.row() != j || p.value() < 0 || P.innerVector(j).nonZeros() > 1))
+      return false;
+    if (!w)
+      continue;
+    const int k = w.row();
+    if (p && p.value()) {
+      const double h = p.value() * w.value() * w.value();
+      if (!std::isnormal(h))
+        return false;
+      curvature[k] += h;
+    }
+    for (M::InnerIterator a(A, j); a; ++a) {
+      const int i = a.row();
+      if (drop[i])
+        continue;
+      if (!inequality[i])
+        return false;
+      const double scale = a.value() * w.value();
+      if (!std::isnormal(scale))
+        return false;
+      const double bound = (b[i] - a.value() * c[j]) / scale;
+      if (!std::isfinite(bound))
+        return false;
+      if (scale > 0 && bound < upper[k].value)
+        upper[k] = {bound, scale, i};
+      if (scale < 0 && bound > lower[k].value)
+        lower[k] = {bound, scale, i};
+    }
+  }
+  const V shift = P * c;
+  const V cost = t * (q + shift);
+  // A nearly cancelled linear term can choose the wrong endpoint of a
+  // very wide interval. Fall back if its sign is uncertain.
+  const V magnitude = t.cwiseAbs() * (q.cwiseAbs() + shift.cwiseAbs());
+  const double roundoff = (q.size() + 2.) * std::numeric_limits<double>::epsilon();
+  if (!curvature.allFinite() || !cost.allFinite() || !magnitude.allFinite())
+    return false;
+  V y(t.rows());
+  z.setZero();
+  for (int k = 0; k < t.rows(); ++k) {
+    const auto &lo = lower[k], &hi = upper[k];
+    if (lo.value > hi.value)
+      return false;
+    const double h = curvature[k], g = cost[k];
+    if (magnitude[k] && std::abs(g) <= roundoff * magnitude[k])
+      return false;
+    if (!h && g)
+      y[k] = g > 0 ? lo.value : hi.value;
+    else
+      y[k] = std::clamp(h ? -g / h : 0., lo.value, hi.value);
+    if (!std::isfinite(y[k]))
+      return false;
+    const double gradient = h * y[k] + g;
+    const auto &active = gradient > 0 ? lo : hi;
+    if (gradient && y[k] == active.value)
+      z[active.row] = -gradient / active.scale;
+  }
+  x = c + t.transpose() * y;
+  const V px = P * x;
+  V gradient = px + q + A.transpose() * z;
+  projection.recoverDual(gradient, z);
+  s = b - A * x;
+  // Decompose the duality gap as x'(Px + q + A'z) + z'(b - Ax).
+  // Cancellation across coordinates must not hide large local errors.
+  const V atz = A.transpose() * z;
+  gradient = px + q + atz;
+  const double scale = std::max(1., std::abs(.5 * x.dot(px) + q.dot(x)));
+  const double gap = x.cwiseAbs().dot(gradient.cwiseAbs()) +
+                     z.cwiseAbs().dot(s.cwiseAbs());
+  if (!(gap <= std::max(opt.tol_gap_abs, opt.tol_gap_rel * scale)))
+    return false;
+  for (int j = 0; j < q.size(); ++j)
+    if (std::abs(gradient[j]) >
+        opt.tol_feas * std::max({1., std::abs(px[j]), std::abs(q[j]),
+                                 std::abs(atz[j])}))
+      return false;
+  for (int i = 0; i < b.size(); ++i) {
+    if ((inequality[i] ? -s[i] : std::abs(s[i])) >
+        opt.tol_feas * std::max(1., std::abs(b[i])))
+      return false;
+    s[i] = inequality[i] ? std::max(0., s[i]) : 0;
+  }
+  return true;
+}
 
 // A zero bound implies all weaker bounds in the same direction.
 bool removeRedundant(const M &rows, const V &b,
@@ -752,6 +864,20 @@ template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
     }
   }
   const int n = q.size();
+  // Loose bounds can overwhelm weak curvature even after equilibration.
+  // Try the separable solution only for sparse mixed systems with large RHS.
+  const int equalities = m - upper - lower;
+  if (equalities && upper + lower && P.nonZeros() <= n &&
+      A.nonZeros() <= int64_t(m) + equalities &&
+      b.lpNorm<Eigen::Infinity>() > std::sqrt(settings.equilibrate_max_scaling) &&
+      solveBox(P, q, A, b, inequality, settings, x, s, z)) {
+    auto info = stats;
+    info.status = SolverStatus::Solved;
+    info.linsolver.name = "diagonal";
+    info.linsolver.nnzA = size_t(P.nonZeros()) + A.nonZeros();
+    if (accept_reduced(info, P * x, A * x))
+      return true;
+  }
   // For min ||r||^2/2 subject to B u + r = b, use pivoted QR on B
   // directly. Bound the dense work and fall back to the full KKT solve
   // if the design is rank deficient or the original residuals fail.
@@ -798,7 +924,6 @@ template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
   const bool isolated = !signs && n >= 64 && upper >= minimum &&
                         zero >= n / 2 && P.nonZeros() >= n / 2 && m / 2 < n;
   const bool monotone = (signs || isolated) && upper + lower == m && m / 2 <= n;
-  const int equalities = m - upper - lower;
   // Keep the existing loose-bound pass when both lower and upper
   // bounds are abundant and few homogeneous equations are available.
   const bool translated = equalities >= minimum &&

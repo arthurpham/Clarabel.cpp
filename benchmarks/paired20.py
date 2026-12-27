@@ -21,4 +21,4 @@ def run(exe, names):
             emit([name,repeats,*times,*(s[4] for s in pairs[0]),o/r,c/r,c/o,max(a[2] for _,a,_ in pairs),max(a[3] for _,a,_ in pairs),max(abs(a[1]-b[1])/max(1.,abs(b[1])) for _,a,b in pairs),int(all(o[:5]==a[:5] for o,a,_ in pairs))])
 
 for exe in sys.argv[1:]:
-    run(exe,targets+controls)
+    run(exe,targets+controls if exe=="test" else "QSCSD1 QSCSD6 QSCSD8 QPILOTNO QSCFXM2 QSCORPIO QCAPRI QBRANDY QPCBOEI1 DTOC3".split())

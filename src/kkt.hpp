@@ -741,13 +741,23 @@ private:
   template <bool GroupColumns>
   bool factorSweep(double reg, bool retry, bool localFloor) {
     const bool limitShift = retry && reg < retryShift;
-    const double primalShift = limitShift && retried && !cancelledBorder
-                                   ? std::sqrt(reg * retryShift)
-                                   : reg;
-    const double equalityShift = limitShift && retried
-        ? (cancelledBorder ? 8 * std::sqrt(std::numeric_limits<double>::epsilon())
-                           : std::sqrt(primalShift * retryShift))
-        : reg;
+    double primalShift = reg, equalityShift = reg;
+    if (limitShift && retried) {
+      if (cancelledBorder) {
+        equalityShift = 8 * std::sqrt(std::numeric_limits<double>::epsilon());
+      } else {
+        primalShift = std::sqrt(reg * retryShift);
+        equalityShift = std::sqrt(primalShift * retryShift);
+        // Near a solution, active inequalities can drive the same
+        // small pivots through zero repeatedly. Once refinement uses
+        // the stricter RHS test, advance both shifts one stage while
+        // retaining the cap on near-boundary inequalities.
+        if (!diagNorm) {
+          primalShift = equalityShift;
+          equalityShift = retryShift;
+        }
+      }
+    }
     next = colPtr;
     work.head(N).setZero();
     // Cache the sparse buffers across the numeric sweep. In particular

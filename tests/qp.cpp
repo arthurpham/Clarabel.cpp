@@ -65,7 +65,11 @@ void largeBoundUnits() {
   V q(3), b(4);
   q << 0, -1, -1;
   b << 0, 1e6, 0, 2;
-  DefaultSolver<> solver(P, q, A, b, {ZeroConeT<>(1), NonnegativeConeT<>(3)});
+  // Keep exercising IPM scaling independently of the direct box solve.
+  DefaultSettings<> opt;
+  opt.presolve_enable = false;
+  const std::vector<SupportedConeT<>> cones{ZeroConeT<>(1), NonnegativeConeT<>(3)};
+  DefaultSolver<> solver(P, q, A, b, cones, opt);
   solved(solver);
   auto r = solver.solution();
   check(r.x.isApprox((V(3) << 1, 1, 2).finished(), 1e-7) &&
@@ -78,13 +82,78 @@ void largeBoundUnits() {
   // objective scaling. In particular the active bound must stay tight.
   b << 1, 1000, 0, 2;
   q << 0, -2, -1000;
-  DefaultSolver<> weak(P, q, A, b, {ZeroConeT<>(1), NonnegativeConeT<>(3)});
+  DefaultSolver<> weak(P, q, A, b, cones, opt);
   solved(weak);
   r = weak.solution();
   check((A * r.x + r.s - b).lpNorm<Eigen::Infinity>() < 1e-6 &&
             (P * r.x + q + A.transpose() * r.z).norm() < 1e-5 &&
             r.x[2] <= 2 + 1e-8 && std::abs(r.obj_val + 2000) < 2e-5,
         "weak curvature with large linear cost");
+}
+
+// Loose bounds must not mask a weak objective on a linked coordinate.
+void projectedIntervals() {
+  M P(3, 3), A(4, 3);
+  P.insert(0, 0) = 1e-9;
+  A.insert(0, 0) = 1;
+  A.insert(0, 1) = -1;
+  A.insert(1, 1) = 1;
+  A.insert(2, 1) = -1;
+  A.insert(3, 2) = 1;
+  const V b = Eigen::Vector4d(-1, 1e18, 0, 2);
+  const V q = Eigen::Vector3d(0, -3e-9, -1);
+  DefaultSolver<> solver(P, q, A, b, {ZeroConeT<>(1), NonnegativeConeT<>(3)});
+  solved(solver);
+  auto r = solver.solution();
+  check(r.iterations == 0 && (r.x - Eigen::Vector3d(3, 4, 2)).norm() < 1e-12 &&
+            (A * r.x + r.s - b).norm() < 1e-12 &&
+            (P * r.x + q + A.transpose() * r.z).norm() < 1e-12,
+        "weak curvature with a distant inactive bound");
+
+  // Inconsistent and unbounded intervals still need IPM certificates.
+  P.coeffRef(0, 0) = 1;
+  DefaultSolver<> empty(P, V::Zero(3), A, Eigen::Vector4d(0, 1, -2, 1e6),
+                        {ZeroConeT<>(1), NonnegativeConeT<>(3)});
+  empty.solve();
+  check(empty.info().status == Status::PrimalInfeasible,
+        "empty projected interval");
+  DefaultSolver<> ray(P, Eigen::Vector3d(0, 0, -1), A.topRows(3),
+                      Eigen::Vector3d(0, 1e6, 0),
+                      {ZeroConeT<>(1), NonnegativeConeT<>(2)});
+  ray.solve();
+  check(ray.info().status == Status::DualInfeasible,
+        "unbounded projected linear objective");
+
+  // A negative substitution swaps lower and upper bounds. The tied
+  // bounds on the last coordinate can support either sign of gradient.
+  M H(5, 5), B(8, 5);
+  H.insert(1, 1) = 2;
+  H.insert(3, 3) = 1;
+  B.insert(0, 0) = 2;
+  B.insert(0, 1) = 1;
+  B.insert(1, 1) = 1;
+  B.insert(1, 2) = -1;
+  B.insert(2, 3) = 3;
+  B.insert(3, 0) = 4;
+  B.insert(4, 2) = 1;
+  B.insert(5, 3) = 1;
+  B.insert(6, 4) = 1;
+  B.insert(7, 4) = -2;
+  V rhs(8), x(5);
+  rhs << 4, -1, 6, 4, 1e12, 3, 2, -4;
+  x << 1, 2, 3, 2, 2;
+  for (double sign : {1., -1.}) {
+    V g = V::Zero(5);
+    g[4] = sign;
+    DefaultSolver<> box(H, g, B, rhs, {ZeroConeT<>(3), NonnegativeConeT<>(5)});
+    solved(box);
+    auto result = box.solution();
+    check(result.iterations == 0 && result.x.isApprox(x, 1e-12) &&
+              result.z.tail(5).minCoeff() >= 0 &&
+              (B * result.x + result.s - rhs).norm() < 1e-12 &&
+              (H * result.x + g + B.transpose() * result.z).norm() < 1e-12,
+          "projected interval signs and equality duals");
+  }
 }
 
 void certificates() {
@@ -842,8 +911,10 @@ void weightedInitialBounds() {
   A.insert(2, 1) = -1;
   V b(3);
   b << 1000, 0, 0;
+  DefaultSettings<> opt;
+  opt.presolve_enable = false;
   DefaultSolver<> solver(P, V::Zero(2), A, b,
-                         {ZeroConeT<>(1), NonnegativeConeT<>(2)});
+                         {ZeroConeT<>(1), NonnegativeConeT<>(2)}, opt);
   solved(solver);
   auto r = solver.solution();
   check(std::abs(r.x[0] - b[0]) < 1e-7 && std::abs(r.x[1]) < 1e-7 &&
@@ -864,8 +935,10 @@ void largeInitialShifts() {
   A.insert(3, 1) = -1;
   V b(4);
   b << 0, 1e7, -9e6, 0;
+  DefaultSettings<> opt;
+  opt.presolve_enable = false;
   DefaultSolver<> solver(P, V::Ones(2), A, b,
-                         {ZeroConeT<>(1), NonnegativeConeT<>(3)});
+                         {ZeroConeT<>(1), NonnegativeConeT<>(3)}, opt);
   solved(solver);
   auto r = solver.solution();
   check((r.x.array() - 9e6).abs().maxCoeff() < 1e-5 &&
@@ -899,6 +972,7 @@ int main() {
   apiChecks();
   scalingSweep();
   small();
+  projectedIntervals();
   largeBoundUnits();
   certificates();
   synthetic();

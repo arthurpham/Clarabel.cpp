@@ -203,7 +203,10 @@ template <> void DefaultSolver<double>::solve() {
       return;
     }
   }
-  if (!conic && o.presolve_enable && (n >= 64 || m >= 64) &&
+  if (!conic && o.presolve_enable &&
+      (n >= 64 || m >= 64 ||
+       (m && P.nonZeros() <= n && A.nonZeros() / m < 2 &&
+        b.lpNorm<Eigen::Infinity>() > std::sqrt(o.equilibrate_max_scaling))) &&
       !termination_callback && !o.verbose && o.max_iter &&
       elapsed() < o.time_limit && solve_reduced(elapsed())) {
     I.solve_time = elapsed();
