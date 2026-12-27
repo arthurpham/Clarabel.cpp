@@ -1365,7 +1365,38 @@ void componentwiseResiduals() {
           "local stationarity with a shared multiplier");
 }
 
+// Dividing the first equation by its RHS would reduce both coefficients
+// below the infeasibility tolerance. A separate small bound must not
+// cause the solver to treat this feasible equation as a contradiction.
+void largeForcingRow() {
+  M P(2, 2), A(4, 2);
+  P.setIdentity();
+  A.insert(0, 0) = 1.;
+  A.insert(0, 1) = 1.;
+  A.insert(1, 0) = -1.;
+  A.insert(2, 1) = -1.;
+  A.insert(3, 1) = 1e-5;
+  V q(2), b(4);
+  q << 1e5, 0.;
+  b << 1e9, 0., 0., 1e-5;
+  for (bool presolve : {false, true}) {
+    // Also exercise cancellation in A'z after eliminating x[0].
+    if (presolve)
+      A.coeffRef(1, 0) = -1e5;
+    DefaultSettings<> opt;
+    opt.presolve_enable = presolve;
+    DefaultSolver<> solver(P, q, A, b, {ZeroConeT<>(1), NonnegativeConeT<>(3)},
+                           opt);
+    solved(solver);
+    const auto r = solver.solution();
+    check(std::abs(r.x.sum() - b[0]) <= 1e-8 * b[0] &&
+              std::abs(r.x[1] - 1.) <= (presolve ? 1e-8 : 1e-4),
+          "large equality with a small bound");
+  }
+}
+
 int main() {
+  largeForcingRow();
   componentwiseResiduals();
   boundStationarity();
   weightedInitialBounds();

@@ -181,7 +181,8 @@ presolve.
 
 In the early iterations of mixed QPs, the two predictor right-hand sides
 can use the direct factor solve when the static shift is within the
-feasibility tolerance. The corrector retains iterative refinement.
+feasibility tolerance. A pivot replacement or factorization retry restores
+refinement. The corrector right-hand side retains iterative refinement.
 Once the solver switches from its early normwise criterion to the strict
 right-hand-side test, the predictor also uses iterative refinement.
 

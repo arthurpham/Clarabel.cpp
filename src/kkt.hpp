@@ -55,7 +55,7 @@ class KKT {
   std::vector<int> auxSign;
   bool hasDenseBlocks = false;
   bool narrow = false;
-  bool retried = false, cancelledBorder = false;
+  bool retried = false, cancelledBorder = false, perturbed = false;
   bool hasLongColumns = false;
   double diagNorm = 0;
   static int extendedSize(int size, const std::vector<KKTBlock> &blocks) {
@@ -811,6 +811,7 @@ public:
       norm = std::max(norm, std::abs(d));
     }
     diagNorm = normwise ? norm : 0;
+    perturbed = false;
     double reg = opt.static_regularization_enable
                      ? opt.static_regularization_constant +
                            opt.static_regularization_proportional * norm
@@ -821,6 +822,7 @@ public:
     const bool retry = opt.static_regularization_enable &&
                        opt.dynamic_regularization_enable && reg < retryShift;
     if (!factorNumeric(reg, retry)) {
+      perturbed = true;
       if (normwise)
         retried = true;
       // A redundant equality can expose cancellation in a zero pivot's
@@ -1091,8 +1093,10 @@ private:
         d = sign * retryShift;
       }
       if (opt.dynamic_regularization_enable &&
-          sign * d < opt.dynamic_regularization_eps)
+          sign * d < opt.dynamic_regularization_eps) {
         d = sign * opt.dynamic_regularization_delta;
+        perturbed = true;
+      }
       if (sign * d <= 0)
         throw Failure{};
       dval[k] = d;
@@ -1113,7 +1117,8 @@ public:
     // unrelated diagonal makes the normwise residual appear small.
     const double shift = opt.static_regularization_constant +
                          opt.static_regularization_proportional * diagNorm;
-    const bool refine = !earlyPredictor || !diagNorm || shift > opt.tol_feas;
+    const bool refine = !earlyPredictor || !diagNorm || perturbed ||
+                        cancelledBorder || shift > opt.tol_feas;
     solvePanel<2>({&a, &b}, {&u, &v}, refine);
   }
 

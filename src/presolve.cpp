@@ -458,11 +458,21 @@ bool solveBox(const M &P, const V &q, const M &A, const V &b,
                      z.cwiseAbs().dot(s.cwiseAbs());
   if (!(gap + loss <= std::max(opt.tol_gap_abs, opt.tol_gap_rel * scale)))
     return false;
-  for (int j = 0; j < q.size(); ++j)
-    if (std::abs(gradient[j]) >
+  for (int j = 0; j < q.size(); ++j) {
+    const double limit =
         opt.tol_feas * std::max({1., std::abs(px[j]), std::abs(q[j]),
-                                 std::abs(atz[j])}))
+                                 std::abs(atz[j])});
+    if (std::abs(gradient[j]) <= limit)
+      continue;
+    // Large, opposing bound and equality multipliers can cancel in
+    // A'z. Allow roundoff in this dot product. The restored solution
+    // still has to pass the componentwise and global KKT checks.
+    double magnitude = 0;
+    for (M::InnerIterator a(A, j); a; ++a)
+      magnitude += std::abs(a.value() * z[a.row()]);
+    if (std::abs(gradient[j]) > limit + roundoff * magnitude)
       return false;
+  }
   for (int i = 0; i < b.size(); ++i) {
     if ((inequality[i] ? -s[i] : std::abs(s[i])) > opt.tol_feas)
       return false;
