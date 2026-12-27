@@ -56,6 +56,35 @@ void sparseCosts() {
   }
 }
 
+void diagonalCosts() {
+  constexpr int n = 65;
+  for (bool coupled : {false, true}) {
+    M P(n, n), A(n, n);
+    V expected = V::LinSpaced(n, 1., 2.);
+    for (int j = 0; j < n; ++j) {
+      A.insert(j, j) = -1.;
+      if (!coupled || j < n - 2)
+        P.insert(j, j) = 1. + j;
+    }
+    // Two missing diagonals and one symmetric pair still give n
+    // stored values. The full matrix must determine the gradient.
+    if (coupled) {
+      P.insert(0, 1) = .25;
+      expected.tail(2).setZero();
+    }
+    const V gradient = P.selfadjointView<Eigen::Upper>() * expected;
+    V q = -gradient;
+    if (coupled)
+      q.tail(2).setOnes();
+    DefaultSolver<> solver(P, q, A, V::Zero(n), {NonnegativeConeT<>(n)});
+    solved(solver);
+    const auto r = solver.solution();
+    check((r.x - expected).lpNorm<Eigen::Infinity>() < 1e-5 &&
+              std::abs(r.obj_val + .5 * expected.dot(gradient)) < 1e-5,
+          "diagonal and coupled quadratic costs");
+  }
+}
+
 void standardPositive() {
   constexpr int n = 64, m = 4;
   M P(n, n), A(m + n, n);
@@ -1113,6 +1142,7 @@ int main() {
   apiChecks();
   scalingSweep();
   small();
+  diagonalCosts();
   standardPositive();
   conflictingStandardRows();
   sparseCosts();

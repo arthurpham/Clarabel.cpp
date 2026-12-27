@@ -14,7 +14,7 @@ def run(exe, names):
         emit(["problem","samples","original","candidate","rust","base_iters","new_iters","rust_iters","base_ratio","ratio","vs_base","primal","dual","cost_error","identical"])
         for name in names:
             prob=maros.load(Path("data")/(name+".mat"))
-            repeats=36 if len(prob[1])<260 else 12
+            repeats=48 if name in ['QPCBOEI1','QSCORPIO'] else (36 if len(prob[1])<260 else 12)
             pairs=list(compare_qp32.compare(rust,(Path('baseline.exe'),Path(exe+'.exe')),prob,repeats))
             times=[median(s[5] for s in solver) for solver in zip(*pairs)]
             o,c,r=times
