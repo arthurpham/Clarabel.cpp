@@ -1,119 +1,77 @@
-name: Measure equality certificates and singular recovery against main and Rust
+name: Pair Linux x86, Windows x64 and macOS ARM64 native solves
 on:
   push:
     branches: [perf/x64-native-sweep]
 permissions:
   contents: read
-  actions: read
-env:
-  OPENBLAS_NUM_THREADS: 1
-  OMP_NUM_THREADS: 1
-  PYTHONUTF8: '1'
-defaults:
-  run:
-    shell: bash
 jobs:
-  build:
+  paired:
+    name: ${{ matrix.toolchain }}
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2022, ubuntu-24.04]
-        bits: [32, 64]
+        include:
+          - os: windows-2022
+            toolchain: x64-MSVC
+          - os: ubuntu-24.04
+            toolchain: x86-GCC
+          - os: macos-15
+            toolchain: ARM64-AppleClang
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      PYTHONUTF8: '1'
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 76325f2ea66e9d51ea38a90751ba94b85da56888
+          path: baseline
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: qpsolvers/maros_meszaros_qpbenchmark
+          ref: afa738d9a66aca7f5ae223034c72f2e9c6866aff
+          path: maros-data
+          sparse-checkout: data
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Get Linux 32-bit support
-        if: runner.os == 'Linux' && matrix.bits == 32
+      - name: Install Linux multilib
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y g++-multilib
-      - name: Compile Release candidate
+      - name: Build both revisions on this runner
         run: |
-          python -m pip install cmeel-eigen==3.4.1
+          python -m pip install cmeel-eigen==3.4.1 clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
           prefix=$(python -c 'import sysconfig, pathlib; print((pathlib.Path(sysconfig.get_path("purelib")) / "cmeel.prefix").as_posix())')
-          case "$RUNNER_OS-${{ matrix.bits }}" in
-            Windows-32) target=(-A Win32) ;;
-            Windows-64) target=(-A x64) ;;
-            Linux-32)   target=(-DCMAKE_CXX_FLAGS="-m32 -msse2 -mfpmath=sse") ;;
-            *)          target=() ;;
+          bits=64
+          case "${{ matrix.toolchain }}" in
+            x64-MSVC) target=(-A x64) ;;
+            x86-GCC) target=(-DCMAKE_CXX_FLAGS="-m32 -msse2 -mfpmath=sse"); bits=32 ;;
+            ARM64-AppleClang) target=() ;;
           esac
-          run=build
-          ext=""
-          if [[ "$RUNNER_OS" == Windows ]]; then run=build/Release; ext=".exe"; fi
-          git rev-parse HEAD
-          cmake -S . -B build "${target[@]}" -DCMAKE_PREFIX_PATH="$prefix" -DCMAKE_BUILD_TYPE=Release -DCLARABEL_EXPECTED_BITS=${{ matrix.bits }} -DCLARABEL_REFERENCE_TESTS=ON
-          cmake --build build --parallel 3 --config Release --target benchmark_driver reference_driver
-      - uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: 52106049412
-          name: drivers-${{ matrix.os }}-${{ matrix.bits }}
-          path: bin
-      - name: Pair the new build with the previous main and Rust executables
+          for src in baseline .; do
+            git -C "$src" rev-parse HEAD
+            cmake -S "$src" -B "$src/build" "${target[@]}" -DCMAKE_PREFIX_PATH="$prefix" \
+              -DCMAKE_BUILD_TYPE=Release -DCLARABEL_EXPECTED_BITS="$bits" -DCLARABEL_REFERENCE_TESTS=ON
+            cmake --build "$src/build" --config Release --parallel 2 --target benchmark_driver reference_driver
+          done
+      - name: Alternate solves and verify accuracy
         run: |
-          run=build
-          ext=""
-          if [[ "$RUNNER_OS" == Windows ]]; then run=build/Release; ext=".exe"; fi
-          cp bin/benchmark_driver.exe bin/baseline.exe
-          cp bin/reference_driver.exe bin/base_ref.exe
-          cp "$run/benchmark_driver$ext" bin/benchmark_driver.exe
-          cp "$run/reference_driver$ext" bin/reference_driver.exe
-      - uses: actions/upload-artifact@v4
-        with:
-          name: drivers-${{ matrix.os }}-${{ matrix.bits }}
-          path: bin/
-          retention-days: 10
-  measure:
-    needs: build
-    if: always() && !cancelled()
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-2022, ubuntu-24.04]
-        bits: [32, 64]
-        sample: [0, 1, 2]
-        include:
-          - {os: ubuntu-24.04, bits: 64, sample: 3}
-          - {os: ubuntu-24.04, bits: 64, sample: 4}
-          - {os: windows-2022, bits: 64, sample: 3}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 35
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: drivers-${{ matrix.os }}-${{ matrix.bits }}
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Identify CPU and install comparison tools
-        run: |
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            echo "CPU $(powershell.exe -NoProfile -Command '(Get-CimInstance Win32_Processor).Name' | head -1)"
-          else
-            echo "CPU $(lscpu | sed -n 's/^Model name: *//p' | head -1)"
-            chmod +x ./*.exe
-          fi
-          python -m pip install clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
-      - name: Three-way setup and solve in all six orders
-        run: |
-          sed -i 's/Win32 {name}/MEASURE {name}/' compare_qp32.py
-          python compare_qp32.py baseline.exe benchmark_driver.exe official.exe data --cases DTOC3 --repeats 60 --output dtoc3.csv
-          sed 's/^/DETAIL /' dtoc3.csv
-          python compare_qp32.py baseline.exe benchmark_driver.exe official.exe data --cases AUG2D AUG2DC AUG3D AUG3DC QPILOTNO QGFRDXPN QGROW15 QRECIPE QSC205 QPCBOEI1 Q25FV47 QSCORPIO --repeats 18 --output controls.csv
-      - name: Full standard QP set
-        if: matrix.bits == 64 && matrix.sample < 3
-        run: python fullqp.py standard ${{ matrix.sample }}
-      - name: Complete the nine large QPs
-        if: matrix.bits == 64 && matrix.sample == 3
-        run: |
-          python fullqp.py large 0
+          dir=build
+          if [[ "$RUNNER_OS" == Windows ]]; then dir=build/Release; fi
+          uname -m
+          python benchmarks/compare_builds.py "baseline/$dir" "$dir" maros-data/data --repeats 24
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: measured-${{ matrix.os }}-${{ matrix.bits }}-${{ matrix.sample }}
-          path: '*.csv'
-          retention-days: 30
+          name: comparison-${{ matrix.toolchain }}
+          path: comparison.csv
+          retention-days: 10
