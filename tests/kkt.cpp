@@ -28,6 +28,32 @@ void checkEquilibrationBounds() {
     throw std::runtime_error("incorrect equilibration limits or zero row");
 }
 
+// A mixed problem with a large nonzero equality RHS. The rows no
+// longer share one scale, so check the full transformation explicitly.
+void checkMixedScaling() {
+  constexpr int n = 64;
+  M P(n, n), A(n + 1, n);
+  P.insert(1, 1) = 10.;
+  for (int j = 0; j < n; ++j) {
+    A.insert(0, j) = 1.;
+    A.insert(j + 1, j) = -1.;
+  }
+  V q = 10. * V::Unit(n, 0), b = V::Ones(n + 1);
+  b[0] = 1000.;
+  const V originalQ = q, originalB = b;
+  std::vector<bool> inequalities(n + 1, true);
+  inequalities[0] = false;
+  Scaling sc(P, q, A, b, {}, inequalities);
+  if (!sc.balanced || !b.isApprox(sc.e.cwiseProduct(originalB)) ||
+      !q.isApprox(sc.cost * sc.d.cwiseProduct(originalQ)) ||
+      std::abs(P.coeff(1, 1) - 10 * sc.cost * sc.d[1] * sc.d[1]) > 1e-12)
+    throw std::runtime_error("inconsistent mixed QP scaling");
+  for (int j = 0; j < n; ++j)
+    if (std::abs(A.coeff(0, j) - sc.e[0] * sc.d[j]) > 1e-12 ||
+        std::abs(A.coeff(j + 1, j) + sc.e[j + 1] * sc.d[j]) > 1e-12)
+      throw std::runtime_error("inconsistent equality or inequality scaling");
+}
+
 // The nearly singular block forces a retry because the initial shift
 // rounds away. Its scale must not overwhelm the unrelated unit pivot.
 void checkRetryScale() {
@@ -258,6 +284,7 @@ void checkPair(int n, unsigned refinements, bool expanded) {
 
 int main() {
   checkEquilibrationBounds();
+  checkMixedScaling();
   checkRetryScale();
   checkRefinementScale();
   checkFactorColumns();

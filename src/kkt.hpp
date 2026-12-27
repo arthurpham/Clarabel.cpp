@@ -909,11 +909,18 @@ private:
                   std::array<V *, Width> result) {
     Panel<Width> base(work.data(), Width, N), sol(x.data(), Width, N),
         res(residual.data(), Width, N), tmp(trial.data(), Width, N);
+    // Cache the buffers across the permutation loops. The paired RHS
+    // uses consecutive slots, including two zeros for auxiliary pivots.
+    const int *index = perm.indices().data();
+    const double *left = rhs.front()->data(), *right = rhs.back()->data();
+    double *start = sol.data(), *saved = base.data();
     for (int j = 0; j < N; ++j) {
-      int i = perm.indices()[j];
-      for (int c = 0; c < Width; ++c)
-        sol(c, j) = base(c, j) = i < original ? (*rhs[c])[i] : 0;
+      const int i = index[j];
+      start[Width * j] = saved[Width * j] = i < original ? left[i] : 0;
+      if constexpr (Width == 2)
+        start[2 * j + 1] = saved[2 * j + 1] = i < original ? right[i] : 0;
     }
+    auto *currentPoint = &sol, *candidatePoint = &tmp;
     substitute<Width>(sol.data());
     if (opt.iterative_refinement_enable && opt.iterative_refinement_max_iter) {
       auto norm = computeResidual<Width>(sol, base, res);
@@ -924,8 +931,8 @@ private:
       // since no subsequent candidate can be strictly smaller than zero.
       for (unsigned i = 0; i < opt.iterative_refinement_max_iter; ++i) {
         substitute<Width>(res.data());
-        tmp = sol + res;
-        const auto nextNorm = computeResidual<Width>(tmp, base, res);
+        *candidatePoint = *currentPoint + res;
+        const auto nextNorm = computeResidual<Width>(*candidatePoint, base, res);
         bool more = false;
         std::array<bool, Width> accept{};
         const bool finite = finiteEntries(res.data(), res.size());
@@ -955,8 +962,13 @@ private:
           if (candidate > limit && candidate <= guard[c] && diagNorm > 0) {
             // The backward error alone can hide a large correction
             // when disjoint rows have very different magnitudes.
-            const double point = tmp.row(c).abs().maxCoeff();
-            const double step = (tmp.row(c) - sol.row(c)).abs().maxCoeff();
+            double point = 0, step = 0;
+            const double *a = candidatePoint->data() + c;
+            const double *b = currentPoint->data() + c;
+            for (int k = 0; k < N; ++k) {
+              point = std::max(point, std::abs(a[Width * k]));
+              step = std::max(step, std::abs(a[Width * k] - b[Width * k]));
+            }
             const double scale =
                 opt.iterative_refinement_reltol * diagNorm * point;
             if (std::isfinite(scale) &&
@@ -971,25 +983,31 @@ private:
             norm[c] = 0;
         }
         if (accept.front() && accept.back()) {
-          sol = tmp;
+          // A whole panel can be accepted without copying it. Partial
+          // acceptance must leave the other direction untouched.
+          std::swap(currentPoint, candidatePoint);
         } else {
           for (int c = 0; c < Width; ++c)
             if (accept[c])
-              sol.row(c) = tmp.row(c);
+              currentPoint->row(c) = candidatePoint->row(c);
         }
         if (!more)
           break;
       }
     }
-    if (!finiteEntries(sol.data(), sol.size()))
+    if (!finiteEntries(currentPoint->data(), sol.size()))
       throw Failure{};
     for (int c = 0; c < Width; ++c)
       result[c]->resize(original);
+    double *u = result.front()->data(), *v = result.back()->data();
+    const double *out = currentPoint->data();
     for (int j = 0; j < N; ++j) {
-      int i = perm.indices()[j];
-      if (i < original)
-        for (int c = 0; c < Width; ++c)
-          (*result[c])[i] = sol(c, j);
+      const int i = index[j];
+      if (i < original) {
+        u[i] = out[Width * j];
+        if constexpr (Width == 2)
+          v[i] = out[2 * j + 1];
+      }
     }
   }
 };

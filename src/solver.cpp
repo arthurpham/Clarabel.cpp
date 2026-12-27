@@ -394,6 +394,17 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
       S = f.array() + 1;
       Z.setOnes();
     } else {
+      // For a purely quadratic objective a large equality RHS can make
+      // the initial least-squares point violate the lower bounds by
+      // the same scale. Penalize bound residuals more heavily in this
+      // first system. The subsequent Newton systems use the actual s/z.
+      double initialRatio = 1;
+      if (normwise && o.equilibrate_enable && o.equilibrate_max_iter &&
+          H.nonZeros() && H.nonZeros() < n && g.isZero(0) && f.minCoeff() >= 0 &&
+          f.maxCoeff() > std::sqrt(o.equilibrate_max_scaling)) {
+        initialRatio = std::max(o.equilibrate_min_scaling, 1 / f.maxCoeff());
+        h *= initialRatio;
+      }
       kkt.factor(h, {}, rowOnly, normwise);
       V init = kkt.solve(constant);
       X = init.head(n);
@@ -402,12 +413,28 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
       double shiftS = 0, shiftZ = 0;
       for (auto [i, count] : ranges) {
         const auto part = Z.segment(i, count);
-        shiftS = std::max(shiftS, 1 + part.maxCoeff());
+        shiftS = std::max(shiftS, 1 + initialRatio * part.maxCoeff());
         shiftZ = std::max(shiftZ, 1 - part.minCoeff());
       }
+      // A large common shift can make the initial complementarity
+      // scale as the product of two outliers. When both shifts exceed
+      // the equilibration range, limit this growth on rebalanced QPs
+      // and when the equality multipliers dominate the dual scale.
+      const double limit = o.equilibrate_max_scaling;
+      const bool clip =
+          normwise && o.equilibrate_enable && o.equilibrate_max_iter &&
+          std::min(shiftS, shiftZ) > limit &&
+          (sc.balanced || Z.lpNorm<Eigen::Infinity>() >
+                              std::sqrt(limit) * std::max(shiftS, shiftZ));
       for (auto [i, count] : ranges) {
-        S.segment(i, count).array() = shiftS - Z.segment(i, count).array();
-        Z.segment(i, count).array() += shiftZ;
+        S.segment(i, count).array() =
+            shiftS - initialRatio * Z.segment(i, count).array();
+        if (clip)
+          // Floor each multiplier at the geometric mean of the
+          // ordinary unit margin and the full global shift.
+          Z.segment(i, count) = Z.segment(i, count).cwiseMax(std::sqrt(shiftZ));
+        else
+          Z.segment(i, count).array() += shiftZ;
       }
     }
     // Keep heap allocations out of the polyhedral iteration. Reuse the

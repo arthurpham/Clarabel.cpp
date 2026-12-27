@@ -831,7 +831,52 @@ void singletonFallback() {
         "singleton fallback and dual recovery");
 }
 
+// The pure quadratic has no curvature along the second coordinate.
+// The least-squares bound weight changes the starting point only.
+void weightedInitialBounds() {
+  M P(2, 2), A(3, 2);
+  P.insert(0, 0) = 1;
+  A.insert(0, 0) = 1;
+  A.insert(0, 1) = -1;
+  A.insert(1, 0) = -1;
+  A.insert(2, 1) = -1;
+  V b(3);
+  b << 1000, 0, 0;
+  DefaultSolver<> solver(P, V::Zero(2), A, b,
+                         {ZeroConeT<>(1), NonnegativeConeT<>(2)});
+  solved(solver);
+  auto r = solver.solution();
+  check(std::abs(r.x[0] - b[0]) < 1e-7 && std::abs(r.x[1]) < 1e-7 &&
+            std::abs(r.z[2] - b[0]) < 1e-7,
+        "weighted initialization must preserve the bound and its dual");
+}
+
+void largeInitialShifts() {
+  // The least-squares point lies below the lower bound while the
+  // redundant nonnegativity row has a large positive slack.
+  M P(2, 2), A(4, 2);
+  P.insert(0, 0) = 1e-10;
+  P.insert(1, 1) = 1e-10;
+  A.insert(0, 0) = 1;
+  A.insert(0, 1) = -1;
+  A.insert(1, 0) = 1;
+  A.insert(2, 0) = -1;
+  A.insert(3, 1) = -1;
+  V b(4);
+  b << 0, 1e7, -9e6, 0;
+  DefaultSolver<> solver(P, V::Ones(2), A, b,
+                         {ZeroConeT<>(1), NonnegativeConeT<>(3)});
+  solved(solver);
+  auto r = solver.solution();
+  check((r.x.array() - 9e6).abs().maxCoeff() < 1e-5 &&
+            std::abs(r.z[2] - 2.0018) < 1e-8 &&
+            r.z.tail(3).minCoeff() >= 0,
+        "large initial shifts and active lower bound");
+}
+
 int main() {
+  weightedInitialBounds();
+  largeInitialShifts();
   singletonFallback();
   affinePresolve();
   explicitResiduals();

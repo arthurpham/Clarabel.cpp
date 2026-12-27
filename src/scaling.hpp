@@ -121,7 +121,7 @@ struct Scaling {
 private:
   // Ruiz equilibrates the matrix. Large right-hand sides can still leave
   // a badly scaled initial point for the homogeneous embedding.
-  void balanceRhs(M &P, V &q, const M &A, V &b, const DefaultSettings<> &opt,
+  void balanceRhs(M &P, V &q, M &A, V &b, const DefaultSettings<> &opt,
                   const std::vector<bool> &inequality) {
     const double rhs = b.lpNorm<Eigen::Infinity>();
     const double threshold = std::sqrt(opt.equilibrate_max_scaling);
@@ -175,6 +175,36 @@ private:
       return;
     const double cap = std::min(opt.equilibrate_max_scaling / d.maxCoeff(),
                                 e.minCoeff() / opt.equilibrate_min_scaling);
+    // With appreciable curvature, avoid growing the Hessian quadratically.
+    // If Ruiz contracted the cost without enlarging any columns, use a
+    // binary change of units to bring down the RHS. Scale equations down
+    // further to limit Schur growth from regularization-only pivots.
+    if (!homogeneous && rhs <= opt.equilibrate_max_scaling && cost <= .5 &&
+        d.maxCoeff() <= 1 && q.size() >= 32 &&
+        4 * peak >= q.lpNorm<Eigen::Infinity>()) {
+      // x = 8 y. Divide all rows by 8, equality rows by another 4
+      // and the objective by 32, so the Hessian grows only twofold.
+      if (cap < 32 || cost / opt.equilibrate_min_scaling < 32 ||
+          (rhs / 8) * opt.tol_feas > 1)
+        return;
+      for (int i = 0; i < b.size(); ++i)
+        if (!inequality[i]) {
+          b[i] /= 4;
+          e[i] /= 4;
+        }
+      for (int j = 0; j < A.cols(); ++j)
+        for (M::InnerIterator a(A, j); a; ++a)
+          if (!inequality[a.row()])
+            a.valueRef() /= 4;
+      P *= 2;
+      q /= 4;
+      b /= 8;
+      d *= 8;
+      e /= 8;
+      cost /= 32;
+      balanced = true;
+      return;
+    }
     // x = t y and row scaling by 1/t leave A unchanged. With
     // homogeneous equations also divide the cost by t to balance
     // the Hessian against the bounds. For weak curvature damp the
