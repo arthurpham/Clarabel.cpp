@@ -329,6 +329,12 @@ template <> void DefaultSolver<double>::solve() {
       // step can stall unnecessarily on a mixed cone boundary.
       if (!small || pass) {
         retry.max_step_fraction = std::min(o.max_step_fraction, .95);
+        // Near an optimum the diagonal shift can dominate a nearly
+        // active direction. On the final small-system retry reduce the
+        // shift, keeping the usual pivot safeguards and refinement.
+        if (small && pass && previous.status == Status::AlmostSolved &&
+            o.static_regularization_enable && o.dynamic_regularization_enable)
+          retry.static_regularization_constant *= .01;
       } else if (o.max_step_fraction > .95 &&
                  o.max_iter - I.iterations >= 2 * stallThreshold) {
         // An unscaled iterate may keep making tiny improvements without
