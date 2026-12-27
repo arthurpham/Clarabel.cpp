@@ -225,7 +225,7 @@ ratios. All native checks still apply, and other exceptions fail the job.
 ## Conic stress tests
 
 Run `python benchmarks/cone_stress.py build/reference_driver` to check
-3,000 cases each for second-order, exponential, power and mixed cones.
+10,000 cases each for second-order, exponential, power and mixed cones.
 Use `--count` to vary the number per family. Each problem has its own
 seed, so a larger run retains all earlier cases. The CSV records each
 solver's status, iteration count and the first check that failed.

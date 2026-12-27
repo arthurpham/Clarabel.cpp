@@ -282,7 +282,8 @@ template <> void DefaultSolver<double>::solve() {
         I.status != Status::InsufficientProgress &&
         I.status != Status::AlmostSolved && !(conic && ray))
       break;
-    if (pass && conic && !small && I.ktratio <= 1)
+    if (pass && conic &&
+        (small ? o.max_step_fraction <= .95 : I.ktratio <= 1))
       break;
     const bool conservative = (ray && !small) || pass;
     // For overdetermined active faces, first try a few Newton corrections.
@@ -326,13 +327,23 @@ template <> void DefaultSolver<double>::solve() {
       retry.equilibrate_enable = false;
       // On small sparse systems first change only the scaling. A shorter
       // step can stall unnecessarily on a mixed cone boundary.
-      if (!small || pass)
+      if (!small || pass) {
         retry.max_step_fraction = std::min(o.max_step_fraction, .95);
+      } else if (o.max_step_fraction > .95 &&
+                 o.max_iter - I.iterations >= 2 * stallThreshold) {
+        // An unscaled iterate may keep making tiny improvements without
+        // reaching a certificate. Reserve iterations for a damped retry.
+        retry.max_iter = I.iterations + (o.max_iter - I.iterations) / 2;
+      }
     }
     const auto attempt = pass && !conic ? IpmMode::ScaleRhs : IpmMode::Recovery;
     const auto result = solve_ipm(attempt, elapsed(), retry);
     if (!conic)
       next = result;
+    // Only the local attempt reached its limit. The outer loop still
+    // enforces both caller-supplied budgets before the next attempt.
+    if (I.status == Status::MaxIterations && retry.max_iter < o.max_iter)
+      I.status = Status::InsufficientProgress;
     if (preserve && (I.status == Status::NumericalError ||
                      I.status == Status::InsufficientProgress ||
                      I.status == Status::MaxTime ||

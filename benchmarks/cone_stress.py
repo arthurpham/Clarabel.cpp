@@ -146,7 +146,7 @@ def compare(driver, data, settings):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("driver", type=Path)
-    parser.add_argument("--count", type=int, default=3000, help="cases per family")
+    parser.add_argument("--count", type=int, default=10000, help="cases per family")
     parser.add_argument("--output", type=Path, default="cone-stress.csv")
     args = parser.parse_args()
     if args.count < 1:
