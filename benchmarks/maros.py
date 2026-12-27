@@ -80,7 +80,7 @@ def reference(timeout, p, q, a, b, e, *, regularization=None):
     return str(r.status), r.obj_val, r.r_prim, r.r_dual, r.iterations, r.solve_time
 
 
-SMOKE = ("AUG3DQP CVXQP1_S DUAL1 HS35 HS118 PRIMAL1 QAFIRO QPCBLEND "
+SMOKE = ("AUG3DQP CVXQP1_S DTOC3 DUAL1 HS35 HS118 PRIMAL1 QAFIRO QPCBLEND "
          "QRECIPE QSC205").split()
 
 
