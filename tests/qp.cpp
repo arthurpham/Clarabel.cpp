@@ -100,6 +100,33 @@ void standardPositive() {
   }
 }
 
+// Two copies of the same equation differ in the RHS by less than
+// tol_feas. A fixed-tau iterate can satisfy the residual tolerance
+// while the embedding still detects the conflicting equations.
+void conflictingStandardRows() {
+  constexpr int n = 64, m = 8;
+  M P(n, n), A(m + n, n);
+  P.setIdentity();
+  for (int j = 0; j < n; ++j) {
+    if (j % m == 0) {
+      A.insert(0, j) = 1.;
+      A.insert(1, j) = 1.;
+    } else if (j % m > 1)
+      A.insert(j % m, j) = 1.;
+    A.insert(m + j, j) = -1.;
+  }
+  V b = V::Zero(n + m);
+  b.head(m).setOnes();
+  b[0] += std::ldexp(1., -33);
+  DefaultSolver<> solver(P, V::Constant(n, .1), A, b,
+                         {ZeroConeT<>(m), NonnegativeConeT<>(n)});
+  solver.solve();
+  const auto status = solver.info().status;
+  check(status == Status::PrimalInfeasible ||
+            status == Status::AlmostPrimalInfeasible,
+        "conflicting standard-form equations");
+}
+
 void small() {
   M P(2, 2), A(2, 2);
   P.insert(0, 0) = 2;
@@ -1087,6 +1114,7 @@ int main() {
   scalingSweep();
   small();
   standardPositive();
+  conflictingStandardRows();
   sparseCosts();
   projectedIntervals();
   contradictoryFixedRows();
