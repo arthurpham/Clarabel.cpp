@@ -16,14 +16,50 @@ struct Scaling {
       : d(V::Ones(q.size())), e(V::Ones(b.size())) {
     if (!opt.equilibrate_enable || !opt.equilibrate_max_iter)
       return;
-    if (rowOnly) {
-      // A Ruiz column multiplier can swamp the original curvature
-      // along weakly constrained directions. On restart leave primal
-      // variables and the objective in their original units and reduce
-      // only the rows whose largest coefficient exceeds one.
+    // On recovery keep the primal variables and curvature in their
+    // original units. On mixed QPs also consider row scaling if both
+    // the constraint matrix and the RHS exceed the scaling range.
+    const double maxScale = opt.equilibrate_max_scaling;
+    const bool extreme = !rowOnly && !inequality.empty() &&
+                         b.lpNorm<Eigen::Infinity>() > maxScale &&
+                         std::find(inequality.begin(), inequality.end(), false) !=
+                             inequality.end() &&
+                         std::find(inequality.begin(), inequality.end(), true) !=
+                             inequality.end();
+    if (extreme)
+      e.setZero();
+    if (rowOnly || extreme) {
       for (int j = 0; j < A.cols(); ++j)
         for (M::InnerIterator it(A, j); it; ++it)
           e[it.row()] = std::max(e[it.row()], std::abs(it.value()));
+    }
+    if (extreme) {
+      // A large RHS on an equality or a negative upper bound can
+      // force large variables. Scaling such a row by the RHS could
+      // shrink all its coefficients to the certificate tolerance.
+      bool safe = e.maxCoeff() > maxScale, weak = false;
+      for (int i = 0; i < e.size(); ++i) {
+        const double rhs = std::abs(b[i]);
+        if ((!inequality[i] || b[i] < 0) && rhs > maxScale * e[i])
+          safe = false;
+        e[i] = std::max(e[i], rhs);
+        weak |= e[i] > 0 && e[i] < opt.equilibrate_min_scaling;
+      }
+      // If rows of [A b] span both ends of the scaling range, Ruiz
+      // column scaling can suppress curvature in weak directions. Scale
+      // the entire row together and damp the cost by its square root.
+      // Retain ordinary Ruiz scaling when the cost is already bounded.
+      const double norm = q.lpNorm<Eigen::Infinity>();
+      if (safe && weak && norm > 1) {
+        cost = std::max(opt.equilibrate_min_scaling, 1 / std::sqrt(norm));
+        q *= cost;
+        P *= cost;
+        e = e.cwiseMax(1 / maxScale);
+        rowOnly = true;
+      } else
+        e.setOnes();
+    }
+    if (rowOnly) {
       e = e.cwiseInverse();
       b.array() *= e.array();
       for (int j = 0; j < A.cols(); ++j)

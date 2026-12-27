@@ -70,7 +70,11 @@ jobs:
         if: runner.os == 'Windows'
         run: ctest --test-dir build-clang -C Release --verbose
       - name: Check singular QPs against known optima and compare with Rust
-        run: python benchmarks/singular.py "${DRIVER/benchmark_driver/reference_driver}"
+        run: |
+          python benchmarks/singular.py "${DRIVER/benchmark_driver/reference_driver}"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python benchmarks/singular.py build-clang/Release/reference_driver.exe --output singular-clang.csv
+          fi
       - name: Fetch pinned Maros–Mészáros data
         uses: actions/checkout@v4
         with:
@@ -120,7 +124,7 @@ jobs:
             python benchmarks/native32.py "$rust" build-clang/Release/benchmark_driver.exe \
               build-clang/Release/reference_driver.exe maros-data/data native32-clang.csv --compiler ClangCL
           fi
-      - name: Check KKT conditions and independent objective bounds on 20 difficult QPs
+      - name: Check KKT conditions and independent objective bounds on 40 difficult QPs
         run: |
           options=()
           if [[ "$RUNNER_OS" == Linux && "${{ matrix.bits }}" == 64 ]]; then
@@ -141,7 +145,7 @@ jobs:
         with:
           name: maros-meszaros-${{ matrix.os }}-${{ matrix.bits }}
           path: |
-            singular.csv
+            singular*.csv
             bounds*.csv
             smoke.csv
             timing.csv

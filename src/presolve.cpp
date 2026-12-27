@@ -458,11 +458,21 @@ bool solveBox(const M &P, const V &q, const M &A, const V &b,
                      z.cwiseAbs().dot(s.cwiseAbs());
   if (!(gap + loss <= std::max(opt.tol_gap_abs, opt.tol_gap_rel * scale)))
     return false;
-  for (int j = 0; j < q.size(); ++j)
-    if (std::abs(gradient[j]) >
+  for (int j = 0; j < q.size(); ++j) {
+    const double limit =
         opt.tol_feas * std::max({1., std::abs(px[j]), std::abs(q[j]),
-                                 std::abs(atz[j])}))
+                                 std::abs(atz[j])});
+    if (std::abs(gradient[j]) <= limit)
+      continue;
+    // Large, opposing bound and equality multipliers can cancel in
+    // A'z. Allow roundoff in this dot product. The restored solution
+    // still has to pass the componentwise and global KKT checks.
+    double magnitude = 0;
+    for (M::InnerIterator a(A, j); a; ++a)
+      magnitude += std::abs(a.value() * z[a.row()]);
+    if (std::abs(gradient[j]) > limit + roundoff * magnitude)
       return false;
+  }
   for (int i = 0; i < b.size(); ++i) {
     if ((inequality[i] ? -s[i] : std::abs(s[i])) > opt.tol_feas)
       return false;
@@ -1105,22 +1115,49 @@ template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
   return accept_reduced(sub.stats, px, ax);
 }
 
-// A large cost in one column can hide a stationarity error in another.
-// A singleton bound changes exactly one gradient component. Only decrease
-// its nonnegative multiplier, so complementarity cannot increase.
+// A global residual can be small because of large entries in unrelated
+// rows or columns. Test backward errors in the original coordinates. Use
+// cheap lower bounds on the denominators before computing absolute products.
 template <>
-void DefaultSolver<double>::refine_bound_duals(const V &px, const V &atz,
-                                               double tau) {
+bool DefaultSolver<double>::check_qp_solution(const V &px, const V &ax,
+                                              const V &atz, double tau) {
   const double tol = settings.tol_feas;
-  auto accurate = [&](int j, double v) {
+  V rowScale;
+  for (int i = 0; i < A.rows(); ++i) {
+    // ax already includes the slack. Only positive inequality violations
+    // count against primal feasibility.
+    const double r = ax[i] - b[i];
+    const double error = inequality[i] ? r - s[i] : std::abs(r);
+    if (error <= tol * std::max(1., std::abs(b[i])))
+      continue;
+    if (!rowScale.size())
+      rowScale = A.cwiseAbs() * x.cwiseAbs() + b.cwiseAbs();
+    if (error > tol * std::max(1., rowScale[i]))
+      return false;
+  }
+  auto accurate = [&](int j, double v, const V &multipliers) {
+    const double error = std::abs(px[j] + q[j] + v);
     const double scale = std::abs(px[j]) + std::abs(q[j]) + std::abs(v);
-    return std::abs(px[j] + q[j] + v) <= tol * std::max(1., scale);
+    if (error <= tol * std::max(1., scale))
+      return true;
+    double sum = std::abs(q[j]);
+    for (M::InnerIterator p(P, j); p; ++p)
+      sum += std::abs(p.value() * x[p.row()]);
+    for (M::InnerIterator a(A, j); a; ++a)
+      sum += std::abs(a.value() * multipliers[a.row()]);
+    return error <= tol * std::max(1., sum);
   };
+  // Each singleton bound changes exactly one gradient component.
+  // Minimize the combined changes to the dual cost and complementarity.
+  // If a column cannot be repaired, keep iterating.
   V candidate;
   std::vector<int> counts;
   for (int j = 0; j < A.cols(); ++j) {
-    if (accurate(j, atz[j]))
+    if (accurate(j, atz[j], z))
       continue;
+    // Restored points (tau == 0) and observed iterates are read-only.
+    if (!tau || termination_callback || settings.verbose)
+      return false;
     if (!candidate.size()) {
       counts.resize(A.rows());
       for (int k = 0; k < A.nonZeros(); ++k)
@@ -1128,49 +1165,57 @@ void DefaultSolver<double>::refine_bound_duals(const V &px, const V &atz,
       candidate = z;
     }
     const double error = px[j] + q[j] + atz[j];
-    bool corrected = false;
+    int best = -1;
+    double change = std::numeric_limits<double>::infinity(), delta = 0;
     for (M::InnerIterator a(A, j); a; ++a) {
       const int i = a.row();
-      if (counts[i] != 1 || !inequality[i] || b[i] < 0 || a.value() == 0)
+      if (counts[i] != 1 || !inequality[i] || a.value() == 0)
         continue;
       const double decrement = error / a.value();
-      if (decrement > 0 && decrement <= z[i]) {
-        candidate[i] -= decrement;
-        corrected = true;
-        break;
+      const double impact = std::abs(decrement) * (std::abs(b[i]) + s[i]);
+      if (decrement <= z[i] && impact < change) {
+        best = i;
+        change = impact;
+        delta = decrement;
       }
     }
-    if (!corrected)
-      return;
+    if (best < 0)
+      return false;
+    candidate[best] -= delta;
   }
   if (!candidate.size())
-    return;
+    return true;
 
   // Check the rounded update in the original coordinates before committing.
   const V updated = A.transpose() * candidate;
   for (int j = 0; j < A.cols(); ++j)
-    if (!accurate(j, updated[j]))
-      return;
+    if (!accurate(j, updated[j], candidate))
+      return false;
   const double nz = candidate.norm(), natz = updated.norm();
   const double nq = q.lpNorm<Eigen::Infinity>();
   const double dual = (px + q + updated).norm();
   const double residual = dual / std::max(1., nq + x.norm() + nz);
   const double cost = -.5 * x.dot(px) - b.dot(candidate);
   const double gap = std::abs(stats.cost_primal - cost);
-  const double relative =
-      gap / std::max(1., std::min(std::abs(stats.cost_primal), std::abs(cost)));
+  const double scale =
+      std::max(1., std::min(std::abs(stats.cost_primal), std::abs(cost)));
+  const double relative = gap / scale;
+  const double complementarity = s.dot(candidate);
   const double ray = natz * tau / std::max(1., nz * tau);
-  if (!std::isfinite(dual + nz + natz + gap + ray) ||
+  if (!std::isfinite(dual + nz + natz + gap + ray + complementarity) ||
       dual > tol * std::max({1., nq, px.norm(), natz}) ||
       residual >= stats.res_dual || cost < stats.cost_dual ||
-      gap > stats.gap_abs || relative > stats.gap_rel)
-    return;
+      gap > stats.gap_abs || relative > stats.gap_rel ||
+      complementarity >
+          std::max(settings.tol_gap_abs, settings.tol_gap_rel * scale))
+    return false;
   z.swap(candidate);
   stats.cost_dual = cost;
   stats.gap_abs = gap;
   stats.gap_rel = relative;
   stats.res_dual = residual;
   stats.res_primal_inf = ray;
+  return true;
 }
 
 template <>
@@ -1204,6 +1249,11 @@ bool DefaultSolver<double>::accept_reduced(const DefaultInfo<> &info,
       dual > tol * std::max({1., nq, npx, natz}) ||
       std::max(result.gap_abs, complementarity) >
           std::max(settings.tol_gap_abs, settings.tol_gap_rel * scale))
+    return false;
+  if (!conic && std::max(primal, dual) > tol &&
+      std::find(inequality.begin(), inequality.end(), true) !=
+          inequality.end() &&
+      !check_qp_solution(px, ax + s, atz, 0))
     return false;
   stats = result;
   return true;

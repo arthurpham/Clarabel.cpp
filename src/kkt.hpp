@@ -55,7 +55,7 @@ class KKT {
   std::vector<int> auxSign;
   bool hasDenseBlocks = false;
   bool narrow = false;
-  bool retried = false, cancelledBorder = false;
+  bool retried = false, cancelledBorder = false, perturbed = false;
   bool hasLongColumns = false;
   double diagNorm = 0;
   static int extendedSize(int size, const std::vector<KKTBlock> &blocks) {
@@ -811,6 +811,7 @@ public:
       norm = std::max(norm, std::abs(d));
     }
     diagNorm = normwise ? norm : 0;
+    perturbed = false;
     double reg = opt.static_regularization_enable
                      ? opt.static_regularization_constant +
                            opt.static_regularization_proportional * norm
@@ -821,6 +822,7 @@ public:
     const bool retry = opt.static_regularization_enable &&
                        opt.dynamic_regularization_enable && reg < retryShift;
     if (!factorNumeric(reg, retry)) {
+      perturbed = true;
       if (normwise)
         retried = true;
       // A redundant equality can expose cancellation in a zero pivot's
@@ -1091,8 +1093,10 @@ private:
         d = sign * retryShift;
       }
       if (opt.dynamic_regularization_enable &&
-          sign * d < opt.dynamic_regularization_eps)
+          sign * d < opt.dynamic_regularization_eps) {
         d = sign * opt.dynamic_regularization_delta;
+        perturbed = true;
+      }
       if (sign * d <= 0)
         throw Failure{};
       dval[k] = d;
@@ -1107,14 +1111,21 @@ public:
     return result;
   }
   void solve(const V &rhs, V &result) { solvePanel<1>({&rhs}, {&result}); }
-  void solvePair(const V &a, V &u, const V &b, V &v) {
-    solvePanel<2>({&a, &b}, {&u, &v});
+  void solvePair(const V &a, V &u, const V &b, V &v,
+                 bool earlyPredictor = false) {
+    // A large regularization shift can swamp a weak pivot even when an
+    // unrelated diagonal makes the normwise residual appear small.
+    const double shift = opt.static_regularization_constant +
+                         opt.static_regularization_proportional * diagNorm;
+    const bool refine = !earlyPredictor || !diagNorm || perturbed ||
+                        cancelledBorder || shift > opt.tol_feas;
+    solvePanel<2>({&a, &b}, {&u, &v}, refine);
   }
 
 private:
   template <int Width>
   void solvePanel(std::array<const V *, Width> rhs,
-                  std::array<V *, Width> result) {
+                  std::array<V *, Width> result, bool refine = true) {
     Panel<Width> base(work.data(), Width, N), sol(x.data(), Width, N),
         res(residual.data(), Width, N), tmp(trial.data(), Width, N);
     // Cache the buffers across the permutation loops. The paired RHS
@@ -1130,7 +1141,8 @@ private:
     }
     auto *currentPoint = &sol, *candidatePoint = &tmp;
     substitute<Width>(sol.data());
-    if (opt.iterative_refinement_enable && opt.iterative_refinement_max_iter) {
+    if (refine && opt.iterative_refinement_enable &&
+        opt.iterative_refinement_max_iter) {
       auto norm = computeResidual<Width>(sol, base, res);
       std::array<double, Width> tol, guard{};
       tol.fill(opt.iterative_refinement_abstol);

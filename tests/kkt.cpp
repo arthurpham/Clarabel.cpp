@@ -56,6 +56,7 @@ void checkMixedScaling() {
   constexpr int n = 64;
   M P(n, n), A(n + 1, n);
   P.insert(1, 1) = 10.;
+  P.makeCompressed();
   for (int j = 0; j < n; ++j) {
     A.insert(0, j) = 1.;
     A.insert(j + 1, j) = -1.;
@@ -162,6 +163,9 @@ void checkRefinementScale() {
         !v.isApprox(kkt.solve(b), 1e-14) ||
         !((u - a).norm() <= limit && (.01 * v - b).norm() <= limit))
       throw std::runtime_error("unrelated KKT diagonal masked a residual");
+    kkt.solvePair(a, u, b, v, true);
+    if ((u - a).norm() > limit || (.01 * v - b).norm() > limit)
+      throw std::runtime_error("large shift contaminated a predictor");
   }
 }
 

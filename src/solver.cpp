@@ -655,11 +655,10 @@ DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
       reducedFeasible = productCheck(o.reduced_tol_feas) &&
                         rowCheck(o.reduced_tol_feas);
       if (meetsTolerance(o.tol_feas, o.tol_gap_abs, o.tol_gap_rel)) {
-        if (productCheck(o.tol_feas) && rowCheck(o.tol_feas)) {
+        if (productCheck(o.tol_feas) && rowCheck(o.tol_feas) &&
+            (!mixed || std::max(primal, dual) <= o.tol_feas ||
+             check_qp_solution(px, ax, atz, tau))) {
           I.status = Status::Solved;
-          if (mixed && dual > o.tol_feas && o.presolve_enable &&
-              !termination_callback && !o.verbose)
-            refine_bound_duals(px, atz, tau);
           break;
         }
         // Let the current scaling finish a nearly converged solve.
@@ -751,7 +750,9 @@ DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
       if (fixedTau) {
         kkt.solve(rhs, v);
       } else {
-        kkt.solvePair(constant, w, rhs, v);
+        // In the early normwise phase allow an approximate predictor.
+        // Always refine the corrector and both solves near convergence.
+        kkt.solvePair(constant, w, rhs, v, normwise);
       }
       auto wx = w.head(n), wz = w.tail(m);
       double rt = 0, den = 0;

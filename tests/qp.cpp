@@ -1336,7 +1336,68 @@ void boundStationarity() {
   }
 }
 
+void componentwiseResiduals() {
+  // The first lower bound makes the global residual small even when the
+  // second variable violates its much smaller bound.
+  M P(2, 2), A(2, 2);
+  P.setIdentity();
+  A = -P;
+  V q(2), b(2);
+  q << 0., 1e4;
+  b << -1e5, 0.;
+  DefaultSolver<> bounds(P, q, A, b, {NonnegativeConeT<>(2)});
+  solved(bounds);
+  check(bounds.solution().x[1] >= -1e-8, "small bound next to a large bound");
+
+  // A shared multiplier cannot be corrected independently for one
+  // variable. Both components must satisfy stationarity together.
+  M H(3, 3), C(1, 3);
+  H.setIdentity();
+  C.insert(0, 1) = -1.;
+  C.insert(0, 2) = -1.;
+  V g(3);
+  g << -1e3, 1., 1.;
+  DefaultSolver<> coupled(H, g, C, V::Zero(1), {NonnegativeConeT<>(1)});
+  solved(coupled);
+  const auto r = coupled.solution();
+  for (int j : {1, 2})
+    check(std::abs(r.x[j] + g[j] - r.z[0]) <= 1e-8,
+          "local stationarity with a shared multiplier");
+}
+
+// Dividing the first equation by its RHS would reduce both coefficients
+// below the infeasibility tolerance. A separate small bound must not
+// cause the solver to treat this feasible equation as a contradiction.
+void largeForcingRow() {
+  M P(2, 2), A(4, 2);
+  P.setIdentity();
+  A.insert(0, 0) = 1.;
+  A.insert(0, 1) = 1.;
+  A.insert(1, 0) = -1.;
+  A.insert(2, 1) = -1.;
+  A.insert(3, 1) = 1e-5;
+  V q(2), b(4);
+  q << 1e5, 0.;
+  b << 1e9, 0., 0., 1e-5;
+  for (bool presolve : {false, true}) {
+    // Also exercise cancellation in A'z after eliminating x[0].
+    if (presolve)
+      A.coeffRef(1, 0) = -1e5;
+    DefaultSettings<> opt;
+    opt.presolve_enable = presolve;
+    DefaultSolver<> solver(P, q, A, b, {ZeroConeT<>(1), NonnegativeConeT<>(3)},
+                           opt);
+    solved(solver);
+    const auto r = solver.solution();
+    check(std::abs(r.x.sum() - b[0]) <= 1e-8 * b[0] &&
+              std::abs(r.x[1] - 1.) <= (presolve ? 1e-8 : 1e-4),
+          "large equality with a small bound");
+  }
+}
+
 int main() {
+  largeForcingRow();
+  componentwiseResiduals();
   boundStationarity();
   weightedInitialBounds();
   largeInitialShifts();
