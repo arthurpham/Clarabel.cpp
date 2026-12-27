@@ -307,6 +307,19 @@ void checkFactorColumns() {
       const V solution = kkt.solve(rhs);
       if (!((P * solution - rhs).norm() <= 1e-12 * rhs.norm()))
         throw std::runtime_error("unrefined factor solve residual too large");
+
+      // Long columns can share a tail after the leading 3x3 block.
+      // Keep refinement off so an incorrect row offset or lane stride
+      // cannot be hidden by a correction.
+      const V second = rhs.reverse().eval();
+      V u, v;
+      kkt.solvePair(rhs, u, second, v);
+      if (!u.isApprox(solution, 1e-13) ||
+          !((P * v - second).norm() <= 1e-12 * second.norm()))
+        throw std::runtime_error("unrefined paired factor solve failed");
+      kkt.solvePair(V::Zero(n), v, rhs, u);
+      if (!v.isZero(0) || !u.isApprox(solution, 1e-13))
+        throw std::runtime_error("zero right-hand side affected paired solve");
     }
   }
 }
