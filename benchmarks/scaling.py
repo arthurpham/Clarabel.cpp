@@ -2,25 +2,17 @@
 import sys
 from pathlib import Path
 
-import numpy as np
-import scipy.sparse as sp
-
-from maros import load, native, reference
+from maros import load, native, normalize_equalities, reference
 
 
 def check(driver, data, name):
     problem = load(data / f"{name}.mat")
     cpp = native(driver, 120, *problem)
-    p, q, a, b, e = problem
     if name == "BOYD2":
         # The default Rust run reaches its iteration limit. Use an equivalent
         # reference problem with normalized equations. C++ sees the raw input.
-        norms = abs(a[:e]).max(axis=1).toarray().ravel()
-        scale = np.ones(len(b))
-        scale[:e] = 1 / np.where(norms > 0, norms, 1)
-        a = (sp.diags(scale) @ a).tocsc()
-        b = scale * b
-    rust = reference(120, p, q, a, b, e)
+        problem = normalize_equalities(*problem)
+    rust = reference(120, *problem)
     error = abs(cpp[1] - rust[1]) / max(1., abs(rust[1]))
     print(name, "C++", cpp, "Rust", rust, "scaled cost error", error)
     if not (cpp[0] == rust[0] == "Solved" and error <= 1e-6 and

@@ -65,7 +65,16 @@ def native(executable, timeout, p, q, a, b, e, *, vectors=False):
     return answer
 
 
-def reference(timeout, p, q, a, b, e, *, regularization=None):
+def normalize_equalities(p, q, a, b, e):
+    if not e:
+        return p, q, a, b, e
+    norms = abs(a[:e]).max(axis=1).toarray().ravel()
+    scaling = np.ones(b.size)
+    scaling[:e] = 1. / np.where(norms == 0., 1., norms)
+    return p, q, (sp.diags(scaling) @ a).tocsc(), scaling * b, e
+
+
+def reference_solution(timeout, p, q, a, b, e, *, regularization=None):
     options = clarabel.DefaultSettings()
     options.verbose = False
     options.max_threads = 1
@@ -76,7 +85,11 @@ def reference(timeout, p, q, a, b, e, *, regularization=None):
         options.tol_ktratio = 1e-12
         options.tol_feas = options.tol_gap_rel = options.tol_gap_abs = 1e-10
     cones = [clarabel.ZeroConeT(e), clarabel.NonnegativeConeT(b.size - e)]
-    r = clarabel.DefaultSolver(p, q, a, b, cones, options).solve()
+    return clarabel.DefaultSolver(p, q, a, b, cones, options).solve()
+
+
+def reference(timeout, p, q, a, b, e, *, regularization=None):
+    r = reference_solution(timeout, p, q, a, b, e, regularization=regularization)
     return str(r.status), r.obj_val, r.r_prim, r.r_dual, r.iterations, r.solve_time
 
 
@@ -144,12 +157,7 @@ def main():
         for path in paths:
             problem = load(path)
             if args.normalize_equalities:
-                p, q, a, b, e = problem
-                if e:
-                    norms = abs(a[:e]).max(axis=1).toarray().ravel()
-                    scaling = np.ones(b.size)
-                    scaling[:e] = 1. / np.where(norms == 0., 1., norms)
-                    problem = p, q, (sp.diags(scaling) @ a).tocsc(), scaling * b, e
+                problem = normalize_equalities(*problem)
             rust = reference(args.timeout, *problem, regularization=args.reference_shift)
             try:
                 cpp = native(args.driver, args.timeout, *problem)

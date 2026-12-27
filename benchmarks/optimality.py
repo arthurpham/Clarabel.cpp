@@ -8,7 +8,7 @@ import scipy.sparse as sp
 from scipy.optimize import linprog
 from scipy.sparse.linalg import spsolve
 
-from maros import load, native, reference
+from maros import load, native, normalize_equalities, reference, reference_solution
 
 
 def boyd_bounds(p, q, a, b, e, x, z):
@@ -121,6 +121,11 @@ def bounds(name, problem, obj, x, z):
     elif name == "POWELL20":
         # The cyclic difference inequalities sum to 0 <= 0. Every row
         # binds. Centering the resulting sequence minimizes its norm.
+        identity = sp.eye(q.size, format="csr")
+        differences = identity - identity[np.roll(np.arange(q.size), -1)]
+        if (e or (p - identity).nnz or np.any(q) or
+                (a - differences).nnz or b.sum() != 0):
+            raise ValueError("Expected a closed cycle with identity Hessian")
         feasible = np.r_[0., -np.cumsum(b[:-1])]
         feasible -= feasible.mean()
         lower = cost(feasible)
@@ -144,28 +149,90 @@ def bounds(name, problem, obj, x, z):
     return lower, cost(feasible)
 
 
+def kkt_errors(problem, x, z):
+    """Check individual equations before aggregating, in the original units."""
+    p, q, a, b, e = problem
+    p = p + sp.triu(p, k=1).T
+    residual = a @ x - b
+    violation = np.r_[abs(residual[:e]), np.maximum(0., residual[e:])]
+    px = p @ x
+    gradient = px + q + a.T @ z
+    # Scale each row and column by its own absolute contributions. Unrelated
+    # large costs, bounds and multipliers must not hide a local failure.
+    rows = np.maximum(1., abs(a) @ abs(x) + abs(b))
+    cols = np.maximum(1., abs(p) @ abs(x) + abs(q) + abs(a.T) @ abs(z))
+    primal = x @ (.5 * px + q)
+    dual = -.5 * (x @ px) - b @ z
+    scale = max(1., abs(primal))
+    return dict(feasibility=np.max(violation / rows),
+                stationarity=np.max(abs(gradient) / cols),
+                complementarity=np.sum(abs(residual[e:] * z[e:])) / scale,
+                gap=abs(primal - dual) / scale)
+
+
+def compare_reference(name, problem, lower, upper):
+    """Keep the original outcome separate from the sensitivity experiment."""
+    def error(value):
+        return max(abs(value - upper), abs(value - lower)) / max(1., abs(upper))
+
+    r = reference_solution(180, *problem)
+    status = str(r.status)
+    result = dict(rust_status=status, rust_objective=r.obj_val, rust_primal=r.r_prim,
+                  rust_dual=r.r_dual, rust_iterations=r.iterations,
+                  rust_scaled_error=error(r.obj_val), rust_ray_residual=None)
+    # An infeasibility certificate is a ray, not a primal-dual iterate.
+    if status in ("PrimalInfeasible", "AlmostPrimalInfeasible"):
+        _, _, a, b, e = problem
+        z = np.asarray(r.z)
+        result["rust_ray_residual"] = (np.linalg.norm(a.T @ z) / (-b @ z)
+                                       if b @ z < 0 and np.all(z[e:] >= 0) else np.inf)
+        metrics = {}
+    elif status in ("DualInfeasible", "AlmostDualInfeasible"):
+        metrics = {}
+    else:
+        metrics = kkt_errors(problem, np.asarray(r.x), np.asarray(r.z))
+    for key in ("feasibility", "stationarity", "complementarity", "gap"):
+        result["rust_" + key] = metrics.get(key)
+    print(f"  Rust {status}, objective {r.obj_val:.12g}, scaled error {error(r.obj_val):.3g}",
+          flush=True)
+
+    result.update(diagnostic=None, diagnostic_status=None, diagnostic_objective=None,
+                  diagnostic_scaled_error=None)
+    if not (status == "Solved" and error(r.obj_val) <= 1e-6 and
+            0 <= r.r_prim <= 1e-8 and 0 <= r.r_dual <= 1e-8):
+        if name in ("BOYD1", "BOYD2"):
+            method = "normalize equalities"
+            retry = reference(180, *normalize_equalities(*problem))
+        else:
+            shift = 1e-14 if name.startswith("LISWET") or name == "YAO" else 1e-10
+            method = f"static shift {shift:g} and tighter tolerances"
+            retry = reference(180, *problem, regularization=shift)
+        result.update(diagnostic=method, diagnostic_status=retry[0],
+                      diagnostic_objective=retry[1], diagnostic_scaled_error=error(retry[1]))
+        print(f"  Rust diagnostic ({method}) {retry[0]}, scaled error {error(retry[1]):.3g}",
+              flush=True)
+    return result
+
+
 def check(driver, path, compare):
     problem = load(path)
     obj, x, z = native(driver, 180, *problem, vectors=True)
     name = path.stem
+    metrics = kkt_errors(problem, x, z)
+    if np.any(z[problem[-1]:] < 0) or not all(v <= 1e-8 for v in metrics.values()):
+        raise AssertionError(f"{name} invalid KKT solution: {metrics}")
     lower, upper = bounds(name, problem, obj, x, z)
     scale = max(1., abs(upper))
     error = max(abs(upper - lower), abs(obj - upper), abs(obj - lower)) / scale
     print(f"{name} objective {obj:.12g}, bounds [{lower:.12g}, {upper:.12g}], "
-          f"scaled error {error:.3g}", flush=True)
-    if not error <= 1e-6:
+          f"scaled error {error:.3g}, stationarity {metrics['stationarity']:.3g}", flush=True)
+    if not error <= 1e-8:
         raise AssertionError(f"{name} objective outside tolerance")
     result = dict(problem=name, cpp_objective=obj, lower=lower, upper=upper,
                   cpp_scaled_error=error)
+    result.update({"cpp_" + key: value for key, value in metrics.items()})
     if compare:
-        # Keep the default reference outcome even on a failed solve.
-        # Only the independent checks above decide the native regression.
-        status, value, rp, rd, iterations, _ = reference(180, *problem)
-        discrepancy = max(abs(value - upper), abs(value - lower)) / scale
-        result.update(rust_status=status, rust_objective=value, rust_primal=rp,
-                      rust_dual=rd, rust_iterations=iterations, rust_scaled_error=discrepancy)
-        print(f"  Rust {status}, objective {value:.12g}, scaled error {discrepancy:.3g}",
-              flush=True)
+        result.update(compare_reference(name, problem, lower, upper))
     return result
 
 
@@ -174,7 +241,7 @@ if __name__ == "__main__":
     parser.add_argument("driver")
     parser.add_argument("data", type=Path)
     parser.add_argument("--reference", action="store_true",
-                        help="Also report default Rust results against the same bounds")
+                        help="Report default Rust results and separate diagnostic retries")
     parser.add_argument("--output", type=Path, help="Write the independent objective checks to CSV")
     args = parser.parse_args()
     names = ["BOYD1", "BOYD2", "QBORE3D", "QSHARE1B", "QSIERRA", "UBH1",

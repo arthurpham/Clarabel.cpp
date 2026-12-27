@@ -70,9 +70,10 @@ jobs the reference still uses the 64-bit Python wheel.
 
 ## Independent checks
 
-The Linux x64 job checks the native objective against independent bounds on
-20 problems, including all 15 disagreements observed in a default QDLDL
-run against Rust 0.11.1. Run the same checks from the repository root.
+Each Linux, Windows and macOS build checks the native solution against
+independent bounds on 20 problems, including all 15 disagreements observed
+in a default QDLDL run against Rust 0.11.1. The Linux x64 job also runs
+the reference diagnostics. Run the same checks from the repository root.
 
 ```sh
 python benchmarks/optimality.py build/benchmark_driver ../maros-data/data --reference --output bounds.csv
@@ -80,10 +81,22 @@ python benchmarks/optimality.py build/benchmark_driver ../maros-data/data --refe
 
 The script requires a native Solved result, reported residuals at most
 1e-8 and agreement among the objective and both bounds within
-`1e-6 * max(1, abs(upper))`. The optional reference columns show the
-default Rust status and its objective error against the same bounds.
-For failed reference solves the iterate can be infeasible, and the
-objective may be undefined. No retry changes the default comparison.
+`1e-8 * max(1, abs(upper))`. It also reconstructs the KKT conditions
+from the returned vectors and the original data. It requires nonnegative
+inequality multipliers and checks the following errors against 1e-8.
+
+- Divide each constraint violation by the corresponding entry of
+  `|A||x| + |b|` and each stationarity error by the corresponding entry
+  of `|P||x| + |q| + |Aᵀ||z|`. Floor each denominator at one.
+- Check the absolute objective gap and sum of absolute inequality
+  complementarity products, each divided by `max(1, abs(objective))`.
+
+The optional reference columns retain the default Rust result. For a
+primal infeasibility claim, check the sign conditions and report
+`||Aᵀz||₂ / (−bᵀz)` for the ray. A failed solve can return an infeasible
+iterate or an undefined objective. If the default result misses the usual
+comparison criteria, separate diagnostic columns report a Rust retry as
+described below. These retries never enter timing or default match counts.
 
 - For BOYD1 and BOYD2, dualize only the equalities. For BOYD1 the
   remaining problem separates into scalar quadratics with a lower
@@ -105,8 +118,6 @@ objective may be undefined. No retry changes the default comparison.
   samples and check feasibility after interpolation. Its objective is
   an upper bound. Since the Hessian is the identity, a dual lower bound
   is `-0.5 * ||q + Aᵀz||² - bᵀz` for any cone-feasible multiplier vector.
-  Check that both bounds and the reported objective agree to 1e-6
-  relative to the larger of one and the absolute feasible objective.
 
 These are floating-point checks. The script reports the objective and
 bounds for each problem. To rerun selected cases with the default Rust
@@ -132,10 +143,12 @@ python benchmarks/maros.py build/benchmark_driver ../maros-data/data --cases YAO
 - BOYD1 and BOYD2 returned AlmostSolved and MaxIterations in Rust.
   Normalizing nonzero equality rows and right-hand sides by each row's
   maximum absolute coefficient preserves the feasible set. This option
-  transforms both solvers' inputs. The bounds check uses the original rows.
+  transforms both solvers' inputs in `maros.py`. In `optimality.py` only
+  the diagnostic Rust solve uses normalized rows.
 - Rust returned AlmostSolved on YAO, seven LISWET problems and QSIERRA.
   POWELL20 was reported primal infeasible despite the feasible sequence
-  above. For these and the three cost disagreements, a smaller Rust
+  above. Its normalized ray residual was 3.10e-6. For these and the
+  three cost disagreements, a smaller Rust
   static shift with tighter tolerances recovered agreement in this run.
   The diagnostic changes only the reference shift, feasibility and gap
   tolerances (1e-10), and κ/τ tolerance (1e-12). Smaller shifts can
@@ -145,6 +158,13 @@ python benchmarks/maros.py build/benchmark_driver ../maros-data/data --cases YAO
   `zᵀ(b − Ax)` and `xᵀ(Px + q + Aᵀz)` cancel, as on QBORE3D and
   QSHARE1B. An independent objective check also catches errors on
   poorly conditioned problems such as UBH1.
+
+On QSIERRA a global residual can hide inaccuracies in individual bound
+multipliers. The native solver checks for this after convergence. Where
+possible it reduces multipliers on single-variable inequalities to restore
+local stationarity. It retains the correction only if every column passes,
+the normalized dual residual improves and neither gap increases. This
+leaves the primal variables and primal objective unchanged.
 
 The reference CTest also constructs 100 seeded rank-deficient QPs with
 rescaled rows and narrow or zero-width intervals, and 100 exponential
