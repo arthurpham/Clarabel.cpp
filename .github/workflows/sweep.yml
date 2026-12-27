@@ -1,9 +1,10 @@
-name: Native x64 Clarabel.rs and Clarabel.cpp on Linux and Windows
+name: Native x64 cone comparisons on Linux and Windows
 on:
   push:
     branches: [perf/x64-native-sweep]
 permissions:
   contents: read
+  actions: read
 env:
   OPENBLAS_NUM_THREADS: 1
   OMP_NUM_THREADS: 1
@@ -23,43 +24,60 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: qpsolvers/maros_meszaros_qpbenchmark
-          ref: afa738d9a66aca7f5ae223034c72f2e9c6866aff
-          path: maros-data
-          sparse-checkout: data
-          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Build native C++ Release executables
+      - name: Use single-thread OpenBLAS for the official SDP feature on Linux
+        if: runner.os == 'Linux'
         run: |
-          mkdir -p bin/data
-          python -m pip install cmeel-eigen==3.4.1
-          prefix=$(python -c 'import sysconfig, pathlib; print((pathlib.Path(sysconfig.get_path("purelib")) / "cmeel.prefix").as_posix())')
-          target=()
-          dir=build
+          mkdir -p bin
+          sudo apt-get update -qq
+          sudo apt-get install -y libopenblas-dev
+      - name: Use LP64 OpenBLAS for the official SDP feature on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force bin
+          "scipy==1.10.1 --hash=sha256:43b8e0bcb877faf0abfb613d51026cd5cc78918e9530e375727bf0625c82788f" | Out-File -Encoding ascii wheel.txt
+          python -m pip download --only-binary=:all: --platform win_amd64 --python-version 311 --no-deps --require-hashes -r wheel.txt
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python -m zipfile -e scipy-1.10.1-cp311-cp311-win_amd64.whl wheel
+          Copy-Item wheel/scipy.libs/libopenblas*.dll bin/openblas.dll
+          "LIBRARY openblas.dll","EXPORTS" | Set-Content -Encoding ascii openblas.def
+          foreach ($kind in @("s", "d")) {
+            foreach ($fn in @("syevr","potrf","potrs","gesdd","gesvd","gemm","gemv","symv","syrk","syr2k","gesv")) {
+              "$kind$fn`_" | Add-Content -Encoding ascii openblas.def
+            }
+          }
+          $tool = Get-ChildItem 'C:/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Tools/MSVC/*/bin/Hostx64/x64/lib.exe' | Sort-Object FullName | Select-Object -Last 1
+          & $tool.FullName /def:openblas.def /machine:x64 /out:openblas.lib
+      - name: Compile the official x64 Rust solver with SDP support
+        run: |
           ext=""
-          if [[ "$RUNNER_OS" == Windows ]]; then target=(-A x64); dir=build/Release; ext=".exe"; fi
-          cmake -S . -B build "${target[@]}" -DCMAKE_PREFIX_PATH="$prefix" -DCMAKE_BUILD_TYPE=Release -DCLARABEL_EXPECTED_BITS=64 -DCLARABEL_REFERENCE_TESTS=ON
-          cmake --build build --parallel 3 --config Release --target benchmark_driver reference_driver
-          cp "$dir/benchmark_driver$ext" bin/benchmark_driver.exe
-          cp "$dir/reference_driver$ext" bin/reference_driver.exe
-          cp benchmarks/*.py bin/
-          cp maros-data/data/*.mat bin/data/
-      - name: Compile Rust Clarabel 0.11.1 for the same architecture
-        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            ext=".exe"
+            export RUSTFLAGS="-Lnative=$(pwd -W) -ldylib=openblas"
+          else
+            export RUSTFLAGS="-ldylib=openblas"
+          fi
           rustc -Vv
-          ext=""
-          if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
-          cargo build --manifest-path benchmarks/rust32/Cargo.toml --target-dir build-rust --release
-          cp build-rust/release/clarabel-reference32$ext bin/official.exe
-          bin/official.exe < /dev/null
-          cp benchmarks/rust32/Cargo.lock bin/
+          cargo build --manifest-path benchmarks/rust32/Cargo.toml --target-dir build-rust --features clarabel/sdp,clarabel/blas-src,clarabel/lapack-src --release
+          cp build-rust/release/clarabel-reference32$ext bin/sdp.exe
+          bin/sdp.exe < /dev/null
+          cp benchmarks/rust32/Cargo.lock bin/sdp.lock
+      - name: Retrieve matching C++ Release binaries from the QP build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for i in {1..18}; do
+            if gh run download 52092033431 --name "drivers-${{ matrix.os }}" --dir qp; then break; fi
+            sleep 15
+          done
+          cp qp/reference_driver.exe bin/
+          cp benchmarks/*.py bin/
       - uses: actions/upload-artifact@v4
         with:
-          name: drivers-${{ matrix.os }}
+          name: cones-${{ matrix.os }}
           path: bin/
           retention-days: 7
   measure:
@@ -68,14 +86,13 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-2022, ubuntu-24.04]
-        size: [large, standard]
         sample: [0, 1, 2]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: drivers-${{ matrix.os }}
+          name: cones-${{ matrix.os }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -88,16 +105,16 @@ jobs:
             chmod +x ./*.exe
           fi
           python -m pip install clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
-      - name: Alternate complete native setup and solve on the same host
-        run: python fullqp.py ${{ matrix.size }} ${{ matrix.sample }}
-      - name: Independently verify 20 difficult QPs
-        if: matrix.size == 'standard'
+      - name: Check 318 cone cases against native Rust
         run: |
-          python optimality.py ./benchmark_driver.exe data --output bounds.csv
-          sed 's/^/BROW /' bounds.csv
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y libopenblas0
+          fi
+          python fullcone.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: results-${{ matrix.os }}-${{ matrix.size }}-${{ matrix.sample }}
+          name: cones-${{ matrix.os }}-${{ matrix.sample }}
           path: '*.csv'
           retention-days: 30
