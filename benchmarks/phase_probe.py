@@ -50,7 +50,7 @@ struct Scope {
         'src/solver.cpp':[
             ('Scaling sc(H,','phases::timer.enter(phases::scaling);\n  Scaling sc(H,'),
             ('KKT kkt(H,', 'phases::timer.enter(phases::symbolic);\n  KKT kkt(H,'),
-            ('  x.setZero();\n  s.setZero();','  phases::timer.enter(phases::other);\n  x.setZero();\n  s.setZero();'),
+            ('  const bool denseAsymmetric =','  phases::timer.enter(phases::other);\n  const bool denseAsymmetric ='),
             ('      validIterate = false;', '      phases::timer.enter(phases::residuals);\n      validIterate = false;'),
             ('      for (auto [i, count] : ranges) {\n        auto sl', '      phases::timer.enter(phases::rhs);\n      for (auto [i, count] : ranges) {\n        auto sl'),
             ('      auto wx =', '      phases::timer.enter(phases::direction);\n      auto wx ='),
@@ -73,7 +73,7 @@ struct Scope {
 
 def report(exe,data):
     print("PROW problem,microseconds,iters,"+",".join(labels)+","+",".join("n_"+k for k in labels))
-    for name in ['QSHARE2B', 'QSCFXM1', 'QSCFXM3', 'QGFRDXPN', 'QSCFXM2', 'QBANDM', 'QFFFFF80', 'LOTSCHD', 'QCAPRI', 'QSCSD8', 'QPILOTNO', 'QSCSD6', 'QSCORPIO', 'QAFIRO', 'QPCBOEI1', 'DTOC3', 'QBRANDY']:
+    for name in ['QSCSD6', 'QSCSD8', 'QSCFXM2', 'QAFIRO', 'QSCORPIO', 'QPCBOEI1', 'DTOC3', 'QSCSD1', 'QPILOTNO', 'QGFRDXPN', 'QGROW15']:
         problem = maros.load(Path(data)/(name+'.mat'))
         args = maros.encode(*problem)+'120\n'*9
         run = subprocess.run([exe,'--stream'],input=args,capture_output=True,text=True,check=True)

@@ -20,6 +20,86 @@ void solved(DefaultSolver<> &solver) {
         "convergence");
   check(solver.info().gap_rel <= 1e-8, "gap");
 }
+// Use nonconsecutive Hessian columns and an off-diagonal entry.
+// Check both sides of the sparse product threshold. The variables
+// with positive cost attain their individual lower bounds at zero.
+void sparseCosts() {
+  constexpr int n = 64;
+  for (int count : {3, n / 4, n / 4 + 1}) {
+    M P(n, n), A(n + 2, n);
+    V expected = V::Zero(n), q = V::Constant(n, 2.);
+    for (int k = 0; k < count; ++k) {
+      const int i = (n - 1 + 19 * k) % n;
+      P.insert(i, i) = 2.;
+      expected[i] = k + 1;
+      q[i] = 0;
+    }
+    P.insert(37, n - 1) = .5;
+    const V gradient = P.selfadjointView<Eigen::Upper>() * expected;
+    q -= gradient;
+    for (int j = 0; j < n; ++j) {
+      A.insert(0, j) = 1.;
+      A.insert(j + 1, j) = -1.;
+    }
+    A.insert(n + 1, n - 1) = 1.;
+    V b = V::Zero(n + 2);
+    b[0] = expected.sum();
+    b[n + 1] = 9000.;
+    DefaultSolver<> solver(P, q, A, b,
+                           {ZeroConeT<>(1), NonnegativeConeT<>(n + 1)});
+    solved(solver);
+    const auto r = solver.solution();
+    const double optimum = -.5 * expected.dot(gradient);
+    check((r.x - expected).lpNorm<Eigen::Infinity>() < 1e-6 &&
+              std::abs(r.obj_val - optimum) < 1e-8 * std::abs(optimum),
+          "sparse quadratic objective");
+  }
+}
+
+void standardPositive() {
+  constexpr int n = 64, m = 4;
+  M P(n, n), A(m + n, n);
+  P.setIdentity();
+  V b = V::Zero(m + n);
+  b.head(m) << 1, 2, 3, 4;
+  for (int j = 0; j < n; ++j) {
+    A.insert(j % m, j) = 1;
+    A.insert(m + j, j) = -1;
+  }
+  std::vector<SupportedConeT<>> cones{ZeroConeT<>(m), NonnegativeConeT<>(n)};
+  DefaultSolver<> solver(P, V::Ones(n), A, b, cones);
+  solved(solver);
+  // Within each equation the sum is fixed, so the diagonal quadratic
+  // is minimized by an equal split among its 16 variables.
+  check(std::abs(solver.solution().obj_val - (10 + 15. / 16)) < 1e-7,
+        "positive standard-form objective");
+  DefaultSettings<> opt;
+  opt.max_iter = 1;
+  DefaultSolver<> limited(P, V::Ones(n), A, b, cones, opt);
+  limited.solve();
+  check(limited.info().status == Status::MaxIterations &&
+            limited.info().iterations == 1,
+        "standard-form iteration budget");
+  // Conservative steps can require more than a full stall window.
+  opt.max_step_fraction = .4;
+  opt.max_iter = 64;
+  DefaultSolver<> slow(P, V::Ones(n), A, b, cones, opt);
+  solved(slow);
+  // The sum of nonnegative variables cannot be negative, even
+  // if the contradiction is smaller than the feasibility tolerance.
+  for (double rhs : {-1., -1e-6}) {
+    b[0] = rhs;
+    DefaultSolver<> conflict(P, V::Ones(n), A, b, cones);
+    conflict.solve();
+    const auto r = conflict.solution();
+    check(r.status == Status::PrimalInfeasible &&
+              std::abs(b.dot(r.z) + 1.) < 1e-8 &&
+              (A.transpose() * r.z).norm() < 1e-8 &&
+              r.z.tail(n).minCoeff() >= 0,
+          "standard-form infeasibility");
+  }
+}
+
 void small() {
   M P(2, 2), A(2, 2);
   P.insert(0, 0) = 2;
@@ -1006,6 +1086,8 @@ int main() {
   apiChecks();
   scalingSweep();
   small();
+  standardPositive();
+  sparseCosts();
   projectedIntervals();
   contradictoryFixedRows();
   largeBoundUnits();
