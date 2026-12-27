@@ -1,0 +1,834 @@
+// Adapted from Clarabel.rs default solver, Copyright 2022 University of
+// Oxford Control Group, Apache-2.0.
+#include "conic.hpp"
+#include "scaling.hpp"
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <iostream>
+namespace clarabel {
+using namespace detail;
+using Status = SolverStatus;
+namespace {
+constexpr unsigned stallThreshold = 32;
+bool finite(const M &a) { return finiteEntries(a.valuePtr(), a.nonZeros()); }
+template <class Derived> double norm2(const Eigen::MatrixBase<Derived> &a) {
+  const double n = a.norm();
+  return std::isfinite(n) && n > 0 ? n : (a.size() ? a.stableNorm() : 0);
+}
+struct Step {
+  V x, z, s;
+  double tau, kappa, alpha;
+};
+// Both products are needed at the same iterate. Walk each CSC column
+// once, retaining the accumulation order of the two separate products.
+void constraintProducts(const M &a, const V &x, const V &z, V &ax, V &atz) {
+  ax.setZero();
+  const int *cols = a.outerIndexPtr(), *rows = a.innerIndexPtr();
+  const double *values = a.valuePtr();
+  for (int j = 0; j < a.cols(); ++j) {
+    double dot = 0;
+    const double xj = x[j];
+    for (int k = cols[j]; k < cols[j + 1]; ++k) {
+      const double v = values[k];
+      const int i = rows[k];
+      ax[i] += v * xj;
+      dot += v * z[i];
+    }
+    atz[j] = dot;
+  }
+}
+} // namespace
+template <>
+DefaultSolver<double>::DefaultSolver(
+    const M &p, const V &linear, const M &a, const V &rhs,
+    const std::vector<SupportedConeT<double>> &cones, DefaultSettings<> opt)
+    : DefaultSolver(p, linear, a, rhs, cones, std::move(opt), get_infinity()) {}
+
+template <>
+DefaultSolver<double>::DefaultSolver(
+    const M &p, const V &linear, const M &a, const V &rhs,
+    const std::vector<SupportedConeT<double>> &cones, DefaultSettings<> opt,
+    double bound)
+    : A(a), q(linear), b(rhs), x(V::Zero(q.size())), z(V::Zero(b.size())), s(z),
+      settings(opt), infinity_limit(bound), cone_specs(cones) {
+  if (!q.size() || p.cols() != q.size() || p.rows() != q.size() ||
+      A.cols() != q.size() || A.rows() != b.size())
+    throw std::invalid_argument("QP dimensions");
+  if (q.size() > std::numeric_limits<int>::max() - b.size())
+    throw std::invalid_argument("KKT dimension exceeds sparse index range");
+  inequality.reserve(b.size());
+  for (const auto &cone : cones) {
+    validate_cone(cone);
+    if (cone.dim && cone.kind != ConeKind::Zero &&
+        cone.kind != ConeKind::Nonnegative)
+      conic = true;
+    if (cone.dim > size_t(b.size()) - inequality.size())
+      throw std::invalid_argument("cone size");
+    inequality.insert(inequality.end(), cone.dim,
+                      cone.kind == ConeKind::Nonnegative);
+  }
+  if (inequality.size() != size_t(b.size()))
+    throw std::invalid_argument("cone coverage");
+  A.makeCompressed();
+  P = p.selfadjointView<Eigen::Upper>();
+  if (opt.input_sparse_dropzeros) {
+    const auto oldP = P.nonZeros(), oldA = A.nonZeros();
+    P.prune(0.);
+    A.prune(0.);
+    dropped_zeros = P.nonZeros() != oldP || A.nonZeros() != oldA;
+  }
+  for (double &v : b)
+    v = std::min(v, bound);
+  if (!finite(P) || !finite(A) || !finiteEntries(q.data(), q.size()) ||
+      !finiteEntries(b.data(), b.size()))
+    throw std::invalid_argument("nonfinite QP data");
+  validate_settings(opt);
+}
+
+void detail::validate_settings(const DefaultSettings<> &opt) {
+  if (opt.chordal_decomposition_merge_method != "clique_graph" &&
+      opt.chordal_decomposition_merge_method != "parent_child" &&
+      opt.chordal_decomposition_merge_method != "none")
+    throw std::invalid_argument("invalid clique merge method");
+  if (!opt.direct_kkt_solver ||
+      (opt.direct_solve_method != "qdldl" && opt.direct_solve_method != "auto"))
+    throw std::invalid_argument("unsupported linear solver");
+  if (!(opt.max_step_fraction > 0 && opt.max_step_fraction < 1 &&
+        opt.equilibrate_min_scaling > 0 && opt.equilibrate_min_scaling <= 1 &&
+        opt.equilibrate_max_scaling >= 1 && opt.time_limit >= 0 &&
+        opt.linesearch_backtrack_step > 0 &&
+        opt.linesearch_backtrack_step < 1 && opt.min_switch_step_length >= 0 &&
+        opt.min_switch_step_length <= 1 && opt.min_terminate_step_length >= 0 &&
+        opt.min_terminate_step_length <= 1))
+    throw std::invalid_argument("invalid solver settings");
+  for (double value :
+       {opt.tol_feas, opt.tol_gap_abs, opt.tol_gap_rel, opt.tol_infeas_abs,
+        opt.tol_infeas_rel, opt.reduced_tol_feas, opt.reduced_tol_gap_abs,
+        opt.reduced_tol_gap_rel, opt.reduced_tol_infeas_abs,
+        opt.reduced_tol_infeas_rel, opt.static_regularization_constant,
+        opt.static_regularization_proportional, opt.dynamic_regularization_eps,
+        opt.dynamic_regularization_delta, opt.iterative_refinement_abstol,
+        opt.iterative_refinement_reltol, opt.iterative_refinement_stop_ratio}) {
+    if (!std::isfinite(value) || value < 0)
+      throw std::invalid_argument("invalid tolerance or regularization");
+  }
+  if (!(opt.tol_ktratio > 0 && opt.tol_ktratio < 1 &&
+        opt.reduced_tol_ktratio > 0 && opt.reduced_tol_ktratio < 1 &&
+        std::isfinite(opt.equilibrate_max_scaling)))
+    throw std::invalid_argument("invalid scaling or kappa/tau tolerance");
+}
+template <>
+bool DefaultSolver<double>::solve_ipm(bool, double, const DefaultSettings<> &);
+template <> void DefaultSolver<double>::solve() {
+  auto start = std::chrono::steady_clock::now();
+  auto elapsed = [&] {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                         start)
+        .count();
+  };
+  stats = {};
+  auto &I = stats;
+  const auto &o = settings;
+  const int n = q.size(), m = b.size();
+  // Eliminate only unbounded nonnegative rows. Retain the original data
+  // for repeated solves and restore solution vectors in input row order.
+  const double bound = infinity_limit;
+  const double cutoff =
+      bound * (1 - 10 * std::numeric_limits<double>::epsilon());
+  if (o.presolve_enable && m && b.maxCoeff() > cutoff) {
+    auto cones = cone_specs;
+    std::vector<int> index(m);
+    int row = 0, kept = 0;
+    for (auto &cone : cones) {
+      const size_t end = row + cone.dim;
+      for (; size_t(row) < end; ++row) {
+        if (cone.kind == ConeKind::Nonnegative && b[row] > cutoff) {
+          index[row] = -1;
+          --cone.dim;
+        } else {
+          index[row] = kept++;
+        }
+      }
+    }
+    if (kept != m) {
+      M reduced(kept, n);
+      reduced.reserve(A.nonZeros());
+      for (int j = 0; j < n; ++j) {
+        reduced.startVec(j);
+        for (M::InnerIterator it(A, j); it; ++it)
+          if (index[it.row()] >= 0)
+            reduced.insertBack(index[it.row()], j) = it.value();
+      }
+      reduced.finalize();
+      V rhs(kept);
+      for (int i = 0; i < m; ++i)
+        if (index[i] >= 0)
+          rhs[index[i]] = b[i];
+      DefaultSolver<> sub(P, q, reduced, rhs, cones, o, bound);
+      sub.settings.presolve_enable = false;
+      sub.settings.time_limit = std::max(0., o.time_limit - elapsed());
+      if (termination_callback)
+        sub.termination_callback = std::ref(termination_callback);
+      sub.output = output;
+      sub.solve();
+      I = sub.stats;
+      x = sub.x;
+      for (int i = 0; i < m; ++i) {
+        s[i] = index[i] < 0 ? bound : sub.s[index[i]];
+        z[i] = index[i] < 0 ? 0 : sub.z[index[i]];
+      }
+      I.solve_time = elapsed();
+      return;
+    }
+  }
+  if (conic && o.chordal_decomposition_enable &&
+      std::any_of(cone_specs.begin(), cone_specs.end(),
+                  [](const auto &c) {
+                    return c.kind == ConeKind::PSDTriangle && c.order > 1;
+                  }) &&
+      solve_chordal())
+    return;
+  // A sparse projection and a second problem setup only pay off for
+  // substantial reductions. Leave callbacks on the original iterates.
+  if (conic && o.presolve_enable && !termination_callback && !o.verbose &&
+      o.max_iter && elapsed() < o.time_limit) {
+    const bool largeSoc = m >= 64 && std::any_of(
+        cone_specs.begin(), cone_specs.end(), [](const auto &c) {
+          return c.kind == ConeKind::SecondOrder && c.dim >= 18;
+        });
+    if (largeSoc ? solve_reduced_soc(elapsed())
+                 : cone_specs.size() >= 16 && solve_envelopes(elapsed())) {
+      I.solve_time = elapsed();
+      return;
+    }
+  }
+  if (!conic && o.presolve_enable &&
+      (n >= 64 || m >= 64 ||
+       (m && P.nonZeros() <= n && A.nonZeros() / m < 2 &&
+        b.lpNorm<Eigen::Infinity>() > std::sqrt(o.equilibrate_max_scaling))) &&
+      !termination_callback && !o.verbose && o.max_iter &&
+      elapsed() < o.time_limit && solve_reduced(elapsed())) {
+    I.solve_time = elapsed();
+    return;
+  }
+  if (!conic && o.presolve_enable && m > 0 && m <= n && n <= 64 &&
+      !termination_callback && !o.verbose && o.max_iter &&
+      elapsed() < o.time_limit &&
+      std::find(inequality.begin(), inequality.end(), true) == inequality.end() &&
+      solve_small_equalities()) {
+    I.solve_time = elapsed();
+    return;
+  }
+  const bool canRestart = solve_ipm(false, elapsed(), o);
+  // If the original-unit retry also stalls while approaching a ray,
+  // allow a final pass with equilibration and geometric backtracking.
+  for (int pass = 0; canRestart && pass < 2 && I.iterations < o.max_iter &&
+                     elapsed() < o.time_limit;
+       ++pass) {
+    const bool ray = I.status == Status::AlmostPrimalInfeasible ||
+                     I.status == Status::AlmostDualInfeasible;
+    if (I.status != Status::NumericalError &&
+        I.status != Status::InsufficientProgress &&
+        I.status != Status::AlmostSolved && !(conic && ray))
+      break;
+    if (pass && (!conic || I.ktratio <= 1))
+      break;
+    const bool conservative = ray || pass;
+    // For overdetermined active faces, first try a few Newton corrections.
+    // Keep callbacks on the ordinary iterates and charge every correction
+    // to the same iteration and time budgets as the restart.
+    if (conic && !conservative && !termination_callback && !o.verbose &&
+        I.ktratio <= 1 && I.res_primal <= o.reduced_tol_feas &&
+        I.res_dual <= o.reduced_tol_feas && o.max_iter - I.iterations >= 3) {
+      if (polish_active(elapsed()) || I.iterations >= o.max_iter ||
+          elapsed() >= o.time_limit) {
+        I.solve_time = elapsed();
+        return;
+      }
+    }
+    // Count each initialization as a fresh iterate so callbacks
+    // and both resource limits remain continuous across the restart.
+    const auto previous = I;
+    V oldX, oldS, oldZ;
+    const bool preserve = I.status == Status::AlmostSolved || ray;
+    if (preserve) {
+      oldX = x;
+      oldS = s;
+      oldZ = z;
+    }
+    I = {};
+    I.iterations = previous.iterations + 1;
+    auto retry = o;
+    // When the gap stalls with a small but persistent primal residual,
+    // nearly dependent equations can cause cancellation in the Newton
+    // step. Use the signed retry shift from the first recovery factor.
+    if (!conic && previous.iterations >= stallThreshold &&
+        previous.res_primal <= o.tol_feas &&
+        previous.res_dual < previous.res_primal &&
+        o.static_regularization_enable && o.dynamic_regularization_enable)
+      retry.static_regularization_constant =
+          std::max(o.static_regularization_constant, KKT::retryShift);
+    // When multiple cone faces are active, even moderate differences
+    // in the equilibration factors can magnify cancellation. Retry in
+    // original units while retaining the same termination tolerances.
+    if (conic && !conservative) {
+      retry.equilibrate_enable = false;
+      // Leave a larger margin from the boundary on the recovery pass.
+      retry.max_step_fraction = std::min(o.max_step_fraction, .95);
+    }
+    solve_ipm(true, elapsed(), retry);
+    if (preserve && (I.status == Status::NumericalError ||
+                     I.status == Status::InsufficientProgress ||
+                     I.status == Status::MaxTime ||
+                     I.status == Status::MaxIterations)) {
+      const auto count = I.iterations;
+      I = previous;
+      I.iterations = count;
+      x.swap(oldX);
+      z.swap(oldZ);
+      s.swap(oldS);
+    }
+    if (conservative)
+      break;
+  }
+  I.solve_time = elapsed();
+}
+
+template <>
+bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
+                                      const DefaultSettings<> &o) {
+  const auto start = std::chrono::steady_clock::now();
+  auto elapsed = [&] {
+    return alreadyElapsed +
+           std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
+               .count();
+  };
+  auto &I = stats;
+  // An unsuccessful presolve can consume iterations before the first
+  // full solve. Only explicit restarts change the IPM strategy.
+  const auto first = I.iterations;
+  const bool rowOnly = restart && !conic;
+  const int n = q.size(), m = b.size();
+  M H = P, B = A;
+  V g = q, f = b;
+  const std::vector<bool> noFlags;
+  Scaling sc(H, g, B, f, o, conic ? noFlags : inequality, rowOnly);
+  ConeSystem cones;
+  V h = V::Zero(m), constant(n + m);
+  int degree = 1;
+  if (conic)
+    cones.setup(cone_specs, B, f, sc.e, h, degree);
+  constant << -g, f;
+  x.setZero();
+  s.setZero();
+  z.setZero();
+  const double normb = m ? b.lpNorm<Eigen::Infinity>() : 0,
+               normq = q.lpNorm<Eigen::Infinity>();
+  // Read whole runs from the cone list, including adjacent linear blocks.
+  std::vector<std::pair<int, int>> ranges, linearRows;
+  int row = 0;
+  for (const auto &cone : cone_specs) {
+    const int count = static_cast<int>(cone.dim);
+    if (!count)
+      continue;
+    auto append = [&](auto &runs) {
+      if (!runs.empty() && runs.back().first + runs.back().second == row)
+        runs.back().second += count;
+      else
+        runs.emplace_back(row, count);
+    };
+    if (conic && (cone.kind == ConeKind::Zero || cone.kind == ConeKind::Nonnegative))
+      append(linearRows);
+    if (cone.kind == ConeKind::Nonnegative) {
+      append(ranges);
+      if (!conic) {
+        h.segment(row, count).setOnes();
+        degree += count;
+      }
+    }
+    row += count;
+  }
+  const bool standard = !conic && !restart && ranges.size()==1 &&
+                        ranges.front().second==n && ranges.front().first==m-n &&
+                        f.tail(n).isZero(0);
+  KKT kkt(H, B, o, I, cones.pattern, standard);
+  const bool denseAsymmetric =
+      kkt.denseTriples() && (cones.onlyPower || cones.onlyExponential);
+  // Only a certificate retry keeps equilibration enabled. Shorter
+  // geometric steps can help when the homogeneous scale tends to zero.
+  const bool refineCorrector =
+      denseAsymmetric && (!restart || !o.equilibrate_enable);
+  const bool mixed = !conic && !ranges.empty();
+  // Only mix the matrix and RHS scales for systems containing both
+  // equalities and inequalities. On recovery use the stricter RHS
+  // criterion. The outer original-coordinate checks always apply.
+  bool normwise = mixed && !restart && degree <= m;
+  const bool canRestart = !restart && (mixed || denseAsymmetric) &&
+                          o.equilibrate_enable && o.equilibrate_max_iter;
+  double best = std::numeric_limits<double>::infinity();
+  unsigned lastProgress = 0;
+  double objectiveScale = 1;
+  I.sigma = 1;
+  auto meetsTolerance = [&](double feasibility, double absolute,
+                            double relative) {
+    // A small gap can hide a large slack-multiplier product when the
+    // constraint residual is tiny but its multiplier is large.
+    return I.ktratio <= 1 &&
+           std::max(I.res_primal, I.res_dual) <= feasibility &&
+           std::max(I.gap_abs, s.dot(z)) <=
+               std::max(absolute, relative * objectiveScale);
+  };
+  bool reducedFeasible = false;
+  auto reducedStatus = Status::Unsolved;
+  bool validIterate = false;
+  const bool allowFixedTau =
+      false && sc.positiveStandard && !restart && !first && o.presolve_enable &&
+      o.max_iter >= 2 * stallThreshold && !termination_callback && !o.verbose;
+  bool fixedTau = false;
+  try {
+    V X(n), Z(m), S(m);
+    if (conic) {
+      X.setZero();
+      S = h;
+      cones.initialize(S, Z);
+    } else if (!restart && mixed && ranges.size() == 1 &&
+               ranges.front().second == m && f.minCoeff() >= 0 &&
+               H.nonZeros() &&
+               H.coeffs().abs().maxCoeff() <
+                   std::sqrt(std::numeric_limits<double>::epsilon()) *
+                       g.lpNorm<Eigen::Infinity>()) {
+      // If the scaled objective is almost linear and zero is feasible,
+      // the initial least-squares solve can move far along nearly flat
+      // directions. Start at the origin with strictly positive slacks.
+      X.setZero();
+      S = f.array() + 1;
+      Z.setOnes();
+    } else {
+      // For a purely quadratic objective a large equality RHS can make
+      // the initial least-squares point violate the lower bounds by
+      // the same scale. Penalize bound residuals more heavily in this
+      // first system. The subsequent Newton systems use the actual s/z.
+      double initialRatio = 1;
+      if (normwise && o.equilibrate_enable && o.equilibrate_max_iter &&
+          H.nonZeros() && H.nonZeros() < n && g.isZero(0) && f.minCoeff() >= 0 &&
+          f.maxCoeff() > std::sqrt(o.equilibrate_max_scaling)) {
+        initialRatio = std::max(o.equilibrate_min_scaling, 1 / f.maxCoeff());
+        h *= initialRatio;
+      }
+      kkt.factor(h, {}, rowOnly, normwise);
+      V init = kkt.solve(constant);
+      X = init.head(n);
+      Z = init.tail(m);
+      S.setZero();
+      double shiftS = 0, shiftZ = 0;
+      for (auto [i, count] : ranges) {
+        const auto part = Z.segment(i, count);
+        shiftS = std::max(shiftS, 1 + initialRatio * part.maxCoeff());
+        shiftZ = std::max(shiftZ, 1 - part.minCoeff());
+      }
+      // A large common shift can make the initial complementarity
+      // scale as the product of two outliers. When both shifts exceed
+      // the equilibration range, limit this growth on rebalanced QPs
+      // and when the equality multipliers dominate the dual scale.
+      const double limit = o.equilibrate_max_scaling;
+      const bool clip =
+          normwise && o.equilibrate_enable && o.equilibrate_max_iter &&
+          std::min(shiftS, shiftZ) > limit &&
+          (sc.balanced || Z.lpNorm<Eigen::Infinity>() >
+                              std::sqrt(limit) * std::max(shiftS, shiftZ));
+      for (auto [i, count] : ranges) {
+        S.segment(i, count).array() =
+            shiftS - initialRatio * Z.segment(i, count).array();
+        if (clip)
+          // Floor each multiplier at the geometric mean of the
+          // ordinary unit margin and the full global shift.
+          Z.segment(i, count) = Z.segment(i, count).cwiseMax(std::sqrt(shiftZ));
+        else
+          Z.segment(i, count).array() += shiftZ;
+      }
+    }
+    // Keep heap allocations out of the polyhedral iteration. Reuse the
+    // residual vectors after the original-unit termination tests.
+    V px(n), ax(m), atz(n), w(n + m), rx(n), diff(n), temp(n);
+    V offset(m), rhs(n + m), v(n + m);
+    Step affine, d;
+    // A sparse Hessian often acts on very few of the variables.
+    std::vector<int> active;
+    if (n>=64 && H.nonZeros() && H.nonZeros() < 2 * int64_t(n)) {
+      for (int j=0;j<n;++j) {
+        if (H.outerIndexPtr()[j+1] != H.outerIndexPtr()[j]) {
+          active.push_back(j);
+          if (active.size()>size_t(n)/4) {
+            active.clear();
+            break;
+          }
+        }
+      }
+    }
+    auto multiply=[&](const M &matrix,const auto &u,V &out) {
+      if(active.empty()) {
+        out.noalias()=matrix*u;
+        return;
+      }
+      out.setZero();
+      auto *y=out.data();
+      auto *r=matrix.innerIndexPtr();
+      auto *col=matrix.outerIndexPtr();
+      auto *a=matrix.valuePtr();
+      for(int j:active) {
+        const double t=u[j];
+        for(int p=col[j];p<col[j+1];++p)
+          y[r[p]]+=a[p]*t;
+      }
+    };
+    double tau = 1, kappa = 1;
+    // Large initial complementarity after reducing the linear cost can
+    // cause repeated centering steps with little decrease in the gap.
+    // Aim for a smaller fraction of the current complementarity in
+    // this case. Keep the usual centering on recovery.
+    const bool reduceCentering =
+        normwise && sc.balanced && g.lpNorm<Eigen::Infinity>() < 1 &&
+        (S.dot(Z) + 1) / degree > std::sqrt(o.equilibrate_max_scaling);
+    for (;; ++I.iterations) {
+      validIterate = false;
+      if (!(tau > 0 && (fixedTau || kappa > 0)))
+        throw Failure{};
+      x = sc.d.cwiseProduct(X) / tau;
+      s = S.cwiseQuotient(sc.e) / tau;
+      z = sc.e.cwiseProduct(Z) / (tau * sc.cost);
+      multiply(P,x,px);
+      constraintProducts(A, x, z, ax, atz);
+      ax += s;
+      double quad = .5 * x.dot(px), qx = q.dot(x), bz = b.dot(z);
+      I.cost_primal = quad + qx;
+      I.cost_dual = -quad - bz;
+      I.gap_abs = std::abs(I.cost_primal - I.cost_dual);
+      objectiveScale = std::max(
+          1., std::min(std::abs(I.cost_primal), std::abs(I.cost_dual)));
+      I.gap_rel = I.gap_abs / objectiveScale;
+      const double nx = norm2(x), ns = norm2(s), nz = norm2(z);
+      const double npx = norm2(px), nax = norm2(ax), natz = norm2(atz);
+      const double primal = norm2(ax - b), dual = norm2(px + q + atz);
+      I.res_primal = primal / std::max(1., normb + nx + ns);
+      I.res_dual = dual / std::max(1., normq + nx + nz);
+      // Undo equilibration, keeping the homogeneous scale for ray residuals.
+      I.res_primal_inf = natz * tau / std::max(1., nz * tau);
+      I.res_dual_inf = std::max(npx * tau * sc.cost / std::max(1., nx * tau),
+                                nax * tau / std::max(1., (nx + ns) * tau));
+      // For a positive-cost QP on the nonnegative orthant the objective
+      // is bounded below. Once feasibility and the gap are close, fix
+      // tau and finish with ordinary primal-dual Newton steps. This
+      // avoids a second predictor RHS and both Schur products.
+      if (allowFixedTau && !fixedTau && kappa <= tau &&
+          std::max({I.gap_rel, I.res_dual, I.res_primal}) < .1) {
+        fixedTau = true;
+        kappa = 0;
+      }
+      I.mu = (S.dot(Z) + tau * kappa) / (degree - int(fixedTau));
+      I.solve_time = elapsed();
+      I.ktratio = kappa / tau;
+      if (!std::isfinite(I.res_primal + I.res_dual + I.gap_abs + I.ktratio +
+                         I.mu + I.res_primal_inf + I.res_dual_inf))
+        throw Failure{};
+      if (o.verbose)
+        *output << I.iterations << " primal " << I.res_primal << " dual "
+                << I.res_dual << " gap " << I.gap_abs << '\n';
+      if (termination_callback && termination_callback(I)) {
+        I.status = Status::CallbackTerminated;
+        break;
+      }
+      // A large point in a flat direction can mask errors in other rows.
+      // Also test feasibility relative to the actual system products.
+      auto productCheck = [&](double tol) {
+        return !mixed || (primal <= tol * std::max(1., normb + nax + ns) &&
+                          dual <= tol * std::max({1., normq, npx, natz}));
+      };
+      // Check rebalanced constraints individually. Large bounds can
+      // otherwise mask violations of much smaller ones.
+      auto rowCheck = [&](double tol) {
+        if (sc.balanced)
+          for (int i = 0; i < m; ++i) {
+            const double error = ax[i] - b[i];
+            if ((inequality[i] ? error - s[i] : std::abs(error)) >
+                tol + 16 * std::numeric_limits<double>::epsilon() * std::abs(b[i]))
+              return false;
+          }
+        return true;
+      };
+      reducedFeasible = productCheck(o.reduced_tol_feas) &&
+                        rowCheck(o.reduced_tol_feas);
+      if (meetsTolerance(o.tol_feas, o.tol_gap_abs, o.tol_gap_rel)) {
+        if (productCheck(o.tol_feas) && rowCheck(o.tol_feas)) {
+          I.status = Status::Solved;
+          break;
+        }
+        // Let the current scaling finish a nearly converged solve.
+        // This only controls the restart, never the acceptance threshold.
+        if (canRestart && I.iterations < o.max_iter &&
+            !productCheck(10 * o.tol_feas)) {
+          I.status = Status::InsufficientProgress;
+          break;
+        }
+      }
+      // Normalize separating rays to b'z = -1 or q'x = -1.
+      // As in Clarabel.rs, allow transient large ratios during convergence.
+      // Check rays in both equilibrated and original coordinates. A large
+      // linear cost can mask nonzero curvature after normalizing by -q'x.
+      auto certificate = [&](double kt, double absolute, double relative) {
+        if (I.ktratio <= 1000 / kt)
+          return Status::Unsolved;
+        const double fz = f.dot(Z), gx = g.dot(X);
+        if (fz < -absolute && bz < 0 && natz <= -bz * relative &&
+            norm2(B.transpose() * Z) <= -fz * relative)
+          return Status::PrimalInfeasible;
+        if (gx < -absolute && qx < 0 && std::max(npx, nax) <= -qx * relative &&
+            std::max(norm2(H * X), norm2(B * X + S)) <= -gx * relative)
+          return Status::DualInfeasible;
+        return Status::Unsolved;
+      };
+      I.status = certificate(o.tol_ktratio, o.tol_infeas_abs, o.tol_infeas_rel);
+      if (I.status != Status::Unsolved)
+        break;
+      reducedStatus =
+          certificate(o.reduced_tol_ktratio, o.reduced_tol_infeas_abs,
+                      o.reduced_tol_infeas_rel);
+      validIterate = true;
+      if (fixedTau && I.iterations >= stallThreshold) {
+        I.status = Status::InsufficientProgress;
+        break;
+      }
+      if (I.iterations >= o.max_iter) {
+        I.status = Status::MaxIterations;
+        break;
+      }
+      if (I.solve_time >= o.time_limit) {
+        I.status = Status::MaxTime;
+        break;
+      }
+      // Track the worst relative error. Restart only after a sustained
+      // stall, with time and iterations charged to the original budget.
+      if (canRestart) {
+        const double merit = std::max({I.gap_rel, I.res_primal, I.res_dual});
+        if (merit < .5 * best) {
+          best = merit;
+          lastProgress = I.iterations;
+        } else if (I.iterations >= stallThreshold &&
+                   I.iterations - lastProgress >= 12) {
+          I.status = Status::InsufficientProgress;
+          break;
+        }
+      }
+      for (auto [i, count] : ranges) {
+        auto sl = S.segment(i, count), zl = Z.segment(i, count);
+        if (!(sl.minCoeff() > 0 && zl.minCoeff() > 0))
+          throw Failure{};
+        h.segment(i, count) = sl.cwiseQuotient(zl);
+      }
+      if (conic)
+        cones.scale(S, Z, h, I.mu);
+      // Once the outer residuals and gap are small, keep the full RHS
+      // tolerance through the final Newton solves, even after a setback.
+      if (normwise && std::max({I.gap_rel, I.res_primal, I.res_dual}) <
+                          o.reduced_tol_feas)
+        normwise = false;
+      kkt.factor(h, cones.values, rowOnly, normwise);
+      V &HX = px;
+      V &rz = ax;
+      multiply(H,X,HX);
+      constraintProducts(B, X, Z, rz, atz);
+      rx = -HX - atz - tau * g;
+      rz = rz + S - tau * f;
+      // The affine RHS is known before the homogeneous scalar step.
+      // Solve it alongside the constant RHS in one traversal of L.
+      rhs << rx, S - rz;
+      if (fixedTau) {
+        kkt.solve(rhs, v);
+      } else {
+        kkt.solvePair(constant, w, rhs, v);
+      }
+      auto wx = w.head(n), wz = w.tail(m);
+      double rt = 0, den = 0;
+      if (!fixedTau) {
+        rt = g.dot(X) + f.dot(Z) + kappa + X.dot(HX) / tau;
+
+        // Eliminate the homogeneous scalar via the Schur complement.
+        // Both Newton steps share the constant solve and denominator.
+        diff = X / tau - wx;
+        multiply(H,diff,temp);
+        den = kappa / tau - g.dot(wx) - f.dot(wz) + diff.dot(temp);
+        multiply(H,wx,temp);
+        den -= wx.dot(temp);
+      }
+      double mu = I.mu;
+      auto direction = [&](Step &d, double sigma, const Step *pred) {
+        double tk = tau * kappa;
+        if (pred) {
+          offset = S;
+          double weight = I.iterations != first ? 1 : pred->alpha;
+          tk += weight * pred->tau * pred->kappa - sigma * mu;
+          for (auto [i, count] : ranges)
+            offset.segment(i, count).array() +=
+                (weight * pred->s.segment(i, count).array() *
+                     pred->z.segment(i, count).array() -
+                 sigma * mu) /
+                Z.segment(i, count).array();
+          if (conic)
+            cones.correct(offset, Z, pred->s, pred->z, weight, sigma * mu);
+          rhs << (1 - sigma) * rx, offset - (1 - sigma) * rz;
+          kkt.solve(rhs, v);
+        }
+        if (fixedTau) {
+          d.tau = d.kappa = 0;
+          d.x = v.head(n);
+          d.z = v.tail(m);
+        } else {
+          d.tau = ((1 - sigma) * rt - tk / tau + g.dot(v.head(n)) +
+                   f.dot(v.tail(m)) + 2 * HX.dot(v.head(n)) / tau) /
+                  den;
+          d.kappa = -(tk + kappa * d.tau) / tau;
+          d.x = v.head(n) + d.tau * wx;
+          d.z = v.tail(m) + d.tau * wz;
+        }
+        const V &shifted = pred ? offset : S;
+        if (conic) {
+          // Form the primal Newton step directly for every nonlinear cone.
+          // This avoids cancellation in H*dz near the boundary and a
+          // separate copy for each small cone. Restore linear rows below.
+          d.s.noalias() = B * d.x;
+          d.s = d.tau * f - (1 - sigma) * rz - d.s;
+          for (auto [i, count] : linearRows)
+            d.s.segment(i, count) = -shifted.segment(i, count) -
+                h.segment(i, count).cwiseProduct(d.z.segment(i, count));
+        } else {
+          d.s = -shifted - h.cwiseProduct(d.z);
+        }
+        if (!std::isfinite(d.tau + d.kappa) ||
+            !finiteEntries(d.x.data(), d.x.size()) ||
+            !finiteEntries(d.s.data(), d.s.size()) ||
+            !finiteEntries(d.z.data(), d.z.size()))
+          throw Failure{};
+        d.alpha = 1;
+        if (d.tau < -tau)
+          d.alpha = -tau / d.tau;
+        if (d.kappa < -kappa)
+          d.alpha = std::min(d.alpha, -kappa / d.kappa);
+        // For each strictly positive entry v the largest step in [0,1]
+        // is v / max(v, -dv). This form vectorizes without dividing by
+        // zero or forming an unbounded ratio for nonlimiting entries.
+        auto limit = [&](const V &v, const V &dv, int i, int count) {
+          const auto part = v.segment(i, count);
+          const auto denom = part.cwiseMax(-dv.segment(i, count));
+          d.alpha = std::min(d.alpha, part.cwiseQuotient(denom).minCoeff());
+        };
+        for (auto [i, count] : ranges) {
+          limit(S, d.s, i, count);
+          limit(Z, d.z, i, count);
+        }
+        // Preserve the affine step used to determine centering. Refine
+        // only the corrector step that advances the actual iterates.
+        if (conic)
+          d.alpha =
+              cones.limit(S, Z, d.s, d.z, d.alpha, o.linesearch_backtrack_step,
+                          pred && refineCorrector);
+      };
+      direction(affine, 0, nullptr);
+      I.sigma = std::pow(1 - affine.alpha, 3);
+      if (reduceCentering)
+        I.sigma *= .75;
+      direction(d, I.sigma, &affine);
+      double a = o.max_step_fraction * d.alpha;
+      if (cones.asymmetric && !cones.dual && a < o.min_switch_step_length) {
+        cones.dual = true;
+        I.step_length = 0;
+        continue;
+      }
+      if (a <= o.min_terminate_step_length) {
+        I.status = Status::InsufficientProgress;
+        I.step_length = 0;
+        break;
+      }
+      I.step_length = a;
+      X += a * d.x;
+      Z += a * d.z;
+      S += a * d.s;
+      tau += a * d.tau;
+      kappa += a * d.kappa;
+    }
+  } catch (Failure &) {
+    I.status = Status::NumericalError;
+  }
+  // Standard primal-dual steps cannot produce a certificate. On failure,
+  // re-enter the embedding with the original budget and scaling. The
+  // nonzero iteration counter rules out a second shortcut.
+  if (fixedTau && I.status != Status::Solved && I.iterations < o.max_iter &&
+      elapsed() < o.time_limit) {
+    const auto count = I.iterations;
+    I = {};
+    I.iterations = count + 1;
+    return solve_ipm(false, elapsed(), o);
+  }
+  if ((I.status == Status::MaxIterations || I.status == Status::MaxTime ||
+       I.status == Status::InsufficientProgress ||
+       I.status == Status::NumericalError) &&
+      validIterate && I.iterations > first) {
+    if (reducedFeasible &&
+        meetsTolerance(o.reduced_tol_feas, o.reduced_tol_gap_abs,
+                       o.reduced_tol_gap_rel))
+      I.status = Status::AlmostSolved;
+    else if (reducedStatus == Status::PrimalInfeasible)
+      I.status = Status::AlmostPrimalInfeasible;
+    else if (reducedStatus == Status::DualInfeasible)
+      I.status = Status::AlmostDualInfeasible;
+  }
+  // Large multipliers on contradictory equations can stall the embedding.
+  // Check whether the two dominant entries alone give an exact Farkas
+  // witness. Require identical or opposite rows in the input matrix.
+  // Accepting nearly dependent rows can reject a feasible large solution.
+  if (!conic && ranges.empty() && m >= 2 && o.presolve_enable &&
+      validIterate && I.iterations && elapsed() < o.time_limit &&
+      (I.status == Status::AlmostSolved || I.status == Status::MaxIterations ||
+       I.status == Status::InsufficientProgress ||
+       I.status == Status::NumericalError)) {
+    Eigen::Index i, j;
+    V ray = z.cwiseAbs();
+    ray.maxCoeff(&i);
+    ray[i] = 0;
+    ray.maxCoeff(&j);
+    ray.setZero();
+    ray[i] = 1;
+    ray[j] = std::signbit(z[i]) == std::signbit(z[j]) ? 1 : -1;
+    const double gap = -b.dot(ray);
+    if (i != j && std::isfinite(gap) && std::abs(gap) > o.tol_infeas_abs &&
+        (A.transpose() * ray).cwiseAbs().maxCoeff() == 0) {
+      const V normalized = ray / gap;
+      const V scaled = normalized.cwiseQuotient(sc.e);
+      const double fz = f.dot(scaled);
+      if (fz < -o.tol_infeas_abs && std::isfinite(fz) &&
+          std::abs(1 + b.dot(normalized)) <= o.tol_infeas_rel &&
+          norm2(B.transpose() * scaled) <= -fz * o.tol_infeas_rel &&
+          norm2(A.transpose() * normalized) == 0) {
+        z = ray;
+        I.res_primal_inf = 0;
+        I.status = Status::PrimalInfeasible;
+      }
+    }
+  }
+  if (I.status == Status::AlmostPrimalInfeasible ||
+      I.status == Status::PrimalInfeasible) {
+    z /= -b.dot(z);
+    x.setZero();
+    s.setZero();
+    I.cost_primal = I.cost_dual = NAN;
+  } else if (I.status == Status::AlmostDualInfeasible ||
+             I.status == Status::DualInfeasible) {
+    const double scale = -q.dot(x);
+    x /= scale;
+    s /= scale;
+    z.setZero();
+    I.cost_primal = I.cost_dual = NAN;
+  }
+  I.solve_time = elapsed();
+  return canRestart;
+}
+} // namespace clarabel

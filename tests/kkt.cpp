@@ -196,6 +196,52 @@ void checkPermutedRows() {
   }
 }
 
+// Eliminate one scaled lower bound per primal, then recover the full
+// solution. A second entry in a bound row must keep the full KKT.
+void checkBoundPivots() {
+  constexpr int n = 67, eq = 9, m = n + eq;
+  for (bool coupled : {false, true}) {
+    M P(n, n), A(m, n);
+    for (int j = 0; j < n; ++j) {
+      if (j % 4)
+        P.insert(j, j) = 2.;
+      A.insert(j % eq, j) = 1.;
+      if (j % 3)
+        A.insert((j + 4) % eq, j) = -.25;
+      A.insert(eq + j, j) = -.5 * (1 + j % 4);
+    }
+    if (coupled)
+      A.insert(eq + 3, 5) = .75;
+    A.makeCompressed();
+    P.makeCompressed();
+    for (bool refine : {false, true}) {
+      DefaultSettings<> settings;
+      settings.static_regularization_enable = refine;
+      settings.static_regularization_constant = 1e-4;
+      settings.iterative_refinement_enable = refine;
+      settings.iterative_refinement_max_iter = 10;
+      DefaultInfo<> info;
+      KKT kkt(P, A, settings, info, {}, true);
+      if (info.linsolver.nnzA != n + m + A.nonZeros())
+        throw std::runtime_error("incomplete bound KKT statistics");
+      const V x = V::LinSpaced(n, -1., 1.), z = V::LinSpaced(m, 2., -3.);
+      V u, v, a(n + m), b(n + m), h = V::Zero(m);
+      for (double scale : {.125, 1., 4.}) {
+        h.tail(n) = V::LinSpaced(n, scale, 2 * scale);
+        kkt.factor(h, {}, false, refine);
+        a << P * x + A.transpose() * z, A * x - h.cwiseProduct(z);
+        b << P * x - A.transpose() * z, A * x + h.cwiseProduct(z);
+        kkt.solvePair(a, u, b, v);
+        if (!u.isApprox(kkt.solve(a), 1e-10) ||
+            !v.isApprox(kkt.solve(b), 1e-10) ||
+            !u.head(n).isApprox(x, 1e-10) || !v.head(n).isApprox(x, 1e-10) ||
+            !u.tail(m).isApprox(z, 1e-10) || !v.tail(m).isApprox(-z, 1e-10))
+          throw std::runtime_error("incorrect bound pivot or residual");
+      }
+    }
+  }
+}
+
 // Dense constraints over 3-row cone blocks form a dense trailing Schur
 // complement. Straddle the ordering threshold (N=32), test both SIMD
 // widths and compare to known directions before and after refinement.
@@ -343,6 +389,7 @@ int main() {
   checkDenseTriples();
   checkDiagonalColumns();
   checkPermutedRows();
+  checkBoundPivots();
   // Check each lane, misaligned starts, scalar tails and empty input.
   const double largest = std::numeric_limits<double>::max();
   const double inf = std::numeric_limits<double>::infinity();

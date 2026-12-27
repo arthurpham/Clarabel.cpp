@@ -382,6 +382,10 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
   bool reducedFeasible = false;
   auto reducedStatus = Status::Unsolved;
   bool validIterate = false;
+  const bool allowFixedTau =
+      sc.positiveStandard && !restart && !first && o.presolve_enable &&
+      o.max_iter >= 2 * stallThreshold && !termination_callback && !o.verbose;
+  bool fixedTau = false;
   try {
     V X(n), Z(m), S(m);
     if (conic) {
@@ -390,7 +394,8 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
       cones.initialize(S, Z);
     } else if (!restart && mixed && ranges.size() == 1 &&
                ranges.front().second == m && f.minCoeff() >= 0 &&
-               H.nonZeros() && H.coeffs().abs().maxCoeff() <
+               H.nonZeros() &&
+               H.coeffs().abs().maxCoeff() <
                    std::sqrt(std::numeric_limits<double>::epsilon()) *
                        g.lpNorm<Eigen::Infinity>()) {
       // If the scaled objective is almost linear and zero is feasible,
@@ -449,9 +454,16 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
     V offset(m), rhs(n + m), v(n + m);
     Step affine, d;
     double tau = 1, kappa = 1;
+    // Large initial complementarity after reducing the linear cost can
+    // cause repeated centering steps with little decrease in the gap.
+    // Aim for a smaller fraction of the current complementarity in
+    // this case. Keep the usual centering on recovery.
+    const bool reduceCentering =
+        normwise && sc.balanced && g.lpNorm<Eigen::Infinity>() < 1 &&
+        (S.dot(Z) + 1) / degree > std::sqrt(o.equilibrate_max_scaling);
     for (;; ++I.iterations) {
       validIterate = false;
-      if (!(tau > 0 && kappa > 0))
+      if (!(tau > 0 && (fixedTau || kappa > 0)))
         throw Failure{};
       x = sc.d.cwiseProduct(X) / tau;
       s = S.cwiseQuotient(sc.e) / tau;
@@ -475,7 +487,16 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
       I.res_primal_inf = natz * tau / std::max(1., nz * tau);
       I.res_dual_inf = std::max(npx * tau * sc.cost / std::max(1., nx * tau),
                                 nax * tau / std::max(1., (nx + ns) * tau));
-      I.mu = (S.dot(Z) + tau * kappa) / degree;
+      // For a positive-cost QP on the nonnegative orthant the objective
+      // is bounded below. Once feasibility and the gap are close, fix
+      // tau and finish with ordinary primal-dual Newton steps. This
+      // avoids a second predictor RHS and both Schur products.
+      if (allowFixedTau && !fixedTau && kappa <= tau &&
+          std::max({I.gap_rel, I.res_dual, I.res_primal}) < .1) {
+        fixedTau = true;
+        kappa = 0;
+      }
+      I.mu = (S.dot(Z) + tau * kappa) / (degree - int(fixedTau));
       I.solve_time = elapsed();
       I.ktratio = kappa / tau;
       if (!std::isfinite(I.res_primal + I.res_dual + I.gap_abs + I.ktratio +
@@ -544,6 +565,10 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
           certificate(o.reduced_tol_ktratio, o.reduced_tol_infeas_abs,
                       o.reduced_tol_infeas_rel);
       validIterate = true;
+      if (fixedTau && I.iterations >= stallThreshold) {
+        I.status = Status::InsufficientProgress;
+        break;
+      }
       if (I.iterations >= o.max_iter) {
         I.status = Status::MaxIterations;
         break;
@@ -588,17 +613,25 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
       // The affine RHS is known before the homogeneous scalar step.
       // Solve it alongside the constant RHS in one traversal of L.
       rhs << rx, S - rz;
-      kkt.solvePair(constant, w, rhs, v);
+      if (fixedTau) {
+        kkt.solve(rhs, v);
+      } else {
+        kkt.solvePair(constant, w, rhs, v);
+      }
       auto wx = w.head(n), wz = w.tail(m);
-      double rt = g.dot(X) + f.dot(Z) + kappa + X.dot(HX) / tau;
+      double rt = 0, den = 0;
+      if (!fixedTau) {
+        rt = g.dot(X) + f.dot(Z) + kappa + X.dot(HX) / tau;
+
+        // Eliminate the homogeneous scalar via the Schur complement.
+        // Both Newton steps share the constant solve and denominator.
+        diff = X / tau - wx;
+        temp.noalias() = H * diff;
+        den = kappa / tau - g.dot(wx) - f.dot(wz) + diff.dot(temp);
+        temp.noalias() = H * wx;
+        den -= wx.dot(temp);
+      }
       double mu = I.mu;
-      // Eliminate the homogeneous scalar via the Schur complement.
-      // Both Newton steps share the constant solve and denominator.
-      diff = X / tau - wx;
-      temp.noalias() = H * diff;
-      double den = kappa / tau - g.dot(wx) - f.dot(wz) + diff.dot(temp);
-      temp.noalias() = H * wx;
-      den -= wx.dot(temp);
       auto direction = [&](Step &d, double sigma, const Step *pred) {
         double tk = tau * kappa;
         if (pred) {
@@ -616,12 +649,18 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
           rhs << (1 - sigma) * rx, offset - (1 - sigma) * rz;
           kkt.solve(rhs, v);
         }
-        d.tau = ((1 - sigma) * rt - tk / tau + g.dot(v.head(n)) +
-                 f.dot(v.tail(m)) + 2 * HX.dot(v.head(n)) / tau) /
-                den;
-        d.kappa = -(tk + kappa * d.tau) / tau;
-        d.x = v.head(n) + d.tau * wx;
-        d.z = v.tail(m) + d.tau * wz;
+        if (fixedTau) {
+          d.tau = d.kappa = 0;
+          d.x = v.head(n);
+          d.z = v.tail(m);
+        } else {
+          d.tau = ((1 - sigma) * rt - tk / tau + g.dot(v.head(n)) +
+                   f.dot(v.tail(m)) + 2 * HX.dot(v.head(n)) / tau) /
+                  den;
+          d.kappa = -(tk + kappa * d.tau) / tau;
+          d.x = v.head(n) + d.tau * wx;
+          d.z = v.tail(m) + d.tau * wz;
+        }
         const V &shifted = pred ? offset : S;
         if (conic) {
           // Form the primal Newton step directly for every nonlinear cone.
@@ -666,6 +705,8 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
       };
       direction(affine, 0, nullptr);
       I.sigma = std::pow(1 - affine.alpha, 3);
+      if (reduceCentering)
+        I.sigma *= .75;
       direction(d, I.sigma, &affine);
       double a = o.max_step_fraction * d.alpha;
       if (cones.asymmetric && !cones.dual && a < o.min_switch_step_length) {
@@ -687,6 +728,16 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
     }
   } catch (Failure &) {
     I.status = Status::NumericalError;
+  }
+  // Standard primal-dual steps cannot produce a certificate. On failure,
+  // re-enter the embedding with the original budget and scaling. The
+  // nonzero iteration counter rules out a second shortcut.
+  if (fixedTau && I.status != Status::Solved && I.iterations < o.max_iter &&
+      elapsed() < o.time_limit) {
+    const auto count = I.iterations;
+    I = {};
+    I.iterations = count + 1;
+    return solve_ipm(false, elapsed(), o);
   }
   if ((I.status == Status::MaxIterations || I.status == Status::MaxTime ||
        I.status == Status::InsufficientProgress ||

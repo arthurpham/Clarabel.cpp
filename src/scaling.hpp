@@ -9,6 +9,7 @@ struct Scaling {
   V d, e;
   double cost = 1;
   bool balanced = false;
+  bool positiveStandard = false;
   Scaling(M &P, V &q, M &A, V &b, const DefaultSettings<> &opt,
           const std::vector<bool> &inequality = {},
           bool rowOnly = false)
@@ -150,6 +151,7 @@ private:
       if (std::isnormal(t) && t >= opt.equilibrate_min_scaling / d.minCoeff() &&
           t >= e.maxCoeff() / opt.equilibrate_max_scaling &&
           t >= cost / opt.equilibrate_max_scaling) {
+        positiveStandard = true;
         P *= t;
         b /= t;
         d *= t;

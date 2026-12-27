@@ -57,7 +57,7 @@ class KKT {
   std::vector<int> primal;
   static bool diagonalBounds(const M &A) {
     const int n = A.cols(), start = A.rows() - n;
-    if (n < 64 || start <= 0 || start >= n)
+    if (!A.isCompressed() || n < 64 || start <= 0 || start >= n)
       return false;
     for (int j = 0; j < n; ++j) {
       const int p = A.outerIndexPtr()[j + 1] - 1;
@@ -148,6 +148,54 @@ class KKT {
           neighbor[j] |= neighbor[v];
         }
     }
+  }
+
+  // For low-degree KKT graphs insert each edge into both permuted
+  // columns directly. A short insertion sort restores CSC row order
+  // without a second full matrix and transpose. Fall back before
+  // sorting when a large front would make this path quadratic.
+  bool permuteSparse(const M &lower, const int *index) {
+    const int *outer = lower.outerIndexPtr();
+    const int *inner = lower.innerIndexPtr();
+    for (int j = 0; j < N; ++j) {
+      const int count = outer[j + 1] - outer[j];
+      if (count > 12)
+        return false;
+      diag[index[j]] = count;
+    }
+    for (int j = 0; j < N; ++j)
+      for (int p = outer[j] + 1; p < outer[j + 1]; ++p)
+        if (++diag[index[inner[p]]] > 12)
+          return false;
+    auto *col = K.outerIndexPtr();
+    col[0] = 0;
+    for (int j = 0; j < N; ++j) {
+      col[j + 1] = col[j] + diag[j];
+      diag[j] = col[j];
+    }
+    K.resizeNonZeros(col[N]);
+    auto *row = K.innerIndexPtr();
+    auto *val = K.valuePtr();
+    auto insert = [&](int j, int r, double v) {
+      int p = diag[j]++;
+      while (p > col[j] && row[p - 1] > r) {
+        row[p] = row[p - 1];
+        val[p] = val[p - 1];
+        --p;
+      }
+      row[p] = r;
+      val[p] = v;
+    };
+    for (int j = 0; j < N; ++j) {
+      int c = index[j];
+      insert(c, c, lower.valuePtr()[outer[j]]);
+      for (int p = outer[j] + 1; p < outer[j + 1]; ++p) {
+        int r = index[inner[p]];
+        insert(c, r, lower.valuePtr()[p]);
+        insert(r, c, lower.valuePtr()[p]);
+      }
+    }
+    return true;
   }
 
   template <int Width>
@@ -289,14 +337,17 @@ class KKT {
   // substitutions then take one pass through the sparse columns.
   template <int Width> void substitute(double *data) const {
     // Each bound contributes one entry to its column of unit L.
-    for (int i = 0; i < total - N; ++i)
+    const auto *mult = boundL.data(), *pivot = D.data();
+    const int *link = primal.data();
+    const int size = total - N;
+    for (int i = 0; i < size; ++i)
       for (int c = 0; c < Width; ++c)
-        data[Width * primal[i] + c] -= boundL[i] * data[Width * (N+i) + c];
+        data[Width * link[i] + c] -= mult[i] * data[Width * (N+i) + c];
     substituteCore<Width>(data);
-    for (int i = 0; i < total - N; ++i)
+    for (int i = 0; i < size; ++i)
       for (int c = 0; c < Width; ++c) {
         const int j = Width * (N+i) + c;
-        data[j] = data[j] / D[N+i] - boundL[i] * data[Width * primal[i] + c];
+        data[j] = data[j] / pivot[N+i] - mult[i] * data[Width * link[i] + c];
       }
   }
 
@@ -382,22 +433,39 @@ class KKT {
       // of the bound coefficient and the original bound diagonal.
       const double *point = sol.data(), *base = rhs.data();
       double *out = res.data();
-      for (int j = 0; j < N; ++j) {
-        const int i = perm.indices()[j];
-        Eigen::Array<double,Width,1> t;
-        t.setZero();
-        if (i < n)
-          t = bound[i] * sol.col(N+i);
-        for (int p = col[j]; p < col[j+1]; ++p)
-          t += a[p] * sol.col(r[p]);
-        res.col(j) = rhs.col(j) - t;
-      }
-      for (int i = 0; i < n; ++i)
-        for (int c = 0; c < Width; ++c) {
-          const int k = Width * (N+i) + c;
-          out[k] = base[k] - (boundDiag[i] * point[k] +
-                              bound[i] * point[Width * primal[i] + c]);
+      const auto *index=perm.indices().data();
+      const auto *co=bound.data(), *di=boundDiag.data();
+      for(int j=0;j<N;++j) {
+        const int i=index[j];
+        const int end=col[j+1];
+#ifdef EIGEN_VECTORIZE_SSE2
+        if constexpr(Width==2){
+          auto v=_mm_setzero_pd();
+          if(i<n){
+            const auto y=_mm_loadu_pd(point+2*(N+i));
+            const auto w=_mm_set1_pd(co[i]);
+            v=_mm_mul_pd(w,y);
+            const auto z=_mm_add_pd(_mm_mul_pd(_mm_set1_pd(di[i]),y),_mm_mul_pd(w,_mm_loadu_pd(point+2*j)));
+            _mm_storeu_pd(out+2*(N+i),_mm_sub_pd(_mm_loadu_pd(base+2*(N+i)),z));
+          }
+          for(int p=col[j];p<end;++p)
+            v=_mm_add_pd(v,_mm_mul_pd(_mm_set1_pd(a[p]),_mm_loadu_pd(point+2*r[p])));
+          _mm_storeu_pd(out+2*j,_mm_sub_pd(_mm_loadu_pd(base+2*j),v));
+          continue;
         }
+#endif
+        for(int c=0;c<Width;++c){
+          double v=0;
+          if(i<n) {
+            const int k=Width*(N+i)+c;
+            v=co[i]*point[k];
+            out[k]=base[k]-(di[i]*point[k]+co[i]*point[Width*j+c]);
+          }
+          for(int p=col[j];p<end;++p)
+            v+=a[p]*point[Width*r[p]+c];
+          out[Width*j+c]=base[Width*j+c]-v;
+        }
+      }
       return residualNorm<Width>(res);
     }
     if (!hasDenseBlocks) {
@@ -561,7 +629,9 @@ public:
       order(lower);
     }
     Eigen::PermutationMatrix<Eigen::Dynamic> inverse(perm.inverse());
-    K = symmetric.twistedBy(inverse);
+    if (lower.nonZeros() > 4 * int64_t(N) ||
+        !permuteSparse(lower, inverse.indices().data()))
+      K = symmetric.twistedBy(inverse);
     if (N < total) {
       for (int j = 0; j < n; ++j)
         primal[j] = inverse.indices()[j];
