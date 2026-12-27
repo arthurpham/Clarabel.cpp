@@ -1,0 +1,91 @@
+name: Verify cone recovery on the native benchmark builds
+on:
+  push:
+    branches: [perf/check-cone-recovery]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+        bits: [32, 64]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      OMP_NUM_THREADS: 1
+      MKL_NUM_THREADS: 1
+      PYTHONUTF8: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52155577888
+          name: drivers-${{ matrix.os }}-${{ matrix.bits }}
+          path: bin
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - if: runner.os == 'Linux' && matrix.bits == 32
+        run: sudo apt-get update && sudo apt-get install -y g++-multilib
+      - name: Build candidate and retain the prior native binaries
+        run: |
+          python -m pip install cmeel-eigen==3.4.1 clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
+          prefix=$(python -c 'import sysconfig, pathlib; print((pathlib.Path(sysconfig.get_path("purelib")) / "cmeel.prefix").as_posix())')
+          case "$RUNNER_OS-${{ matrix.bits }}" in
+            Windows-32) target=(-A Win32) ;;
+            Windows-64) target=(-A x64) ;;
+            Linux-32)   target=(-DCMAKE_CXX_FLAGS="-m32 -msse2 -mfpmath=sse") ;;
+            *)          target=() ;;
+          esac
+          cmake -S . -B build "${target[@]}" -DCMAKE_PREFIX_PATH="$prefix" -DCMAKE_BUILD_TYPE=Release -DCLARABEL_EXPECTED_BITS=${{ matrix.bits }} -DCLARABEL_REFERENCE_TESTS=ON
+          cmake --build build --parallel 3 --config Release --target benchmark_driver reference_driver kkt_tests conic_tests
+          ctest --test-dir build -C Release -R '^(kkt|conic)$' --output-on-failure
+          ext=
+          run=build
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            echo "CPU $(powershell.exe -NoProfile -Command '(Get-CimInstance Win32_Processor).Name' | head -1)"
+            run=build/Release
+            ext=.exe
+          else
+            lscpu | head -22
+            chmod +x bin/*.exe
+          fi
+          cp bin/benchmark_driver.exe bin/before.exe
+          cp "$run/benchmark_driver$ext" bin/benchmark_driver.exe
+          cp "$run/reference_driver$ext" bin/reference_driver.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-${{ matrix.os }}-${{ matrix.bits }}
+          path: bin
+          retention-days: 7
+      - name: Verify 40,000 conic witnesses
+        run: python benchmarks/cone_stress.py bin/reference_driver.exe --count 10000
+      - name: Repeat QISRAEL and controls
+        if: always() && runner.os == 'Windows' && matrix.bits == 32
+        working-directory: bin
+        run: |
+          python compare_qp32.py before.exe benchmark_driver.exe official.exe data --cases QISRAEL QRECIPE QSC205 QGROW15 QPCBOEI1 DTOC3 --repeats 120 --output controls.csv
+          python compare_qp32.py baseline.exe benchmark_driver.exe official.exe data --cases QISRAEL --repeats 120 --output earlier.csv
+      - name: Run 129 standard QPs and nine large QPs
+        if: always()
+        working-directory: bin
+        run: |
+          python fullqp.py standard 0
+          python fullqp.py large 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: checks-${{ matrix.os }}-${{ matrix.bits }}
+          path: |
+            bin/*.csv
+            cone-stress.csv
