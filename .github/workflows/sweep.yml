@@ -1,4 +1,4 @@
-name: Native x64 cone comparisons on Linux and Windows
+name: Repeat Linux x64 and Windows EPYC 9V74 comparisons with the same x64 executables
 on:
   push:
     branches: [perf/x64-native-sweep]
@@ -13,90 +13,37 @@ defaults:
   run:
     shell: bash
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-2022, ubuntu-24.04]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Use single-thread OpenBLAS for the official SDP feature on Linux
-        if: runner.os == 'Linux'
-        run: |
-          mkdir -p bin
-          sudo apt-get update -qq
-          sudo apt-get install -y libopenblas-dev
-      - name: Use LP64 OpenBLAS for the official SDP feature on Windows
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force bin
-          "scipy==1.10.1 --hash=sha256:43b8e0bcb877faf0abfb613d51026cd5cc78918e9530e375727bf0625c82788f" | Out-File -Encoding ascii wheel.txt
-          python -m pip download --only-binary=:all: --platform win_amd64 --python-version 311 --no-deps --require-hashes -r wheel.txt
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          python -m zipfile -e scipy-1.10.1-cp311-cp311-win_amd64.whl wheel
-          Copy-Item wheel/scipy.libs/libopenblas*.dll bin/openblas.dll
-          "LIBRARY openblas.dll","EXPORTS" | Set-Content -Encoding ascii openblas.def
-          foreach ($kind in @("s", "d")) {
-            foreach ($fn in @("syevr","potrf","potrs","gesdd","gesvd","gemm","gemv","symv","syrk","syr2k","gesv")) {
-              "$kind$fn`_" | Add-Content -Encoding ascii openblas.def
-            }
-          }
-          $tool = Get-ChildItem 'C:/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Tools/MSVC/*/bin/Hostx64/x64/lib.exe' | Sort-Object FullName | Select-Object -Last 1
-          & $tool.FullName /def:openblas.def /machine:x64 /out:openblas.lib
-      - name: Compile the official x64 Rust solver with SDP support
-        run: |
-          ext=""
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            ext=".exe"
-            export RUSTFLAGS="-Lnative=$(pwd -W) -ldylib=openblas"
-          else
-            export RUSTFLAGS="-ldylib=openblas"
-          fi
-          rustc -Vv
-          cargo build --manifest-path benchmarks/rust32/Cargo.toml --target-dir build-rust --features clarabel/sdp,clarabel/blas-src,clarabel/lapack-src --release
-          cp build-rust/release/clarabel-reference32$ext bin/sdp.exe
-          bin/sdp.exe < /dev/null
-          cp benchmarks/rust32/Cargo.lock bin/sdp.lock
-      - name: Retrieve matching C++ Release binaries from the QP build
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          for i in {1..18}; do
-            if gh run download 52092033431 --name "drivers-${{ matrix.os }}" --dir qp; then break; fi
-            sleep 15
-          done
-          cp qp/reference_driver.exe bin/
-          cp benchmarks/*.py bin/
-      - uses: actions/upload-artifact@v4
-        with:
-          name: cones-${{ matrix.os }}
-          path: bin/
-          retention-days: 7
   measure:
-    needs: build
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2022, ubuntu-24.04]
-        sample: [0, 1, 2]
+        os: [windows-2022]
+        sample: [0, 1, 2, 3, 4, 5, 6, 7]
+        include:
+          - {os: ubuntu-24.04, sample: 0}
+          - {os: ubuntu-24.04, sample: 1}
+          - {os: ubuntu-24.04, sample: 2}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
+      - name: Check for the same processor as the Win32 run
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $model = (Get-CimInstance Win32_Processor).Name
+          if ($model -like '*9V74*') { "TARGET=true" >> $env:GITHUB_ENV }
       - uses: actions/download-artifact@v4
+        if: (runner.os == 'Linux' || env.TARGET == 'true')
         with:
-          name: cones-${{ matrix.os }}
+          github-token: ${{ github.token }}
+          run-id: 52092033431
+          name: drivers-${{ matrix.os }}
       - uses: actions/setup-python@v5
+        if: (runner.os == 'Linux' || env.TARGET == 'true')
         with:
           python-version: '3.12'
       - name: Identify CPU and install comparison tools
+        if: (runner.os == 'Linux' || env.TARGET == 'true')
         run: |
           if [[ "$RUNNER_OS" == Windows ]]; then
             echo "CPU $(powershell.exe -NoProfile -Command '(Get-CimInstance Win32_Processor).Name' | head -1)"
@@ -105,16 +52,24 @@ jobs:
             chmod +x ./*.exe
           fi
           python -m pip install clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
-      - name: Check 318 cone cases against native Rust
+      - name: Repeat paired comparisons with alternating solver order
+        if: (runner.os == 'Linux' || env.TARGET == 'true')
         run: |
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            sudo apt-get update -qq
-            sudo apt-get install -y libopenblas0
-          fi
-          python fullcone.py
+          python - <<'PYFILE'
+          from pathlib import Path
+          p=Path("fullqp.py")
+          s=p.read_text()
+          s=s[:s.index('                repeats =')]+"""                repeats = 60 if file.stem == 'DTOC3' else 36 if t < .03 else 24 if t < .25 else 12
+          """+s[s.index('            ok &='):]
+          names=['DTOC3', 'QPILOTNO', 'QGFRDXPN', 'QGROW15', 'QRECIPE', 'QSC205', 'QPCBOEI1', 'Q25FV47', 'QSCORPIO']
+          s=s.replace("if (f.stem in large) == (sys.argv[1] == 'large'):","if f.stem in "+repr(names)+":")
+          s=s[:s.index("assert errors ==")]+"assert errors==0 and count=="+str(len(names))+"\n"
+          p.write_text(s)
+          PYFILE
+          python fullqp.py repeat ${{ matrix.sample }}
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && (runner.os == 'Linux' || env.TARGET == 'true')
         with:
-          name: cones-${{ matrix.os }}-${{ matrix.sample }}
+          name: repeated-${{ matrix.os }}-${{ matrix.sample }}
           path: '*.csv'
           retention-days: 30
