@@ -1,0 +1,124 @@
+name: Measure final candidate against native Rust and both earlier builds
+on:
+  push:
+    branches: [perf/verify-solver-and-factor]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+        bits: [32, 64]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      OMP_NUM_THREADS: 1
+      MKL_NUM_THREADS: 1
+      PYTHONUTF8: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52155577888
+          name: drivers-${{ matrix.os }}-${{ matrix.bits }}
+          path: bin
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - if: runner.os == 'Linux' && matrix.bits == 32
+        run: sudo apt-get update && sudo apt-get install -y g++-multilib
+      - name: Build candidate and retain the prior native binaries
+        run: |
+          python -m pip install cmeel-eigen==3.4.1 clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
+          prefix=$(python -c 'import sysconfig, pathlib; print((pathlib.Path(sysconfig.get_path("purelib")) / "cmeel.prefix").as_posix())')
+          case "$RUNNER_OS-${{ matrix.bits }}" in
+            Windows-32) target=(-A Win32) ;;
+            Windows-64) target=(-A x64) ;;
+            Linux-32)   target=(-DCMAKE_CXX_FLAGS="-m32 -msse2 -mfpmath=sse") ;;
+            *)          target=() ;;
+          esac
+          cmake -S . -B build "${target[@]}" -DCMAKE_PREFIX_PATH="$prefix" -DCMAKE_BUILD_TYPE=Release -DCLARABEL_EXPECTED_BITS=${{ matrix.bits }} -DCLARABEL_REFERENCE_TESTS=ON
+          cmake --build build --parallel 3 --config Release --target benchmark_driver reference_driver kkt_tests conic_tests
+          ctest --test-dir build -C Release -R '^(kkt|conic)$' --output-on-failure
+          ext=
+          run=build
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            echo "CPU $(powershell.exe -NoProfile -Command '(Get-CimInstance Win32_Processor).Name' | head -1)"
+            run=build/Release
+            ext=.exe
+          else
+            lscpu | head -22
+            chmod +x bin/*.exe
+          fi
+          cp bin/benchmark_driver.exe bin/before.exe
+          cp "$run/benchmark_driver$ext" bin/benchmark_driver.exe
+          cp "$run/reference_driver$ext" bin/reference_driver.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: final-${{ matrix.os }}-${{ matrix.bits }}
+          path: bin
+          retention-days: 7
+  measure:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, bits: 64, suite: all}
+          - {os: ubuntu-24.04, bits: 32, suite: all}
+          - {os: windows-2022, bits: 64, suite: all}
+          - {os: windows-2022, bits: 32, suite: large}
+          - {os: windows-2022, bits: 32, suite: standard}
+          - {os: windows-2022, bits: 32, suite: paired}
+          - {os: windows-2022, bits: 32, suite: paired2}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 18
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      OMP_NUM_THREADS: 1
+      MKL_NUM_THREADS: 1
+      PYTHONUTF8: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: final-${{ matrix.os }}-${{ matrix.bits }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            echo "CPU $(powershell.exe -NoProfile -Command '(Get-CimInstance Win32_Processor).Name' | head -1)"
+          else
+            chmod +x ./*.exe
+            lscpu | head -22
+          fi
+          python -m pip install clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
+      - name: Repeat timings with both earlier builds and native Rust
+        if: runner.os == 'Windows' && matrix.bits == 32
+        run: |
+          python compare_qp32.py baseline.exe benchmark_driver.exe official.exe data --cases QISRAEL QGROW15 --repeats 120 --output prev.csv
+          python compare_qp32.py before.exe benchmark_driver.exe official.exe data --cases QISRAEL QGROW15 QRECIPE QSC205 QPCBOEI1 DTOC3 --repeats 90 --output check.csv
+      - name: Run standard QPs
+        if: matrix.suite == 'all' || matrix.suite == 'standard'
+        run: python fullqp.py standard 0
+      - name: Run large QPs
+        if: matrix.suite == 'all' || matrix.suite == 'large'
+        run: python fullqp.py large 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: checks-${{ matrix.os }}-${{ matrix.bits }}-${{ matrix.suite }}
+          path: '*.csv'
