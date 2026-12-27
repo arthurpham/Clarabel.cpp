@@ -132,7 +132,7 @@ template <> bool DefaultSolver<double>::equality_certificate() {
 //   [ dI  -K ] [w]   [0]
 // gives (K'K + d^2 I)y = K'r. Avoid forming normal equations or
 // squaring the condition number. Set d at roundoff relative to the
-// RMS row norm. The ordinary QDLDL settings are unchanged.
+// RMS entry magnitude. The ordinary QDLDL settings are unchanged.
 template <> bool DefaultSolver<double>::recover_equalities() {
   const int n = q.size(), m = b.size(), size = n + m;
   // Bound fill and the doubled workspace, including on 32-bit targets.
@@ -166,8 +166,8 @@ template <> bool DefaultSolver<double>::recover_equalities() {
     sum += v * v;
   }
   // Each original entry is present twice in the augmented system.
-  const double d = std::numeric_limits<double>::epsilon() * peak *
-                   std::sqrt(sum / (2 * size));
+  const double d =
+      std::numeric_limits<double>::epsilon() * peak * std::sqrt(sum / 2) / size;
   if (!d)
     return false;
   for (int j = 0; j < size; ++j) {
@@ -176,40 +176,70 @@ template <> bool DefaultSolver<double>::recover_equalities() {
   }
   M system(2 * size, 2 * size);
   system.setFromTriplets(data.begin(), data.end());
-  Eigen::SparseLU<M> lu;
-  lu.compute(system);
-  if (lu.info() != Eigen::Success)
-    return false;
-  V rhs(2 * size);
-  rhs << -q, b, V::Zero(size);
-  const V answer = lu.solve(rhs);
-  if (!answer.allFinite())
-    return false;
+  auto attempt = [&](const M &matrix) {
+    Eigen::SparseLU<M> lu;
+    lu.compute(matrix);
+    if (lu.info() != Eigen::Success)
+      return false;
+    V rhs = V::Zero(matrix.rows());
+    rhs.head(n) = -q;
+    rhs.segment(n, m) = b;
+    const V answer = lu.solve(rhs);
+    if (!answer.allFinite())
+      return false;
 
-  // Validate both equations and both objectives on the original QP.
-  // A least-squares fit alone does not establish feasibility.
-  DefaultInfo<> info;
-  info.iterations = stats.iterations;
-  info.status = SolverStatus::Solved;
-  info.linsolver.name = "sparse_lu";
-  info.linsolver.nnzA = system.nonZeros();
-  info.linsolver.nnzL = lu.nnzL();
-  V point = answer.head(n), multiplier = answer.segment(n, m);
-  const V ax = A * point, px = P * point;
-  const V dual = px + q + A.transpose() * multiplier;
-  // A large unrelated component must not hide an inconsistent equation
-  // or a nonzero cost along a free direction.
-  if (!((ax - b).array().abs() <= settings.tol_feas * b.array().abs().max(1.))
-           .all() ||
-      !(dual.array().abs() <= settings.tol_feas * q.array().abs().max(1.))
-           .all())
+    // Validate both equations and both objectives on the original QP.
+    // A least-squares fit alone does not establish feasibility.
+    DefaultInfo<> info;
+    info.iterations = stats.iterations;
+    info.status = SolverStatus::Solved;
+    info.linsolver.name = "sparse_lu";
+    info.linsolver.nnzA = matrix.nonZeros();
+    info.linsolver.nnzL = lu.nnzL();
+    V point = answer.head(n), multiplier = answer.segment(n, m);
+    V ax = A * point, px = P * point;
+    V dual = px + q + A.transpose() * multiplier;
+    // Even if all right-hand sides are large, reject a least-squares
+    // compromise. Allow only the absolute tolerance plus roundoff.
+    const double tol = settings.tol_feas;
+    const double rounding =
+        std::min(tol, 16 * std::numeric_limits<double>::epsilon());
+    auto accurate = [&] {
+      return ((ax - b).array().abs() <= tol + rounding * b.array().abs())
+                 .all() &&
+             (dual.array().abs() <= tol + rounding * q.array().abs()).all();
+    };
+    if (!accurate()) {
+      // Reuse the factors once to correct the residual of the original
+      // equations. The second block of the right-hand side stays zero.
+      if (!settings.iterative_refinement_enable ||
+          !settings.iterative_refinement_max_iter)
+        return false;
+      rhs.head(n) = -dual;
+      rhs.segment(n, m) = b - ax;
+      const V correction = lu.solve(rhs);
+      if (!correction.allFinite())
+        return false;
+      point += correction.head(n);
+      multiplier += correction.segment(n, m);
+      ax = A * point;
+      px = P * point;
+      dual = px + q + A.transpose() * multiplier;
+      if (!accurate())
+        return false;
+    }
+    x.swap(point);
+    z.swap(multiplier);
+    if (accept_reduced(info, px, ax))
+      return true;
+    x.swap(point);
+    z.swap(multiplier);
     return false;
-  x.swap(point);
-  z.swap(multiplier);
-  if (accept_reduced(info, px, ax))
+  };
+  if (attempt(system))
     return true;
-  x.swap(point);
-  z.swap(multiplier);
-  return false;
+  // A tiny independent column can be essential for feasibility. If the
+  // coupling suppressed it, try the original KKT matrix without damping.
+  return attempt(system.topLeftCorner(size, size));
 }
 } // namespace clarabel

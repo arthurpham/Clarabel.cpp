@@ -206,11 +206,13 @@ template <> void DefaultSolver<double>::solve() {
   }
   // Check exact contradictions before a small relative residual can
   // mask them, including on the direct small equality path.
-  if (!conic && m && o.presolve_enable && !termination_callback && !o.verbose &&
+  const bool checkEarly =
+      !conic && o.presolve_enable && !termination_callback && !o.verbose &&
       o.max_iter && elapsed() < o.time_limit &&
       std::none_of(cone_specs.begin(), cone_specs.end(), [](const auto &c) {
         return c.dim && c.kind != ConeKind::Zero;
-      }) && equality_certificate()) {
+      });
+  if (checkEarly && equality_certificate()) {
     I.linsolver.name = "presolve";
     I.solve_time = elapsed();
     return;
@@ -329,6 +331,13 @@ template <> void DefaultSolver<double>::solve() {
     if (conservative)
       break;
   }
+  // Observers see the ordinary iterates. If the early check was skipped,
+  // still validate a proposed optimum, including at a zero iteration limit.
+  if (!checkEarly && !conic && I.status != Status::CallbackTerminated &&
+      (I.status == Status::Solved || I.status == Status::AlmostSolved ||
+       (o.presolve_enable && o.max_iter && elapsed() < o.time_limit)) &&
+      std::find(inequality.begin(), inequality.end(), true) == inequality.end())
+    equality_certificate();
   I.solve_time = elapsed();
 }
 
@@ -611,6 +620,22 @@ DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
       // Check rebalanced constraints individually. Large bounds can
       // otherwise mask violations of much smaller ones.
       auto rowCheck = [&](double tol) {
+        // For pure equalities, reject gross local errors even when the
+        // normwise test passes because of unrelated large components.
+        if (!mixed && !conic) {
+          const double local = std::max(o.reduced_tol_feas, tol);
+          const double rounding = 16 * std::numeric_limits<double>::epsilon();
+          if (primal > local)
+            for (int i = 0; i < m; ++i)
+              if (std::abs(ax[i] - b[i]) >
+                  local + rounding * std::abs(b[i]))
+                return false;
+          if (dual > local)
+            for (int j = 0; j < n; ++j)
+              if (std::abs(px[j] + q[j] + atz[j]) >
+                  local + rounding * std::abs(q[j]))
+                return false;
+        }
         if (sc.balanced || fixedTau)
           for (int i = 0; i < m; ++i) {
             const double error = ax[i] - b[i];
@@ -853,15 +878,6 @@ DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
     else if (reducedStatus == Status::DualInfeasible)
       I.status = Status::AlmostDualInfeasible;
   }
-  // A trace or disabled presolve skips the early certificate check.
-  // Validate a proposed solution without replaying the initial iterate.
-  if (!conic && ranges.empty() && m &&
-      ((o.presolve_enable && (termination_callback || o.verbose)) ||
-       (!o.presolve_enable && (I.status == Status::Solved ||
-                              I.status == Status::AlmostSolved))) &&
-      o.max_iter && I.status != Status::CallbackTerminated &&
-      elapsed() < o.time_limit && equality_certificate())
-    return Retry::Done;
   if (I.status == Status::AlmostPrimalInfeasible ||
       I.status == Status::PrimalInfeasible) {
     z /= -b.dot(z);

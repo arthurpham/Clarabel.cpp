@@ -239,6 +239,8 @@ template <> void DefaultSolver<double>::solve();
 template <> bool DefaultSolver<double>::solve_chordal();
 template <> bool DefaultSolver<double>::solve_slacks(double);
 template <> bool DefaultSolver<double>::solve_reduced(double);
+template <> bool DefaultSolver<double>::equality_certificate();
+template <> bool DefaultSolver<double>::recover_equalities();
 template <> bool DefaultSolver<double>::solve_small_equalities();
 template <> bool DefaultSolver<double>::solve_envelopes(double);
 template <> bool DefaultSolver<double>::polish_active(double);
