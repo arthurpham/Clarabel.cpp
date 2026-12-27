@@ -1130,7 +1130,12 @@ private:
     }
     auto *currentPoint = &sol, *candidatePoint = &tmp;
     substitute<Width>(sol.data());
-    if (opt.iterative_refinement_enable && opt.iterative_refinement_max_iter) {
+    // Early mixed-QP predictors only estimate the centering parameter
+    // and homogeneous direction. Refine the corrector that advances the
+    // iterate, and both solves once the outer residuals approach tolerance.
+    const bool earlyPredictor = Width == 2 && diagNorm > 0;
+    if (!earlyPredictor && opt.iterative_refinement_enable &&
+        opt.iterative_refinement_max_iter) {
       auto norm = computeResidual<Width>(sol, base, res);
       std::array<double, Width> tol, guard{};
       tol.fill(opt.iterative_refinement_abstol);

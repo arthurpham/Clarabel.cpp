@@ -1,4 +1,4 @@
-name: Measure bound multiplier correction against main and Rust
+name: Measure componentwise QP checks against main and Rust
 on:
   push:
     branches: [perf/x64-native-sweep]
@@ -50,7 +50,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 52118925548
+          run-id: 52123458389
           name: drivers-${{ matrix.os }}-${{ matrix.bits }}
           path: bin
       - name: Pair the new build with the previous main and Rust executables
@@ -59,7 +59,7 @@ jobs:
           ext=""
           if [[ "$RUNNER_OS" == Windows ]]; then run=build/Release; ext=".exe"; fi
           cp bin/benchmark_driver.exe bin/baseline.exe
-          cp benchmarks/paired15.py bin/
+          cp benchmarks/paired20.py bin/
           cp bin/reference_driver.exe bin/base_ref.exe
           cp "$run/benchmark_driver$ext" bin/benchmark_driver.exe
           cp "$run/reference_driver$ext" bin/reference_driver.exe
@@ -105,9 +105,9 @@ jobs:
           python compare_qp32.py baseline.exe benchmark_driver.exe official.exe data --cases DTOC3 --repeats 60 --output dtoc3.csv
           sed 's/^/DETAIL /' dtoc3.csv
           python compare_qp32.py baseline.exe benchmark_driver.exe official.exe data --cases AUG2D AUG2DC AUG3D AUG3DC QPILOTNO QGFRDXPN QGROW15 QRECIPE QSC205 QPCBOEI1 Q25FV47 QSCORPIO --repeats 18 --output controls.csv
-      - name: Alternate previous and new C++ on the fifteen disputed QPs
+      - name: Alternate previous and new C++ on the twenty componentwise QPs
         if: matrix.sample < 3
-        run: python paired15.py ${{ matrix.sample }}
+        run: python paired20.py ${{ matrix.sample }}
       - name: Full standard QP set
         if: matrix.bits == 64 && matrix.sample < 3
         run: python fullqp.py standard ${{ matrix.sample }}
