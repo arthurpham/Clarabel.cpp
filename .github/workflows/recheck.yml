@@ -1,0 +1,38 @@
+name: Recheck Win32 timings with the tested binaries
+on:
+  push:
+    branches: [perf/win32-qp-recovery-check]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: windows-2022
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [0, 1, 2, 3]
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      OMP_NUM_THREADS: 1
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52155577888
+          name: drivers-windows-2022-32
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Alternate previous main, candidate and Rust on the same host
+        shell: bash
+        run: |
+          echo "CPU $(powershell.exe -NoProfile -Command '(Get-CimInstance Win32_Processor).Name' | head -1)"
+          python -m pip install clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
+          python compare_qp32.py baseline.exe benchmark_driver.exe official.exe data --cases QISRAEL QGROW15 QRECIPE QSC205 QPCBOEI1 DTOC3 --repeats 120 --output recheck.csv
+      - uses: actions/upload-artifact@v4
+        with:
+          name: recheck-${{ matrix.sample }}
+          path: recheck.csv
+          retention-days: 10
