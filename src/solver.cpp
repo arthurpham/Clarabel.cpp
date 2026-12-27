@@ -120,7 +120,7 @@ void detail::validate_settings(const DefaultSettings<> &opt) {
 }
 template <>
 DefaultSolver<double>::Retry
-DefaultSolver<double>::solve_ipm(bool, double, const DefaultSettings<> &);
+DefaultSolver<double>::solve_ipm(bool, double, const DefaultSettings<> &, bool);
 template <> void DefaultSolver<double>::solve() {
   auto start = std::chrono::steady_clock::now();
   auto elapsed = [&] {
@@ -221,7 +221,22 @@ template <> void DefaultSolver<double>::solve() {
     I.solve_time = elapsed();
     return;
   }
-  auto next = solve_ipm(false, elapsed(), o);
+  // An equality QP can converge at initialization. If the narrow
+  // ordering misses the original-unit checks, release its factors
+  // and initialize with AMD before taking any IPM steps. Preserve
+  // the time budget and never replay an observed initial iterate.
+  auto next = solve_ipm(false, elapsed(), o, !termination_callback && !o.verbose);
+  if (next == Retry::Ordering) {
+    if (elapsed() >= o.time_limit) {
+      I.status = Status::MaxTime;
+      I.solve_time = elapsed();
+      return;
+    }
+    const auto count = I.iterations;
+    I = {};
+    I.iterations = count;
+    next = solve_ipm(false, elapsed(), o);
+  }
   // Standard primal-dual steps cannot produce an infeasibility
   // certificate. If they stall, release the factorization before
   // re-entering the embedding with the original scaling and budget.
@@ -309,7 +324,7 @@ template <> void DefaultSolver<double>::solve() {
 template <>
 DefaultSolver<double>::Retry
 DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
-                                 const DefaultSettings<> &o) {
+                                 const DefaultSettings<> &o, bool tryNarrow) {
   const auto start = std::chrono::steady_clock::now();
   auto elapsed = [&] {
     return alreadyElapsed +
@@ -361,7 +376,7 @@ DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
     }
     row += count;
   }
-  KKT kkt(H, B, o, I, cones.pattern, !conic && ranges.empty());
+  KKT kkt(H, B, o, I, cones.pattern, tryNarrow && !conic && ranges.empty());
   const bool denseAsymmetric =
       kkt.denseTriples() && (cones.onlyPower || cones.onlyExponential);
   // Only a certificate retry keeps equilibration enabled. Shorter
@@ -569,8 +584,9 @@ DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
       // A large point in a flat direction can mask errors in other rows.
       // Also test feasibility relative to the actual system products.
       auto productCheck = [&](double tol) {
-        return !mixed || (primal <= tol * std::max(1., normb + nax + ns) &&
-                          dual <= tol * std::max({1., normq, npx, natz}));
+        return (!mixed && !kkt.narrowEqualities()) ||
+               (primal <= tol * std::max(1., normb + nax + ns) &&
+                dual <= tol * std::max({1., normq, npx, natz}));
       };
       // Check rebalanced constraints individually. Large bounds can
       // otherwise mask violations of much smaller ones.
@@ -606,6 +622,8 @@ DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
           break;
         }
       }
+      if (kkt.narrowEqualities())
+        return Retry::Ordering;
       // Normalize separating rays to b'z = -1 or q'x = -1.
       // As in Clarabel.rs, allow transient large ratios during convergence.
       // Check rays in both equilibrated and original coordinates. A large
@@ -794,6 +812,8 @@ DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
       kappa += a * d.kappa;
     }
   } catch (Failure &) {
+    if (kkt.narrowEqualities())
+      return Retry::Ordering;
     I.status = Status::NumericalError;
   }
   if ((I.status == Status::MaxIterations || I.status == Status::MaxTime ||

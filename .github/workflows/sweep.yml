@@ -1,4 +1,4 @@
-name: Compare DTOC3 and controls with main and native Rust on both architectures
+name: Validate equality fallback with native Rust and main across four targets
 on:
   push:
     branches: [perf/x64-native-sweep]
@@ -25,29 +25,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          ref: ac0e96c03ac7ed73d2eec1c79d688972518c4403
-          path: base
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: qpsolvers/maros_meszaros_qpbenchmark
-          ref: afa738d9a66aca7f5ae223034c72f2e9c6866aff
-          path: maros-data
-          sparse-checkout: data
-          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - name: Get Linux 32-bit support
         if: runner.os == 'Linux' && matrix.bits == 32
         run: sudo apt-get update && sudo apt-get install -y g++-multilib
-      - name: Compile C++ Release executables on both revisions
+      - name: Compile Release candidate
         run: |
-          mkdir -p bin/data
-          cp benchmarks/*.py bin/
-          cp maros-data/data/*.mat bin/data/
           python -m pip install cmeel-eigen==3.4.1
           prefix=$(python -c 'import sysconfig, pathlib; print((pathlib.Path(sysconfig.get_path("purelib")) / "cmeel.prefix").as_posix())')
           case "$RUNNER_OS-${{ matrix.bits }}" in
@@ -59,34 +44,22 @@ jobs:
           run=build
           ext=""
           if [[ "$RUNNER_OS" == Windows ]]; then run=build/Release; ext=".exe"; fi
-          for src in base .; do
-            git -C "$src" rev-parse HEAD
-            cmake -S "$src" -B "$src/build" "${target[@]}" -DCMAKE_PREFIX_PATH="$prefix" -DCMAKE_BUILD_TYPE=Release -DCLARABEL_EXPECTED_BITS=${{ matrix.bits }} -DCLARABEL_REFERENCE_TESTS=ON
-            cmake --build "$src/build" --parallel 3 --config Release --target benchmark_driver reference_driver
-          done
+          git rev-parse HEAD
+          cmake -S . -B build "${target[@]}" -DCMAKE_PREFIX_PATH="$prefix" -DCMAKE_BUILD_TYPE=Release -DCLARABEL_EXPECTED_BITS=${{ matrix.bits }} -DCLARABEL_REFERENCE_TESTS=ON
+          cmake --build build --parallel 3 --config Release --target benchmark_driver reference_driver
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52105377173
+          name: drivers-${{ matrix.os }}-${{ matrix.bits }}
+          path: bin
+      - name: Pair the new build with the previous main and Rust executables
+        run: |
+          run=build
+          ext=""
+          if [[ "$RUNNER_OS" == Windows ]]; then run=build/Release; ext=".exe"; fi
           cp "$run/benchmark_driver$ext" bin/benchmark_driver.exe
           cp "$run/reference_driver$ext" bin/reference_driver.exe
-          cp "base/$run/benchmark_driver$ext" bin/baseline.exe
-          cp "base/$run/reference_driver$ext" bin/base_ref.exe
-      - name: Compile Clarabel.rs 0.11.1 with the same target width
-        run: |
-          rustc -Vv
-          ext=""
-          if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
-          args=()
-          dir=build-rust/release
-          if [[ "${{ matrix.bits }}" == 32 ]]; then
-            triple=i686-unknown-linux-gnu
-            if [[ "$RUNNER_OS" == Windows ]]; then triple=i686-pc-windows-msvc; fi
-            rustup target add "$triple"
-            args=(--target "$triple")
-            dir="build-rust/$triple/release"
-            sed -i 's/usize::BITS, 64/usize::BITS, 32/;s/expected a 64/expected a 32/' benchmarks/rust32/src/main.rs
-          fi
-          cargo build --manifest-path benchmarks/rust32/Cargo.toml --target-dir build-rust --release "${args[@]}"
-          cp "$dir/clarabel-reference32$ext" bin/official.exe
-          bin/official.exe < /dev/null
-          cp benchmarks/rust32/Cargo.lock bin/
       - uses: actions/upload-artifact@v4
         with:
           name: drivers-${{ matrix.os }}-${{ matrix.bits }}
@@ -104,6 +77,7 @@ jobs:
         include:
           - {os: ubuntu-24.04, bits: 64, sample: 3}
           - {os: ubuntu-24.04, bits: 64, sample: 4}
+          - {os: windows-2022, bits: 64, sample: 3}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     steps:
@@ -132,9 +106,8 @@ jobs:
         if: matrix.bits == 64 && matrix.sample < 3
         run: python fullqp.py standard ${{ matrix.sample }}
       - name: Complete the nine large QPs
-        if: matrix.bits == 64 && matrix.sample == 0
+        if: matrix.bits == 64 && matrix.sample == 3
         run: |
-          mv extended.csv standard.csv
           python fullqp.py large 0
       - uses: actions/upload-artifact@v4
         if: always()
