@@ -80,7 +80,7 @@ jobs:
           path: maros-data
           persist-credentials: false
           sparse-checkout: data
-      - name: Check ten public QPs
+      - name: Check the public QP smoke suite
         if: runner.os != 'macOS'
         run: python benchmarks/maros.py "$DRIVER" maros-data/data --smoke --output smoke.csv
       - name: Measure repeated setup and solve times
