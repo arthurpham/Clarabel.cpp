@@ -48,8 +48,9 @@ struct Scaling {
       // If rows of [A b] span both ends of the scaling range, Ruiz
       // column scaling can suppress curvature in weak directions. Scale
       // the entire row together and damp the cost by its square root.
-      if (safe && weak) {
-        const double norm = std::max(1., q.lpNorm<Eigen::Infinity>());
+      // Retain ordinary Ruiz scaling when the cost is already bounded.
+      const double norm = q.lpNorm<Eigen::Infinity>();
+      if (safe && weak && norm > 1) {
         cost = std::max(opt.equilibrate_min_scaling, 1 / std::sqrt(norm));
         q *= cost;
         P *= cost;
