@@ -120,6 +120,7 @@ template <class T = double> class DefaultSolver {
   bool polish_active(double alreadyElapsed);
   bool solve_reduced_soc(double alreadyElapsed);
   bool run_reduced(DefaultSolver &sub, double elapsed);
+  void refine_bound_duals(const V &px, const V &atz, double tau);
   bool accept_reduced(const DefaultInfo<T> &info, const V &px, const V &ax);
   enum class Retry { Done, Ordering, Embedding, Recovery };
   Retry solve_ipm(bool restart, double alreadyElapsed,
@@ -246,6 +247,8 @@ template <> bool DefaultSolver<double>::solve_envelopes(double);
 template <> bool DefaultSolver<double>::polish_active(double);
 template <> bool DefaultSolver<double>::solve_reduced_soc(double);
 template <> bool DefaultSolver<double>::run_reduced(DefaultSolver &, double);
+template <>
+void DefaultSolver<double>::refine_bound_duals(const V &, const V &, double);
 template <>
 bool DefaultSolver<double>::accept_reduced(const DefaultInfo<> &, const V &,
                                             const V &);

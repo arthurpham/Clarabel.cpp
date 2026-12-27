@@ -1315,7 +1315,29 @@ void largeInitialShifts() {
         "large initial shifts and active lower bound");
 }
 
+// A large linear cost in the first variable makes the overall dual
+// residual small even when a bound multiplier in the second is inaccurate.
+void boundStationarity() {
+  for (double coefficient : {-1., 2.}) {
+    M P(2, 2), A(1, 2);
+    P.insert(0, 0) = 1.;
+    A.insert(0, 1) = coefficient;
+    V q(2);
+    q << -1e4, (coefficient < 0 ? 1. : -1.);
+    DefaultSolver<> solver(P, q, A, V::Zero(1), {NonnegativeConeT<>(1)});
+    solved(solver);
+    const auto r = solver.solution();
+    check(std::abs(r.x[0] - 1e4) < 1e-7 && coefficient * r.x[1] <= 1e-8 &&
+              r.z[0] >= 0 && std::abs(q[1] + coefficient * r.z[0]) <= 1e-8,
+          "local stationarity at a variable bound");
+    const double dual = std::hypot(r.x[0] + q[0], q[1] + coefficient * r.z[0]);
+    check(std::abs(r.r_dual - dual / (1e4 + r.x.norm() + r.z.norm())) < 1e-15,
+          "residual uses the returned multiplier");
+  }
+}
+
 int main() {
+  boundStationarity();
   weightedInitialBounds();
   largeInitialShifts();
   singletonFallback();

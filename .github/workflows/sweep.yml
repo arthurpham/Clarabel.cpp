@@ -1,69 +1,123 @@
-name: Check PR 25 on macOS 26 while the macOS 15 queue is unavailable
+name: Measure bound multiplier correction against main and Rust
 on:
   push:
     branches: [perf/x64-native-sweep]
-
 permissions:
   contents: read
-
+  actions: read
+env:
+  OPENBLAS_NUM_THREADS: 1
+  OMP_NUM_THREADS: 1
+  PYTHONUTF8: '1'
+defaults:
+  run:
+    shell: bash
 jobs:
-  compare:
-    name: ${{ matrix.os }} / ${{ matrix.bits }}-bit
+  build:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: macos-26
-            bits: 64
+        os: [windows-2022, ubuntu-24.04]
+        bits: [32, 64]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 60 || startsWith(matrix.os, 'macos-') && 45 || 15 }}
-    env:
-      OPENBLAS_NUM_THREADS: 1
-      PYTHONUTF8: '1'
-      DRIVER: ${{ matrix.os == 'windows-2022' && 'build/Release/benchmark_driver.exe' || 'build/benchmark_driver' }}
-    defaults:
-      run:
-        shell: bash
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 6e4f89b99026abdf6b8447cf422ad3ca68cfdc01
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install the 32-bit C++ toolchain
+      - name: Get Linux 32-bit support
         if: runner.os == 'Linux' && matrix.bits == 32
         run: sudo apt-get update && sudo apt-get install -y g++-multilib
-      - name: Install Eigen and official Clarabel bindings
-        run: python -m pip install cmeel-eigen==3.4.1 clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
-      - name: Build C++ solver and comparison drivers
+      - name: Compile Release candidate
         run: |
+          python -m pip install cmeel-eigen==3.4.1
           prefix=$(python -c 'import sysconfig, pathlib; print((pathlib.Path(sysconfig.get_path("purelib")) / "cmeel.prefix").as_posix())')
-          # The host Python interpreter launches the target driver as a subprocess.
-          # This also compares 32-bit builds with the official 64-bit Rust wheel.
-          python_path=$(python -c 'import pathlib, sys; print(pathlib.Path(sys.executable).as_posix())')
           case "$RUNNER_OS-${{ matrix.bits }}" in
             Windows-32) target=(-A Win32) ;;
             Windows-64) target=(-A x64) ;;
             Linux-32)   target=(-DCMAKE_CXX_FLAGS="-m32 -msse2 -mfpmath=sse") ;;
             *)          target=() ;;
           esac
-          options=("${target[@]}" -DCMAKE_PREFIX_PATH="$prefix"
-            -DCMAKE_BUILD_TYPE=Release -DCLARABEL_EXPECTED_BITS=${{ matrix.bits }}
-            -DCLARABEL_JSON=${{ runner.os == 'macOS' && 'OFF' || 'ON' }}
-            -DCLARABEL_REFERENCE_TESTS=ON -DPython3_EXECUTABLE="$python_path")
-          cmake -S . -B build "${options[@]}"
-          cmake --build build --config Release --parallel 2
+          run=build
+          ext=""
+          if [[ "$RUNNER_OS" == Windows ]]; then run=build/Release; ext=".exe"; fi
+          git rev-parse HEAD
+          cmake -S . -B build "${target[@]}" -DCMAKE_PREFIX_PATH="$prefix" -DCMAKE_BUILD_TYPE=Release -DCLARABEL_EXPECTED_BITS=${{ matrix.bits }} -DCLARABEL_REFERENCE_TESTS=ON
+          cmake --build build --parallel 3 --config Release --target benchmark_driver reference_driver
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52118925548
+          name: drivers-${{ matrix.os }}-${{ matrix.bits }}
+          path: bin
+      - name: Pair the new build with the previous main and Rust executables
+        run: |
+          run=build
+          ext=""
+          if [[ "$RUNNER_OS" == Windows ]]; then run=build/Release; ext=".exe"; fi
+          cp bin/benchmark_driver.exe bin/baseline.exe
+          cp benchmarks/paired15.py bin/
+          cp bin/reference_driver.exe bin/base_ref.exe
+          cp "$run/benchmark_driver$ext" bin/benchmark_driver.exe
+          cp "$run/reference_driver$ext" bin/reference_driver.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: drivers-${{ matrix.os }}-${{ matrix.bits }}
+          path: bin/
+          retention-days: 10
+  measure:
+    needs: build
+    if: always() && !cancelled()
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04]
+        bits: [32, 64]
+        sample: [0, 1, 2]
+        include:
+          - {os: ubuntu-24.04, bits: 64, sample: 3}
+          - {os: ubuntu-24.04, bits: 64, sample: 4}
+          - {os: windows-2022, bits: 64, sample: 3}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: drivers-${{ matrix.os }}-${{ matrix.bits }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Identify CPU and install comparison tools
+        run: |
           if [[ "$RUNNER_OS" == Windows ]]; then
-            # Compare compilers on the same runner and processor.
-            cmake -S . -B build-clang -T ClangCL "${options[@]}"
-            cmake --build build-clang --config Release --parallel 2
+            echo "CPU $(powershell.exe -NoProfile -Command '(Get-CimInstance Win32_Processor).Name' | head -1)"
+          else
+            echo "CPU $(lscpu | sed -n 's/^Model name: *//p' | head -1)"
+            chmod +x ./*.exe
           fi
-      - name: Run native tests and compare solver outputs
-        run: ctest --test-dir build -C Release --verbose
-      - name: Check ClangCL results
-        if: runner.os == 'Windows'
-        run: ctest --test-dir build-clang -C Release --verbose
-      - name: Check singular QPs against known optima and compare with Rust
-        run: python benchmarks/singular.py "${DRIVER/benchmark_driver/reference_driver}"
+          python -m pip install clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
+      - name: Three-way setup and solve in all six orders
+        run: |
+          sed -i 's/Win32 {name}/MEASURE {name}/' compare_qp32.py
+          python compare_qp32.py baseline.exe benchmark_driver.exe official.exe data --cases DTOC3 --repeats 60 --output dtoc3.csv
+          sed 's/^/DETAIL /' dtoc3.csv
+          python compare_qp32.py baseline.exe benchmark_driver.exe official.exe data --cases AUG2D AUG2DC AUG3D AUG3DC QPILOTNO QGFRDXPN QGROW15 QRECIPE QSC205 QPCBOEI1 Q25FV47 QSCORPIO --repeats 18 --output controls.csv
+      - name: Alternate previous and new C++ on the fifteen disputed QPs
+        if: matrix.sample < 3
+        run: python paired15.py ${{ matrix.sample }}
+      - name: Full standard QP set
+        if: matrix.bits == 64 && matrix.sample < 3
+        run: python fullqp.py standard ${{ matrix.sample }}
+      - name: Complete the nine large QPs
+        if: matrix.bits == 64 && matrix.sample == 3
+        run: |
+          python fullqp.py large 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: measured-${{ matrix.os }}-${{ matrix.bits }}-${{ matrix.sample }}
+          path: '*.csv'
+          retention-days: 30
