@@ -9,57 +9,30 @@ env:
   OPENBLAS_NUM_THREADS: 1
   PYTHONUTF8: '1'
 jobs:
-  build:
-    runs-on: windows-2022
-    timeout-minutes: 18
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: 52074104772
-          name: solvers
-          path: bin
-      - name: Build the Release library for 32-bit Windows
-        shell: bash
-        run: |
-          python -m pip install cmeel-eigen==3.4.1
-          prefix=$(python -c 'import sysconfig, pathlib; print((pathlib.Path(sysconfig.get_path("purelib")) / "cmeel.prefix").as_posix())')
-          cmake -S . -B build -A Win32 -DCMAKE_PREFIX_PATH="$prefix" -DCLARABEL_EXPECTED_BITS=32 -DCLARABEL_REFERENCE_TESTS=ON
-          cmake --build build --config Release --parallel 3 --target benchmark_driver reference_driver qp_tests
-          build/Release/qp_tests.exe
-          mv -f bin/benchmark_driver.exe bin/baseline.exe
-          cp build/Release/{benchmark_driver,reference_driver}.exe bin/
-          cp benchmarks/{paired20,scale_check}.py bin/
-      - name: Build a separate profiling executable
-        shell: cmd
-        run: |
-          python -m pip install clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
-          python benchmarks\phase_probe.py
-          if errorlevel 1 exit /b 1
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars32.bat"
-          set CL=/nologo /std:c++17 /EHsc /O2 /Ob3 /DNDEBUG /MD /bigobj /Iinclude /I"%pythonLocation%\Lib\site-packages\cmeel.prefix\include\eigen3"
-          cl /Fe:bin\test.exe benchmarks\driver.cpp src\solver.cpp src\presolve.cpp build\Release\clarabel.lib
-          if errorlevel 1 exit /b 1
-          copy /y benchmarks\phase_probe.py bin\
-      - uses: actions/upload-artifact@v4
-        with:
-          name: solvers
-          path: bin/
-          retention-days: 7
   measure:
-    needs: build
     runs-on: windows-2022
     strategy:
       fail-fast: false
       matrix:
-        sample: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
-        size: [large, standard]
+        include:
+          - {size: standard, sample: 1}
+          - {size: large, sample: 1}
+          - {size: standard, sample: 2}
+          - {size: large, sample: 2}
+          - {size: standard, sample: 3}
+          - {size: large, sample: 3}
+          - {size: standard, sample: 4}
+          - {size: large, sample: 4}
+          - {size: standard, sample: 5}
+          - {size: large, sample: 5}
+          - {size: standard, sample: 6}
+          - {size: large, sample: 6}
+          - {size: standard, sample: 7}
+          - {size: standard, sample: 8}
+          - {size: standard, sample: 9}
+          - {size: standard, sample: 10}
+          - {size: standard, sample: 11}
+          - {size: standard, sample: 12}
     timeout-minutes: 55
     steps:
       - name: Identify CPU before installing or running
@@ -70,6 +43,8 @@ jobs:
       - uses: actions/download-artifact@v4
         if: env.TARGET == 'true'
         with:
+          github-token: ${{ github.token }}
+          run-id: 52077093835
           name: solvers
       - uses: actions/setup-python@v5
         if: env.TARGET == 'true'
