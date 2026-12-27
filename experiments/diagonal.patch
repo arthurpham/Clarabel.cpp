@@ -1,0 +1,30 @@
+--- a/src/solver.cpp
++++ b/src/solver.cpp
+@@ -468,8 +468,15 @@
+     // columns for repeated products by the scaled and unscaled Hessian.
+     // Use ordinary CSC for dense columns or when more than a quarter
+     // of the columns are nonempty.
++    bool diagonal = H.nonZeros() == n;
++    if (diagonal)
++      for (int j = 0; j < n; ++j)
++        if (H.outerIndexPtr()[j] != j || H.innerIndexPtr()[j] != j) {
++          diagonal = false;
++          break;
++        }
+     std::vector<int> active;
+-    if (n >= 64 && H.nonZeros() && H.nonZeros() < 4 * int64_t(n)) {
++    if (!diagonal && n >= 64 && H.nonZeros() && H.nonZeros() < 4 * int64_t(n)) {
+       for (int j = 0; j < n; ++j) {
+         if (H.outerIndexPtr()[j + 1] != H.outerIndexPtr()[j]) {
+           active.push_back(j);
+@@ -481,6 +488,10 @@
+       }
+     }
+     auto multiply = [&](const M &matrix, const auto &u, V &out) {
++      if (diagonal) {
++        out.array() = Eigen::Map<const V>(matrix.valuePtr(), n).array() * u.array();
++        return;
++      }
+       if (active.empty()) {
+         out.noalias() = matrix * u;
+         return;
