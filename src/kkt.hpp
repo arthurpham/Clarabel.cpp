@@ -79,7 +79,27 @@ class KKT {
   Eigen::PermutationMatrix<Eigen::Dynamic> perm;
   std::vector<int> diag, blockIndex;
   std::vector<size_t> reachPtr, colPtr, next;
-  std::vector<int> reach, row;
+  // Each reach entry contributes one L value. On 32-bit MSVC, storing
+  // its position beside the column avoids a second indexed read and
+  // write in the inner loop of every numeric factorization. Keep the
+  // compact column-only layout on the other targets.
+  struct Dependency {
+    int column;
+#if defined(_M_IX86) && defined(_MSC_VER) && !defined(__clang__)
+    static constexpr bool cached = true;
+    size_t slot = 0;
+    void assign(size_t p) { slot = p; }
+    size_t position(const size_t *) const { return slot; }
+    void advance(size_t *) const {}
+#else
+    static constexpr bool cached = false;
+    void assign(size_t) {}
+    size_t position(const size_t *offsets) const { return offsets[column]; }
+    void advance(size_t *offsets) const { ++offsets[column]; }
+#endif
+  };
+  std::vector<Dependency> reach;
+  std::vector<int> row;
 #ifdef EIGEN_VECTORIZE_SSE2
   std::vector<int> triples;
 #endif
@@ -716,7 +736,7 @@ public:
           seen[i] = k;
           if (parent[i] < 0)
             parent[i] = k;
-          reach.push_back(i);
+          reach.push_back({i});
           ++colPtr[i + 1];
         }
         std::reverse(reach.begin() + begin, reach.end());
@@ -737,8 +757,12 @@ public:
     value.resize(reach.size());
     next = colPtr;
     for (int k = 0; k < N; ++k)
-      for (size_t p = reachPtr[k]; p < reachPtr[k + 1]; ++p)
-        row[next[reach[p]]++] = k;
+      for (size_t p = reachPtr[k]; p < reachPtr[k + 1]; ++p) {
+        auto &entry = reach[p];
+        const size_t slot = next[entry.column]++;
+        entry.assign(slot);
+        row[slot] = k;
+      }
     if (primalStart)
       schur.resize(n, n);
 #ifdef EIGEN_VECTORIZE_SSE2
@@ -958,17 +982,17 @@ private:
         }
       }
     }
-    next = colPtr;
+    if constexpr (!Dependency::cached)
+      next = colPtr;
     work.head(N).setZero();
-    // Cache the sparse buffers across the numeric sweep. In particular
-    // writes to the insertion offsets must not force reloads of the
-    // read-only row and reach tables on each dependency.
+    // Cache the sparse buffers across the numeric sweep.
     double *const y = work.data();
     const int *const outer = K.outerIndexPtr(), *const inner = K.innerIndexPtr();
     const double *const a = K.valuePtr();
     const int *const permuted = perm.indices().data();
     const size_t *const rp = reachPtr.data(), *const col = colPtr.data();
-    const int *const dep = reach.data(), *const r = row.data();
+    const auto *const dep = reach.data();
+    const int *const r = row.data();
     double *const values = value.data(), *const dval = D.data();
     auto *const offsets = next.data();
     const auto *const diagIndex = diag.data();
@@ -1018,12 +1042,12 @@ private:
         d += sign * shift;
       }
       for (size_t p = rp[k] + (tail ? primalStart : 0); p < rp[k + 1]; ++p) {
-        int i = dep[p];
+        int i = dep[p].column;
         double v = y[i];
         // The column update below is independent of this division.
         const double l = v / dval[i];
         y[i] = 0;
-        const size_t start = col[i], end = offsets[i];
+        const size_t start = col[i], end = dep[p].position(offsets);
         size_t t = start;
 #ifdef EIGEN_VECTORIZE_SSE2
         const size_t length = end - start;
@@ -1033,9 +1057,10 @@ private:
         // counts prove identical row lists. Apply this twice to match
         // the tails of three adjacent updates.
         if (GroupColumns && length > 32 && r[start] == i + 1 &&
-            r[start + 1] == i + 2 && p + 2 < rp[k + 1] && dep[p + 1] == i + 1 &&
-            dep[p + 2] == i + 2 && offsets[i + 1] - col[i + 1] == length - 1 &&
-            offsets[i + 2] - col[i + 2] == length - 2) {
+            r[start + 1] == i + 2 && p + 2 < rp[k + 1] &&
+            dep[p + 1].column == i + 1 && dep[p + 2].column == i + 2 &&
+            dep[p + 1].position(offsets) - col[i + 1] == length - 1 &&
+            dep[p + 2].position(offsets) - col[i + 2] == length - 2) {
           const double w = y[i + 1] - values[start] * v;
           const double u = w / dval[i + 1];
           y[i + 1] = 0;
@@ -1049,9 +1074,11 @@ private:
           d -= w * u;
           d -= q * e;
           values[end] = l;
-          offsets[i] = end + 1;
-          values[offsets[i + 1]++] = u;
-          values[offsets[i + 2]++] = e;
+          values[dep[p + 1].position(offsets)] = u;
+          values[dep[p + 2].position(offsets)] = e;
+          dep[p].advance(offsets);
+          dep[p + 1].advance(offsets);
+          dep[p + 2].advance(offsets);
           p += 2;
           continue;
         }
@@ -1070,7 +1097,7 @@ private:
           y[r[t]] -= values[t] * v;
         d -= v * l;
         values[end] = l;
-        offsets[i] = end + 1;
+        dep[p].advance(offsets);
       }
       // Compare once per pivot. An unordered comparison also fails.
       if (!(std::abs(d) <= std::numeric_limits<double>::max())) {
