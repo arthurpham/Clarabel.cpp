@@ -295,3 +295,9 @@ its magnitude. Another 4,548 cases contradict a duplicate row and 756
 introduce a free linear direction. They require the correct infeasibility
 status, undefined objectives and finite rays. The test verifies the ray
 equations and normalization directly on the original data to 1e-8.
+
+A further 540 cases combine two columns or three rows with a unit
+discrepancy at scales from 1e9 to 1e13. They check normalized certificates
+at default settings and with one or both regularization mechanisms
+disabled. When both primal and dual certificates exist, either one must
+satisfy its original equations.

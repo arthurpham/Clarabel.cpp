@@ -714,6 +714,21 @@ void inconsistentRecovery() {
   ray.solve();
   check(ray.info().status == Status::DualInfeasible,
         "masked unbounded direction");
+
+  // A rounded product makes [3, -1] appear to be a null vector.
+  // The actual determinant of the input doubles is nonzero.
+  M R(2, n);
+  R.insert(0, 0) = 1.;
+  R.insert(1, 0) = 3.;
+  R.insert(0, 1) = .3;
+  R.insert(1, 1) = 3. * .3;
+  P.setIdentity();
+  opt.max_iter = 1;
+  DefaultSolver<> distinct(P, V::Zero(n), R, Eigen::Vector2d(0., 1.),
+                           {ZeroConeT<>(2)}, opt);
+  distinct.solve();
+  check(distinct.info().status != Status::PrimalInfeasible,
+        "rounded product accepted as an exact dependency");
 }
 
 void contradictoryEqualities() {

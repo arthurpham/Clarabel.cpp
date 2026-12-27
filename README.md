@@ -245,6 +245,10 @@ system. Recovery requires at most 2,048 variables and equations combined
 and at most 16 stored KKT entries per row on average. It checks each original equation and cost component to
 absolute feasibility tolerance plus roundoff, then verifies the original
 residuals and objective gap. On success `linsolver.name` is `"sparse_lu"`.
+If both sparse attempts fail and there are at most 128 variables and
+equations combined, the solver can look for certificates in a dense
+null space. It checks the unnormalized identities for exact products and
+sums and verifies the returned ray on the original sparse matrices.
 Callbacks and verbose solves stay on the ordinary iteration path.
 
 ## Portability and public benchmarks
@@ -264,7 +268,7 @@ and 2,011 nearly dependent equality systems. It independently checks both
 solvers against the original data. For the nearly dependent systems, it
 also checks the variables fixed by the perturbed equations at 1e-8.
 Run `python benchmarks/singular.py build/reference_driver` to repeat it.
-The reference builds also run [22,740 equality stress cases](benchmarks/README.md#equality-stress-tests)
+The reference builds also run [23,280 equality stress cases](benchmarks/README.md#equality-stress-tests)
 with known optima or verifiable infeasibility certificates.
 The full 138-problem comparison is available through a manual workflow run.
 Windows and Linux jobs also publish repeated timing measurements against

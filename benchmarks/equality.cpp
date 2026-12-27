@@ -238,6 +238,49 @@ int run(int suite, int steps, int cases) {
             << " / " << cases * numModes << '\n';
   return failed;
 }
+// A unit mismatch can be small relative to every component. Combine
+// three rows for a contradiction or two columns for a descent ray.
+bool dependent(int n, int mode, double scale, double a, int kind) {
+  DefaultSettings<> opt;
+  if (mode)
+    opt.static_regularization_enable = false;
+  if (mode == 2)
+    opt.dynamic_regularization_enable = false;
+
+  const int m = kind == 2 ? 1 : 3;
+  M P(n, n), A(m, n);
+  V b(m), q = V::Zero(n);
+  if (kind == 2) {
+    A.insert(0, 0) = a;
+    A.insert(0, 1) = -1.;
+    b.setZero();
+    q[0] = a * scale;
+    q[1] = 1. - scale;
+  } else {
+    if (kind == 1)
+      P.setIdentity();
+    A.insert(0, 0) = 1.;
+    A.insert(1, 1) = 1.;
+    A.insert(2, 0) = a;
+    A.insert(2, 1) = 1.;
+    b << scale, scale, (1. + a) * scale + 1.;
+    q.setConstant(scale);
+  }
+  DefaultSolver<> solver(P, q, A, b, {ZeroConeT<>(m)}, opt);
+  solver.solve();
+  const auto r = solver.solution();
+  if (!std::isnan(r.obj_val) || !std::isnan(r.obj_val_dual) || !r.s.isZero(0.))
+    return false;
+  // With extra free variables and zero curvature both rays can exist.
+  if (kind != 2 && r.status == SolverStatus::PrimalInfeasible)
+    return r.x.isZero(0.) && r.z.allFinite() &&
+           std::abs(1. + b.dot(r.z)) <= opt.tol_infeas_rel &&
+           (A.transpose() * r.z).isZero(0.);
+  return (kind == 2 || (kind == 0 && n > 2)) &&
+         r.status == SolverStatus::DualInfeasible && r.z.isZero(0.) &&
+         r.x.allFinite() && std::abs(1. + q.dot(r.x)) <= opt.tol_infeas_rel &&
+         (A * r.x).isZero(0.) && (P * r.x).isZero(0.);
+}
 } // namespace
 
 int main() {
@@ -249,5 +292,19 @@ int main() {
                     : suite < 7 ? 116
                                 : 76,
                     seeds[suite]);
+  int checked = 0;
+  for (int n : {2, 70})
+    for (double scale : {1e9, 1e10, 1e11, 1e12, 1e13})
+      for (int mode : {0, 1, 2})
+        for (double a : {1., 2., 3., 5., 8., .5})
+          for (int kind : {0, 1, 2}) {
+            ++checked;
+            if (!dependent(n, mode, scale, a, kind) && ++failures <= 10)
+              std::cerr << "dependent n " << n << " mode " << mode << " scale "
+                        << scale << " coefficient " << a << " kind " << kind
+                        << '\n';
+          }
+  std::cout << "Checked " << checked << " dependent cases, total failures "
+            << failures << '\n';
   return failures ? 1 : 0;
 }
