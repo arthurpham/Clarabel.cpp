@@ -49,6 +49,14 @@ bool validQpRay(const M &P, const V &q, const M &A, const V &b, bool primal,
          accurate(A.transpose(), ray, &slack, tol);
 }
 
+// Materialize normalized vectors only when checking a certificate.
+bool validScaledRay(const M &P, const V &q, const M &A, const V &b, bool primal,
+                    const V &ray, const V &slack, double scale, double tol) {
+  if (primal)
+    return validQpRay(P, q, A, b, true, ray / scale, slack, tol);
+  return validQpRay(P, q, A, b, false, ray / scale, slack / scale, tol);
+}
+
 // On a stalled small QP, project an approximate separating direction onto
 // the homogeneous equations. Retain the free coordinates of the IPM ray.
 bool polishQpRay(const M &P, const V &q, const M &A, const V &b,

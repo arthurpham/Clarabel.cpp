@@ -699,7 +699,7 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
             norm2(B.transpose() * Z) <= -fz * relative) {
           if (!mixed)
             return Status::PrimalInfeasible;
-          if (validQpRay(P, q, A, b, true, z / -bz, s, relative))
+          if (validScaledRay(P, q, A, b, true, z, s, -bz, relative))
             return Status::PrimalInfeasible;
         }
         if (gx < -absolute && qx < 0 && std::max(npx, nax) <= -qx * relative &&
@@ -708,7 +708,7 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
             return Status::DualInfeasible;
           // Scaling a large direction and its slack separately can spoil
           // cancellation. Verify the actual normalized vectors as well.
-          if (validQpRay(P, q, A, b, false, x / -qx, s / -qx, relative))
+          if (validScaledRay(P, q, A, b, false, x, s, -qx, relative))
             return Status::DualInfeasible;
         }
         return Status::Unsolved;
