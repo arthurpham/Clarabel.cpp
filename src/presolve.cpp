@@ -1120,21 +1120,52 @@ template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
 // cheap lower bounds on the denominators before computing absolute products.
 template <>
 bool DefaultSolver<double>::check_qp_solution(const V &px, const V &ax,
-                                              const V &atz, double tau) {
+                                              const V &atz, double tau,
+                                              double costScale) {
   const double tol = settings.tol_feas;
-  V rowScale;
+  V rowScale, corrected, product;
   for (int i = 0; i < A.rows(); ++i) {
-    // ax already includes the slack. Only positive inequality violations
-    // count against primal feasibility.
-    const double r = ax[i] - b[i];
-    const double error = inequality[i] ? r - s[i] : std::abs(r);
+    // Check Ax + s = b, including the slack returned to the caller.
+    const double error = std::abs(ax[i] - b[i]);
     if (error <= tol * std::max(1., std::abs(b[i])))
       continue;
     if (!rowScale.size())
       rowScale = A.cwiseAbs() * x.cwiseAbs() + b.cwiseAbs();
-    if (error > tol * std::max(1., rowScale[i]))
+    const double limit = tol * std::max(1., rowScale[i]);
+    if (error <= limit)
+      continue;
+    if (!inequality[i] || !tau || termination_callback || settings.verbose)
       return false;
+    if (!corrected.size()) {
+      product = A * x;
+      corrected = s;
+    }
+    const double value = b[i] - product[i];
+    if (value < -limit)
+      return false;
+    corrected[i] = std::max(0., value);
   }
+  // Update the diagnostics only after both candidate vectors pass.
+  auto commitSlack = [&](const V &multipliers, double scale) {
+    if (!corrected.size())
+      return true;
+    product += corrected;
+    const double nx = x.norm(), ns = corrected.norm(), nax = product.norm();
+    const double nb = b.lpNorm<Eigen::Infinity>();
+    const double primal = (product - b).norm();
+    const double residual = primal / std::max(1., nb + nx + ns);
+    const double ray = std::max(px.norm() * tau * costScale / std::max(1., nx * tau),
+                                nax * tau / std::max(1., (nx + ns) * tau));
+    if (!std::isfinite(residual + ns + nax + ray) ||
+        primal > tol * std::max(1., nb + nax + ns) || residual > stats.res_primal ||
+        !(corrected.dot(multipliers) <=
+          std::max(settings.tol_gap_abs, settings.tol_gap_rel * scale)))
+      return false;
+    s.swap(corrected);
+    stats.res_primal = residual;
+    stats.res_dual_inf = ray;
+    return true;
+  };
   auto accurate = [&](int j, double v, const V &multipliers) {
     const double error = std::abs(px[j] + q[j] + v);
     const double scale = std::abs(px[j]) + std::abs(q[j]) + std::abs(v);
@@ -1184,7 +1215,8 @@ bool DefaultSolver<double>::check_qp_solution(const V &px, const V &ax,
     candidate[best] -= delta;
   }
   if (!candidate.size())
-    return true;
+    return commitSlack(z, std::max(1., std::min(std::abs(stats.cost_primal),
+                                               std::abs(stats.cost_dual))));
 
   // Check the rounded update in the original coordinates before committing.
   const V updated = A.transpose() * candidate;
@@ -1207,7 +1239,8 @@ bool DefaultSolver<double>::check_qp_solution(const V &px, const V &ax,
       residual >= stats.res_dual || cost < stats.cost_dual ||
       gap > stats.gap_abs || relative > stats.gap_rel ||
       complementarity >
-          std::max(settings.tol_gap_abs, settings.tol_gap_rel * scale))
+          std::max(settings.tol_gap_abs, settings.tol_gap_rel * scale) ||
+      !commitSlack(candidate, scale))
     return false;
   z.swap(candidate);
   stats.cost_dual = cost;
@@ -1251,9 +1284,7 @@ bool DefaultSolver<double>::accept_reduced(const DefaultInfo<> &info,
           std::max(settings.tol_gap_abs, settings.tol_gap_rel * scale))
     return false;
   if (!conic && std::max(primal, dual) > tol &&
-      std::find(inequality.begin(), inequality.end(), true) !=
-          inequality.end() &&
-      !check_qp_solution(px, ax + s, atz, 0))
+      !check_qp_solution(px, ax + s, atz, 0, 1))
     return false;
   stats = result;
   return true;

@@ -219,11 +219,20 @@ See LICENSE.md for Apache 2.0 terms.
 For QPs with inequalities, an additional feasibility check scales the errors
 by the actual matrix products. This prevents a large unpenalized variable
 from hiding a stationarity error. With equilibration enabled, stalled or
-inaccurate solves can restart once with row scaling only. Both attempts
-share the configured iteration and time limits. Callback iteration counts
-include the new initialization. If the gap stalls with a small persistent
+inaccurate solves can restart with row scaling only. If that pass also
+stalls, the solver can include the right-hand side in the row norms and
+damp the cost, keeping large forcing equations visible. All attempts
+share the configured iteration and time limits. Callbacks and verbose
+solves skip the extra pass. If the gap stalls with a small persistent
 primal residual above the dual residual, recovery can start with the
 stronger signed shift used by the KKT retry.
+
+For stalled QPs with inequalities and at most 128 variables and rows
+combined, the solver can project a candidate certificate onto its
+homogeneous equations. This uses pivoted LU and compensated residuals.
+The solver checks the normalized vectors against the original data,
+including the slack, before returning an infeasibility status. Callbacks
+and verbose solves skip the projection.
 
 For equality QPs, a single large coefficient can hide a contradiction in
 a normwise residual. Presolve checks for inconsistent zero rows, identical
@@ -264,14 +273,15 @@ inputs against converged reference solutions. For BOYD2, the reference
 normalizes the equality rows to avoid hitting its iteration limit.
 The same jobs run 318 additional conic problems, including large
 second-order and generalized power cones, and report timings by cone family.
-The regression workflow also checks 2,970 singular QPs with known optima
+The regression workflow also checks 2,999 singular QPs with known optima
 and 2,011 nearly dependent equality systems. It independently checks both
-solvers against the original data. For problems with inequalities it
-checks each scaled row violation and stationarity error at 1e-8.
+solvers against the original data, including each scaled constraint
+equation with its returned slack and each stationarity error at 1e-8.
 For the nearly dependent systems, it
 also checks the variables fixed by the perturbed equations at 1e-8.
 Run `python benchmarks/singular.py build/reference_driver` to repeat it.
 The reference builds also run [23,280 equality stress cases](benchmarks/README.md#equality-stress-tests)
+and [100,000 mixed QPs](benchmarks/README.md#mixed-qp-stress-tests)
 with known optima or verifiable infeasibility certificates.
 The full 138-problem comparison is available through a manual workflow run.
 Windows and Linux jobs also publish repeated timing measurements against

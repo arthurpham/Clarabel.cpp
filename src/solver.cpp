@@ -1,7 +1,7 @@
 // Adapted from Clarabel.rs default solver, Copyright 2022 University of
 // Oxford Control Group, Apache-2.0.
 #include "conic.hpp"
-#include "scaling.hpp"
+#include "qp_ray.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -120,7 +120,7 @@ void detail::validate_settings(const DefaultSettings<> &opt) {
 }
 template <>
 DefaultSolver<double>::Retry
-DefaultSolver<double>::solve_ipm(bool, double, const DefaultSettings<> &, bool);
+DefaultSolver<double>::solve_ipm(IpmMode, double, const DefaultSettings<> &);
 template <> void DefaultSolver<double>::solve() {
   auto start = std::chrono::steady_clock::now();
   auto elapsed = [&] {
@@ -238,7 +238,9 @@ template <> void DefaultSolver<double>::solve() {
   // ordering misses the original-unit checks, release its factors
   // and initialize with AMD before taking any IPM steps. Preserve
   // the time budget and never replay an observed initial iterate.
-  auto next = solve_ipm(false, elapsed(), o, !termination_callback && !o.verbose);
+  const auto mode = !termination_callback && !o.verbose ? IpmMode::Automatic
+                                                        : IpmMode::Standard;
+  auto next = solve_ipm(mode, elapsed(), o);
   if (next == Retry::Ordering) {
     if (elapsed() >= o.time_limit) {
       I.status = Status::MaxTime;
@@ -248,7 +250,7 @@ template <> void DefaultSolver<double>::solve() {
     const auto count = I.iterations;
     I = {};
     I.iterations = count;
-    next = solve_ipm(false, elapsed(), o);
+    next = solve_ipm(IpmMode::Standard, elapsed(), o);
   }
   // Standard primal-dual steps cannot produce an infeasibility
   // certificate. If they stall, release the factorization before
@@ -258,10 +260,11 @@ template <> void DefaultSolver<double>::solve() {
     const auto count = I.iterations;
     I = {};
     I.iterations = count + 1;
-    next = solve_ipm(false, elapsed(), o);
+    next = solve_ipm(IpmMode::Standard, elapsed(), o);
   }
-  // If the original-unit retry also stalls while approaching a ray,
-  // allow a final pass with equilibration and geometric backtracking.
+  // Keep the iteration and time budgets across recovery attempts. A
+  // second stall can require scaling the RHS on QPs or geometric
+  // backtracking on an asymmetric cone approaching a ray.
   for (int pass = 0; next == Retry::Recovery && pass < 2 &&
                      I.iterations < o.max_iter && elapsed() < o.time_limit;
        ++pass) {
@@ -271,7 +274,7 @@ template <> void DefaultSolver<double>::solve() {
         I.status != Status::InsufficientProgress &&
         I.status != Status::AlmostSolved && !(conic && ray))
       break;
-    if (pass && (!conic || I.ktratio <= 1))
+    if (pass && conic && I.ktratio <= 1)
       break;
     const bool conservative = ray || pass;
     // For overdetermined active faces, first try a few Newton corrections.
@@ -302,7 +305,7 @@ template <> void DefaultSolver<double>::solve() {
     // When the gap stalls with a small but persistent primal residual,
     // nearly dependent equations can cause cancellation in the Newton
     // step. Use the signed retry shift from the first recovery factor.
-    if (!conic && previous.iterations >= stallThreshold &&
+    if (!pass && !conic && previous.iterations >= stallThreshold &&
         previous.res_primal <= o.tol_feas &&
         previous.res_dual < previous.res_primal &&
         o.static_regularization_enable && o.dynamic_regularization_enable)
@@ -316,7 +319,10 @@ template <> void DefaultSolver<double>::solve() {
       // Leave a larger margin from the boundary on the recovery pass.
       retry.max_step_fraction = std::min(o.max_step_fraction, .95);
     }
-    solve_ipm(true, elapsed(), retry);
+    const auto attempt = pass && !conic ? IpmMode::ScaleRhs : IpmMode::Recovery;
+    const auto result = solve_ipm(attempt, elapsed(), retry);
+    if (!conic)
+      next = result;
     if (preserve && (I.status == Status::NumericalError ||
                      I.status == Status::InsufficientProgress ||
                      I.status == Status::MaxTime ||
@@ -343,8 +349,8 @@ template <> void DefaultSolver<double>::solve() {
 
 template <>
 DefaultSolver<double>::Retry
-DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
-                                 const DefaultSettings<> &o, bool tryNarrow) {
+DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
+                                 const DefaultSettings<> &o) {
   const auto start = std::chrono::steady_clock::now();
   auto elapsed = [&] {
     return alreadyElapsed +
@@ -355,12 +361,14 @@ DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
   // An unsuccessful presolve can consume iterations before the first
   // full solve. Only explicit restarts change the IPM strategy.
   const auto first = I.iterations;
+  const bool restart = mode == IpmMode::Recovery || mode == IpmMode::ScaleRhs;
   const bool rowOnly = restart && !conic;
   const int n = q.size(), m = b.size();
   M H = P, B = A;
   V g = q, f = b;
   const std::vector<bool> noFlags;
-  Scaling sc(H, g, B, f, o, conic ? noFlags : inequality, rowOnly);
+  Scaling sc(H, g, B, f, o, conic ? noFlags : inequality, rowOnly,
+             mode == IpmMode::ScaleRhs);
   ConeSystem cones;
   V h = V::Zero(m), constant(n + m);
   int degree = 1;
@@ -396,7 +404,8 @@ DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
     }
     row += count;
   }
-  KKT kkt(H, B, o, I, cones.pattern, tryNarrow && !conic && ranges.empty());
+  KKT kkt(H, B, o, I, cones.pattern,
+          mode == IpmMode::Automatic && !conic && ranges.empty());
   const bool denseAsymmetric =
       kkt.denseTriples() && (cones.onlyPower || cones.onlyExponential);
   // Only a certificate retry keeps equilibration enabled. Shorter
@@ -410,6 +419,11 @@ DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
   bool normwise = mixed && !restart && degree <= m;
   const bool canRestart = !restart && (mixed || denseAsymmetric) &&
                           o.equilibrate_enable && o.equilibrate_max_iter;
+  // Reserve a full stall window for each pass. Observers keep the
+  // ordinary iteration trace and custom limits keep their budget.
+  const bool retryRows = mixed && mode == IpmMode::Recovery &&
+                         !termination_callback && !o.verbose &&
+                         o.max_iter - first >= 2 * stallThreshold;
   double best = std::numeric_limits<double>::infinity();
   unsigned lastProgress = 0;
   double objectiveScale = 1;
@@ -656,8 +670,8 @@ DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
                         rowCheck(o.reduced_tol_feas);
       if (meetsTolerance(o.tol_feas, o.tol_gap_abs, o.tol_gap_rel)) {
         if (productCheck(o.tol_feas) && rowCheck(o.tol_feas) &&
-            (!mixed || std::max(primal, dual) <= o.tol_feas ||
-             check_qp_solution(px, ax, atz, tau))) {
+            (conic || std::max(primal, dual) <= o.tol_feas ||
+             check_qp_solution(px, ax, atz, tau, sc.cost))) {
           I.status = Status::Solved;
           break;
         }
@@ -682,11 +696,21 @@ DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
           return Status::Unsolved;
         const double fz = f.dot(Z), gx = g.dot(X);
         if (fz < -absolute && bz < 0 && natz <= -bz * relative &&
-            norm2(B.transpose() * Z) <= -fz * relative)
-          return Status::PrimalInfeasible;
+            norm2(B.transpose() * Z) <= -fz * relative) {
+          if (!mixed)
+            return Status::PrimalInfeasible;
+          if (validQpRay(P, q, A, b, true, z / -bz, s, relative))
+            return Status::PrimalInfeasible;
+        }
         if (gx < -absolute && qx < 0 && std::max(npx, nax) <= -qx * relative &&
-            std::max(norm2(H * X), norm2(B * X + S)) <= -gx * relative)
-          return Status::DualInfeasible;
+            std::max(norm2(H * X), norm2(B * X + S)) <= -gx * relative) {
+          if (!mixed)
+            return Status::DualInfeasible;
+          // Scaling a large direction and its slack separately can spoil
+          // cancellation. Verify the actual normalized vectors as well.
+          if (validQpRay(P, q, A, b, false, x / -qx, s / -qx, relative))
+            return Status::DualInfeasible;
+        }
         return Status::Unsolved;
       };
       I.status = certificate(o.tol_ktratio, o.tol_infeas_abs, o.tol_infeas_rel);
@@ -706,7 +730,7 @@ DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
       }
       // Track the worst relative error. Restart only after a sustained
       // stall, with time and iterations charged to the original budget.
-      if (canRestart) {
+      if (canRestart || retryRows) {
         const double merit = std::max({I.gap_rel, I.res_primal, I.res_dual});
         if (merit < .5 * best) {
           best = merit;
@@ -714,7 +738,7 @@ DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
         } else {
           // A stalled primal-dual iteration may need a certificate.
           // Give the embedding its own stall window on re-entry.
-          const auto stallStart = sc.positiveStandard ? first : 0;
+          const auto stallStart = sc.positiveStandard || retryRows ? first : 0;
           const bool ready =
               fixedTau || I.iterations - stallStart >= stallThreshold;
           if (ready && I.iterations - lastProgress >= (fixedTau ? 5u : 12u)) {
@@ -869,6 +893,27 @@ DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
       return Retry::Done;
     I.status = Status::NumericalError;
   }
+  // A stalled embedding may have a useful separating direction even
+  // if cancellation prevents the homogeneous ratio from growing. Try
+  // a bounded projection before discarding the iterate on a restart.
+  if (mixed && !fixedTau && !termination_callback && !o.verbose &&
+      (I.status == Status::InsufficientProgress ||
+       I.status == Status::NumericalError) &&
+      I.iterations > first && I.iterations < o.max_iter &&
+      elapsed() < o.time_limit) {
+    for (bool primal : {true, false}) {
+      if (!polishQpRay(P, q, A, b, inequality, sc, o, primal, x, s, z))
+        continue;
+      I.status = primal ? Status::PrimalInfeasible : Status::DualInfeasible;
+      if (primal)
+        I.res_primal_inf = norm2(A.transpose() * z);
+      else
+        I.res_dual_inf = std::max(norm2(P * x), norm2(A * x + s));
+      I.cost_primal = I.cost_dual = NAN;
+      I.solve_time = elapsed();
+      return Retry::Done;
+    }
+  }
   if ((I.status == Status::MaxIterations || I.status == Status::MaxTime ||
        I.status == Status::InsufficientProgress ||
        I.status == Status::NumericalError) &&
@@ -899,6 +944,6 @@ DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
   I.solve_time = elapsed();
   if (fixedTau && I.status != Status::Solved)
     return Retry::Embedding;
-  return canRestart ? Retry::Recovery : Retry::Done;
+  return canRestart || retryRows ? Retry::Recovery : Retry::Done;
 }
 } // namespace clarabel

@@ -1,11 +1,48 @@
 #include "../src/kkt.hpp"
-#include "../src/scaling.hpp"
+#include "../src/qp_ray.hpp"
 #include <stdexcept>
 
 using namespace clarabel;
 using namespace clarabel::detail;
 
 namespace {
+// Numerical rank alone cannot distinguish a recession direction from
+// a weak constraint or positive curvature in that same direction.
+void checkRayProjection() {
+  const std::vector<bool> rows{false, true};
+  DefaultSettings<> opt;
+  for (int kind = 0; kind < 3; ++kind) {
+    M P(2, 2), A(2, 2);
+    A.insert(0, 0) = 1.;
+    A.insert(0, 1) = 1.;
+    const double next = std::nextafter(1., 2.);
+    if (kind == 1) {
+      P = Eigen::Matrix2d::Ones().sparseView();
+      P.coeffRef(1, 1) = next;
+    } else if (kind == 2) {
+      A.insert(1, 0) = next;
+      A.insert(1, 1) = 1.;
+    }
+    V x = Eigen::Vector2d(1., -1.), q = -x, b = V::Zero(2), s = b, z = b;
+    M H = P, B = A;
+    V g = q, f = b;
+    Scaling sc(H, g, B, f, opt, rows);
+    const bool found = polishQpRay(P, q, A, b, rows, sc, opt, false, x, s, z);
+    if (found != (kind == 0) || (found && q.dot(x) != -1.))
+      throw std::runtime_error("rank-deficient certificate projection");
+  }
+
+  // At this magnitude the small term disappears in the ordinary sum.
+  // Its contribution to the returned certificate still exceeds 1e-8.
+  M P(2, 2), A(1, 2);
+  A.insert(0, 0) = -0x1p40;
+  A.insert(0, 1) = -1.;
+  V q = Eigen::Vector2d(-1., 0.), x = Eigen::Vector2d(1., 0x1p-20);
+  if (validQpRay(P, q, A, V::Zero(1), false, x, V::Constant(1, 0x1p40),
+                 opt.tol_infeas_rel))
+    throw std::runtime_error("rounded slack hides certificate error");
+}
+
 // Exercise both Ruiz limits, a stored zero and a structurally empty row.
 // Extreme inequalities should not trigger the separate equality scaling.
 void checkEquilibrationBounds() {
@@ -455,6 +492,7 @@ void checkPair(int n, unsigned refinements, bool expanded) {
 } // namespace
 
 int main() {
+  checkRayProjection();
   checkEquilibrationBounds();
   checkMixedScaling();
   checkStandardFormSigns();

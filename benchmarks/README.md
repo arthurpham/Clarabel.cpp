@@ -341,3 +341,34 @@ discrepancy at scales from 1e9 to 1e13. They check normalized certificates
 at default settings and with one or both regularization mechanisms
 disabled. When both primal and dual certificates exist, either one must
 satisfy its original equations.
+
+## Mixed QP stress tests
+
+With `CLARABEL_REFERENCE_TESTS=ON`, run the same 100,000 problems as
+the reference CI jobs on any supported platform.
+
+```sh
+cmake --build build --config Release --target mixed_stress
+ctest --test-dir build -C Release -R mixed_stress --output-on-failure
+```
+
+Each MT19937 seed from 0 through 99,999 selects a problem with 3 to 16
+variables. The generator uses integer draws and powers of two to preserve
+the witnesses exactly. It rescales rows by up to 512 in either direction.
+The seed modulo four selects one of four equally sized groups.
+
+- Groups 0 and 1 construct complementary feasible points and multipliers,
+  then set the linear cost for stationarity. Group 0 uses zero curvature
+  and group 1 uses a Gram matrix that can be singular.
+- Group 2 contradicts a nonnegative combination of two rows by one unit
+  before scaling. The dual remains feasible.
+- Group 3 constructs a feasible point and a zero-curvature direction
+  that satisfies all homogeneous constraints and decreases cost.
+
+Each case requires the full expected status. For optima the test checks
+the returned slack and multiplier signs, residuals and individual scaled
+equations at 1e-8. Cost error, gap and complementarity are checked against
+1e-6 times the larger of one and the magnitude of the known optimum.
+For either type of infeasibility the test verifies the returned normalized
+ray on the original matrices at 1e-8 and requires both objectives to be NaN.
+Failures print the seed and the numeric solver status.

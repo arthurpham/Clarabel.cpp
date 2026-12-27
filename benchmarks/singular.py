@@ -14,6 +14,17 @@ FAMILIES = ("free", "under", "over", "duplicate", "weak", "thin", "box",
             "chain", "near", "scaled", "harsh")
 
 
+# Additional seeds that previously exhausted the retry budget or had
+# a small normwise residual hiding an inaccurate individual equation.
+REGRESSIONS = {
+    "harsh": (2281, 2288, 2976, 3670, 4927, 5266, 6190, 6311, 6889, 6969,
+              7010, 7945, 8328, 8456, 9065, 9232, 10434, 11183, 11766, 12077),
+    "scaled": (3117, 3502, 6725, 8880),
+    "near": (5107, 6473, 8866),
+    "duplicate": (1634, 2033),
+}
+
+
 def problem(family, i):
     # The seeds are independent of test order. Use dyadic coefficients so
     # constructing the optimum does not introduce large rounding errors.
@@ -127,9 +138,8 @@ def check(data, solved, rp, rd, x, z, s):
               norm(px + q + a.T @ z) / max(1., norm(q) + norm(x) + norm(z)),
               norm(s[:e]), -np.min(s[e:], initial=0.), -np.min(z[e:], initial=0.)]
     worst = np.max(errors)
-    if e < len(b):
-        violation = a @ x - b
-        violation[e:] = np.maximum(0., violation[e:])
+    if len(b):
+        violation = a @ x + s - b
         rows = np.maximum(1., abs(a) @ abs(x) + abs(b))
         cols = np.maximum(1., abs(p) @ abs(x) + abs(q) + abs(a.T) @ abs(z))
         local = max(norm(violation / rows), norm((px + q + a.T @ z) / cols))
@@ -180,16 +190,19 @@ def main():
                          "rust_status", "rust_cost"])
         for family in (*FAMILIES, "parallel"):
             cpp = rust = 0
-            cases = (equalities() if family == "parallel" else
-                     ((problem(family, i), None) for i in range(270)))
-            for i, (data, expected) in enumerate(cases):
+            indices = (*range(270), *REGRESSIONS.get(family, ()))
+            cases = (enumerate(equalities()) if family == "parallel" else
+                     ((i, (problem(family, i), None)) for i in indices))
+            count = 0
+            for i, (data, expected) in cases:
+                count += 1
                 result = compare(driver, data, settings, expected)
                 writer.writerow([family, i, *result])
                 cpp += result[1]
                 rust += result[5]
                 if not result[1]:
                     missed.append((family, i, result[:5]))
-            print(f"{family} C++ {cpp}/{i + 1}, Rust {rust}/{i + 1}")
+            print(f"{family} C++ {cpp}/{count}, Rust {rust}/{count}")
     if driver.returncode or missed:
         raise RuntimeError(f"Native exit code {driver.returncode}, failed cases {missed}")
 
