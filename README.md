@@ -225,10 +225,31 @@ include the new initialization. If the gap stalls with a small persistent
 primal residual above the dual residual, recovery can start with the
 stronger signed shift used by the KKT retry.
 
-When a pure equality problem stalls with presolve enabled, the solver
-checks whether its two largest multipliers identify contradictory
-equations. It requires identical or opposite coefficient rows and checks
-the normalized certificate before reporting primal infeasibility.
+For equality QPs, a single large coefficient can hide a contradiction in
+a normwise residual. Presolve checks for inconsistent zero rows, identical
+or opposite equations with incompatible right-hand sides, and linear cost
+on a variable absent from both matrices. Stored zeros are ignored. The
+solver checks the normalized certificate in original units. With callbacks
+or verbose output it defers this check until after the iteration trace.
+It also checks individual equality and stationarity residuals against the
+looser of the two feasibility tolerances plus roundoff during the interior-point
+solve, in addition to the normwise tests.
+
+When the initial sparse factorization fails or its solution misses the
+accuracy checks, presolve can try pivoted sparse LU on an augmented
+equality system. The coupling is machine epsilon times the root mean square
+of the KKT entries. This selects a small solution in nearly null directions
+without changing the QDLDL settings. If the coupling suppresses a small
+independent direction, the solver can also try pivoted LU on the original
+system. Recovery requires at most 2,048 variables and equations combined
+and at most 16 stored KKT entries per row on average. It checks each original equation and cost component to
+absolute feasibility tolerance plus roundoff, then verifies the original
+residuals and objective gap. On success `linsolver.name` is `"sparse_lu"`.
+If both sparse attempts fail and there are at most 128 variables and
+equations combined, the solver can look for certificates in a dense
+null space. It checks the unnormalized identities for exact products and
+sums and verifies the returned ray on the original sparse matrices.
+Callbacks and verbose solves stay on the ordinary iteration path.
 
 ## Portability and public benchmarks
 
@@ -247,6 +268,8 @@ and 2,011 nearly dependent equality systems. It independently checks both
 solvers against the original data. For the nearly dependent systems, it
 also checks the variables fixed by the perturbed equations at 1e-8.
 Run `python benchmarks/singular.py build/reference_driver` to repeat it.
+The reference builds also run [23,280 equality stress cases](benchmarks/README.md#equality-stress-tests)
+with known optima or verifiable infeasibility certificates.
 The full 138-problem comparison is available through a manual workflow run.
 Windows and Linux jobs also publish repeated timing measurements against
 single-threaded Rust QDLDL. Both 32-bit and 64-bit C++ programs run as

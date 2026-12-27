@@ -6,7 +6,7 @@ if(DEFINED CLARABEL_EXPECTED_BITS AND NOT target_bits EQUAL CLARABEL_EXPECTED_BI
   message(FATAL_ERROR "Expected a ${CLARABEL_EXPECTED_BITS}-bit toolchain")
 endif()
 find_package(Eigen3 3.4 REQUIRED NO_MODULE)
-add_library(clarabel STATIC src/solver.cpp src/presolve.cpp src/conic_presolve.cpp
+add_library(clarabel STATIC src/solver.cpp src/presolve.cpp src/equality.cpp src/conic_presolve.cpp
   src/chordal.cpp src/conic.cpp src/asymmetric.cpp src/float_solver.cpp)
 add_library(clarabel::clarabel ALIAS clarabel)
 target_compile_features(clarabel PUBLIC cxx_std_17)
@@ -15,7 +15,8 @@ target_link_libraries(clarabel PUBLIC Eigen3::Eigen)
 # Keep the pivot and residual updates rounded in the same order as the
 # baseline x86 builds on Apple Silicon, where contraction is on by default.
 if(CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
-  set_property(SOURCE src/solver.cpp src/presolve.cpp APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
+  set_property(SOURCE src/solver.cpp src/presolve.cpp src/equality.cpp benchmarks/equality.cpp
+    APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
 endif()
 if(MSVC)
   target_compile_options(clarabel PRIVATE /bigobj)
@@ -62,6 +63,9 @@ endif()
 option(CLARABEL_REFERENCE_TESTS "Compare against Python clarabel, numpy and scipy" OFF)
 if(BUILD_TESTING AND CLARABEL_REFERENCE_TESTS)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  add_executable(equality_stress benchmarks/equality.cpp)
+  target_link_libraries(equality_stress PRIVATE clarabel)
+  add_test(NAME equality_stress COMMAND equality_stress)
   add_executable(benchmark_driver benchmarks/driver.cpp)
   target_link_libraries(benchmark_driver PRIVATE clarabel)
   add_executable(reference_driver tests/reference_driver.cpp)

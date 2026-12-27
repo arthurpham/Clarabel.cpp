@@ -558,6 +558,179 @@ void largeEqualitySolutions() {
           "large solution to nearly parallel equations");
   }
 }
+// A large unrelated RHS can make even a unit contradiction disappear
+// from the normwise residual. Check the returned rays in original units.
+void scaledEqualityCertificates() {
+  for (int n : {3, 80}) {
+    for (double sign : {1., -1.}) {
+      M P(n, n), A(3, n);
+      P.setIdentity();
+      A.insert(0, 0) = 1.;
+      A.insert(1, 1) = 1.;
+      A.insert(2, 1) = sign;
+      A.insert(2, 2) = 0.; // a stored zero cannot distinguish the rows
+      V b(3);
+      b << 1e12, 0., 1.;
+      const V q = V::Zero(n);
+      auto checkPrimal = [&](DefaultSolver<> &solver) {
+        solver.solve();
+        auto r = solver.solution();
+        check(r.status == Status::PrimalInfeasible && r.x.isZero(0.) &&
+                  r.s.isZero(0.) && b.dot(r.z) == -1. &&
+                  (A.transpose() * r.z).isZero(0.) && std::isnan(r.obj_val) &&
+                  std::isnan(r.obj_val_dual),
+              "masked contradiction");
+      };
+      DefaultSolver<> solver(P, q, A, b, {ZeroConeT<>(3)});
+      checkPrimal(solver);
+      DefaultSettings<> opt;
+      opt.presolve_enable = false;
+      DefaultSolver<> direct(P, q, A, b, {ZeroConeT<>(3)}, opt);
+      direct.solve();
+      check(direct.info().status != Status::Solved, "masked without presolve");
+      int calls = 0;
+      solver.set_termination_callback([&](const DefaultInfo<> &) {
+        ++calls;
+        return false;
+      });
+      checkPrimal(solver);
+      check(calls > 0, "missing equality callback");
+      solver.set_termination_callback(
+          [](const DefaultInfo<> &) { return true; });
+      solver.solve();
+      check(solver.info().status == Status::CallbackTerminated,
+            "overrode callback termination");
+      A.coeffRef(2, 2) = std::ldexp(1., -35);
+      DefaultSolver<> distinct(P, q, A, b, {ZeroConeT<>(3)});
+      distinct.solve();
+      check(distinct.info().status != Status::PrimalInfeasible,
+            "small distinct coefficient lost");
+      A.coeffRef(2, 1) = A.coeffRef(2, 2) = 0.;
+      DefaultSolver<> empty(P, q, A, b, {ZeroConeT<>(3)});
+      checkPrimal(empty);
+    }
+
+    M P(n, n), A(1, n);
+    P.setIdentity();
+    P.coeffRef(1, 1) = 0.;
+    A.insert(0, 0) = 1.;
+    A.insert(0, 1) = 0.;
+    V q = V::Zero(n), b = V::Constant(1, 1e12);
+    q[1] = -2.;
+    DefaultSolver<> unbounded(P, q, A, b, {ZeroConeT<>(1)});
+    unbounded.solve();
+    auto r = unbounded.solution();
+    check(r.status == Status::DualInfeasible && q.dot(r.x) == -1. &&
+              (A * r.x).isZero(0.) && (P * r.x).isZero(0.) && r.z.isZero(0.) &&
+              r.s.isZero(0.) && std::isnan(r.obj_val) &&
+              std::isnan(r.obj_val_dual),
+          "masked free direction");
+    q[0] = 1e12;
+    DefaultSolver<> free(P, q, M(0, n), V(0), {});
+    free.solve();
+    check(free.info().status == Status::DualInfeasible &&
+              q.dot(free.solution().x) == -1.,
+          "unconstrained free direction");
+    q[0] = 0.;
+    P.coeffRef(1, 1) = std::ldexp(1., -30);
+    DefaultSolver<> bounded(P, q, A, b, {ZeroConeT<>(1)});
+    bounded.solve();
+    check(bounded.info().status != Status::DualInfeasible,
+          "small curvature treated as zero");
+  }
+}
+
+// A consistent singular system with a null column and zero-curvature
+// state variables. Without pivot shifts LDL cannot eliminate the null
+// column. Recover a solution without changing the configured settings.
+void unshiftedEqualities() {
+  constexpr int m = 48, n = 2 * m + 1;
+  M P(n, n), A(m, n);
+  for (int i = 0; i < m; ++i) {
+    P.insert(m + i, m + i) = 1.;
+    A.insert(i, i) = 1.;
+    A.insert(i, m + i) = 1e-4;
+  }
+  V x = V::LinSpaced(n, -1., 1.), z = V::LinSpaced(m, 1., 2.);
+  x[n - 1] = 0.;
+  const V q = -P * x - A.transpose() * z, b = A * x;
+  DefaultSettings<> opt;
+  opt.static_regularization_enable = false;
+  opt.dynamic_regularization_enable = false;
+  DefaultSolver<> solver(P, q, A, b, {ZeroConeT<>(m)}, opt);
+  solved(solver);
+  auto r = solver.solution();
+  check(solver.info().linsolver.name == "sparse_lu" && r.x.isApprox(x, 1e-10) &&
+            r.z.isApprox(z, 1e-10) && (A * r.x - b).norm() < 1e-10 &&
+            (P * r.x + q + A.transpose() * r.z).norm() < 1e-10,
+        "singular equality recovery");
+}
+
+// Least squares on an inconsistent system can have a tiny normwise
+// residual but a large error in one equation or cost component.
+void inconsistentRecovery() {
+  constexpr int n = 70;
+  M P(n, n), A(3, n);
+  P.setIdentity();
+  A.insert(0, 0) = 1.;
+  A.insert(1, 0) = 2.;
+  A.insert(2, 2) = 1.;
+  V b(3), q = V::Zero(n);
+  b << 0., 1., 1e8;
+  DefaultSolver<> primal(P, q, A, b, {ZeroConeT<>(3)});
+  primal.solve();
+  check(primal.info().status != Status::Solved, "inconsistent equality fit");
+
+  P.coeffRef(0, 0) = P.coeffRef(1, 1) = 0.;
+  q[0] = 1.;
+  q[2] = 1e8;
+  M B(1, n);
+  B.insert(0, 0) = 1.;
+  B.insert(0, 1) = 1.;
+  DefaultSettings<> opt;
+  opt.static_regularization_enable = opt.dynamic_regularization_enable = false;
+  DefaultSolver<> dual(P, q, B, V::Zero(1), {ZeroConeT<>(1)}, opt);
+  dual.solve();
+  check(dual.info().status != Status::Solved, "inconsistent stationarity fit");
+
+  // A relative check on each RHS can also hide a unit discrepancy
+  // when all components are large.
+  M H(2, 2), C(3, 2);
+  H.setIdentity();
+  C.insert(0, 0) = 1.;
+  C.insert(1, 1) = 1.;
+  C.insert(2, 0) = 1.;
+  C.insert(2, 1) = 1.;
+  b << 1e9, 1e9, 2e9 + 1.;
+  DefaultSolver<> dependent(H, V::Constant(2, 1e9), C, b, {ZeroConeT<>(3)});
+  dependent.solve();
+  check(dependent.info().status == Status::PrimalInfeasible,
+        "masked inconsistent row sum");
+  M D(1, 2);
+  D.insert(0, 0) = 1.;
+  D.insert(0, 1) = -1.;
+  DefaultSolver<> ray(M(2, 2), Eigen::Vector2d(1e9, 1. - 1e9), D, V::Zero(1),
+                      {ZeroConeT<>(1)});
+  ray.solve();
+  check(ray.info().status == Status::DualInfeasible,
+        "masked unbounded direction");
+
+  // A rounded product makes [3, -1] appear to be a null vector.
+  // The actual determinant of the input doubles is nonzero.
+  M R(2, n);
+  R.insert(0, 0) = 1.;
+  R.insert(1, 0) = 3.;
+  R.insert(0, 1) = .3;
+  R.insert(1, 1) = 3. * .3;
+  P.setIdentity();
+  opt.max_iter = 1;
+  DefaultSolver<> distinct(P, V::Zero(n), R, Eigen::Vector2d(0., 1.),
+                           {ZeroConeT<>(2)}, opt);
+  distinct.solve();
+  check(distinct.info().status != Status::PrimalInfeasible,
+        "rounded product accepted as an exact dependency");
+}
+
 void contradictoryEqualities() {
   // The nearly parallel middle row obscures an exact contradiction.
   // Changing the last row by a tiny amount restores feasibility at a
@@ -1158,6 +1331,9 @@ int main() {
   impliedUpperBounds();
   largeEqualitySolutions();
   contradictoryEqualities();
+  scaledEqualityCertificates();
+  unshiftedEqualities();
+  inconsistentRecovery();
   nearlyDependentEqualities();
   homogeneousPresolve();
   unpenalizedDirection();

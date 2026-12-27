@@ -269,3 +269,35 @@ python benchmarks/native32.py build-rust/i686-unknown-linux-gnu/release/clarabel
 
 On Windows use the Rust target `i686-pc-windows-msvc`, the corresponding
 `.exe` paths and the Visual Studio `Release` directory for both C++ drivers.
+
+## Equality stress tests
+
+Build with `CLARABEL_REFERENCE_TESTS=ON` as above. No external problem data
+is needed for this test.
+
+```sh
+cmake --build build --config Release --target equality_stress
+ctest --test-dir build -C Release -R equality_stress --output-on-failure
+```
+
+Ten deterministic suites exercise sparse chains with diagonal, potentially
+singular Hessians. Suites 0–2 vary curvature and coefficient scales. Suites
+3–6 add singleton equations at different positions and vary the strength
+of the control variables. Suites 7–9 use shorter chains with weak controls,
+including zero linear cost. Settings include the defaults, tiny or disabled
+regularization, and disabled equilibration or iterative refinement.
+Failures identify the suite, settings mode and MT19937 seed.
+
+The 17,436 feasible cases start from a constructed primal and dual pair.
+They require `Solved`, both residuals at most 1e-8, and both objectives
+within 1e-6 of the constructed optimum relative to the larger of one and
+its magnitude. Another 4,548 cases contradict a duplicate row and 756
+introduce a free linear direction. They require the correct infeasibility
+status, undefined objectives and finite rays. The test verifies the ray
+equations and normalization directly on the original data to 1e-8.
+
+A further 540 cases combine two columns or three rows with a unit
+discrepancy at scales from 1e9 to 1e13. They check normalized certificates
+at default settings and with one or both regularization mechanisms
+disabled. When both primal and dual certificates exist, either one must
+satisfy its original equations.

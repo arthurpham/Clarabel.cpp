@@ -113,6 +113,8 @@ template <class T = double> class DefaultSolver {
   bool solve_chordal();
   bool solve_slacks(double alreadyElapsed);
   bool solve_reduced(double alreadyElapsed);
+  bool equality_certificate();
+  bool recover_equalities();
   bool solve_small_equalities();
   bool solve_envelopes(double alreadyElapsed);
   bool polish_active(double alreadyElapsed);
@@ -237,6 +239,8 @@ template <> void DefaultSolver<double>::solve();
 template <> bool DefaultSolver<double>::solve_chordal();
 template <> bool DefaultSolver<double>::solve_slacks(double);
 template <> bool DefaultSolver<double>::solve_reduced(double);
+template <> bool DefaultSolver<double>::equality_certificate();
+template <> bool DefaultSolver<double>::recover_equalities();
 template <> bool DefaultSolver<double>::solve_small_equalities();
 template <> bool DefaultSolver<double>::solve_envelopes(double);
 template <> bool DefaultSolver<double>::polish_active(double);
