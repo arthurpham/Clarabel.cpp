@@ -159,12 +159,14 @@ private:
       return;
     }
     bool equations = false, bounds = false, homogeneous = true;
+    double maxEquationScale = 0;
     for (int i = 0; i < b.size(); ++i) {
       if (inequality[i]) {
         bounds = true;
         homogeneous &= b[i] >= 0;
       } else {
         equations = true;
+        maxEquationScale = std::max(maxEquationScale, e[i]);
         homogeneous &= std::abs(b[i]) <= opt.tol_feas;
       }
     }
@@ -175,6 +177,11 @@ private:
       return;
     const double cap = std::min(opt.equilibrate_max_scaling / d.maxCoeff(),
                                 e.minCoeff() / opt.equilibrate_min_scaling);
+    // A row still weak at the Ruiz limit can disappear into the
+    // regularization if we damp it again. Leave some headroom for
+    // roundoff in the accumulated scaling factors.
+    const bool canDamp = !homogeneous &&
+                         maxEquationScale < .99 * opt.equilibrate_max_scaling;
     // Scale equality coefficients and their RHS together. Leave
     // heavily contracted rows alone when they need absolute accuracy.
     auto dampEquations = [&](double floor) {
@@ -192,7 +199,7 @@ private:
     // by default), damp the equations to limit Schur growth. Preserve
     // rows already scaled down heavily to protect absolute accuracy.
     const double cutoff = std::sqrt(opt.equilibrate_min_scaling);
-    if (rhs > opt.equilibrate_max_scaling &&
+    if (canDamp && rhs > opt.equilibrate_max_scaling &&
         e.maxCoeff() * cutoff > opt.equilibrate_max_scaling * e.minCoeff() &&
         cutoff >= 4 * opt.equilibrate_min_scaling &&
         4 * peak >= q.lpNorm<Eigen::Infinity>()) {
@@ -203,7 +210,7 @@ private:
     // If Ruiz contracted the cost without enlarging any columns, use a
     // binary change of units to bring down the RHS. Scale equations down
     // further to limit Schur growth from regularization-only pivots.
-    if (!homogeneous && rhs <= opt.equilibrate_max_scaling && cost <= .5 &&
+    if (canDamp && rhs <= opt.equilibrate_max_scaling && cost <= .5 &&
         d.maxCoeff() <= 1 && q.size() >= 32 &&
         4 * peak >= q.lpNorm<Eigen::Infinity>()) {
       // x = 8 y. Divide all rows by 8, equality rows by another 4

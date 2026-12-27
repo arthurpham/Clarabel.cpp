@@ -352,6 +352,20 @@ bool solveBox(const M &P, const V &q, const M &A, const V &b,
     return false;
   const auto &t = projection.transpose;
   const auto &c = projection.offset;
+  // Every remaining row must be an interval bound or a satisfied
+  // constant. Even a small contradiction on a fixed coordinate needs
+  // the full solver's infeasibility check.
+  for (int i = 0; i < b.size(); ++i) {
+    if (!inequality[i]) {
+      if (!drop[i])
+        return false;
+      continue;
+    }
+    M::InnerIterator a(rows, i);
+    if (!a ? b[i] < 0
+           : !t.innerVector(a.row()).nonZeros() && a.value() * c[a.row()] > b[i])
+      return false;
+  }
   struct Bound {
     double value, scale = 0;
     int row = -1;
@@ -376,8 +390,6 @@ bool solveBox(const M &P, const V &q, const M &A, const V &b,
       const int i = a.row();
       if (drop[i])
         continue;
-      if (!inequality[i])
-        return false;
       const double scale = a.value() * w.value();
       if (!std::isnormal(scale))
         return false;
@@ -452,8 +464,7 @@ bool solveBox(const M &P, const V &q, const M &A, const V &b,
                                  std::abs(atz[j])}))
       return false;
   for (int i = 0; i < b.size(); ++i) {
-    if ((inequality[i] ? -s[i] : std::abs(s[i])) >
-        opt.tol_feas + 16 * std::numeric_limits<double>::epsilon() * std::abs(b[i]))
+    if ((inequality[i] ? -s[i] : std::abs(s[i])) > opt.tol_feas)
       return false;
     s[i] = inequality[i] ? std::max(0., s[i]) : 0;
   }
@@ -958,17 +969,20 @@ template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
   M reducedRows = A.transpose(), hessian;
   V linear, shifted;
   bool box = false;
-  // Keep the loose-bound pass for full boxes. With fewer bounds,
-  // short affine equations may eliminate a substantial fraction of
-  // the columns. Count them using the existing transpose.
-  if (!linked && n >= 64 && (upper + lower) / 2 < n &&
-      equalities - candidates >= minimum) {
+  // Keep the loose-bound pass on boxes. For general inequalities, a
+  // substantial number of short equations can make the affine projection
+  // worthwhile even with many positive and negative bounds.
+  if (!linked && n >= 64 && equalities - candidates >= minimum) {
     int shortRows = 0;
-    for (int i = 0; i < m; ++i)
-      if (!inequality[i] && b[i] != 0 &&
-          reducedRows.innerVector(i).nonZeros() <= 2)
+    bool general = false;
+    for (int i = 0; i < m; ++i) {
+      const auto count = reducedRows.innerVector(i).nonZeros();
+      if (inequality[i])
+        general |= count > 1;
+      else if (b[i] != 0 && count <= 2)
         ++shortRows;
-    linked = shortRows >= minimum;
+    }
+    linked = general && shortRows >= minimum;
   }
   if (linked) {
     const bool built =

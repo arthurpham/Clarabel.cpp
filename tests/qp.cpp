@@ -170,6 +170,25 @@ void projectedIntervals() {
   }
 }
 
+// A contradiction of 0.25 at 1e14 is smaller than the relative
+// rounding allowance on a single row. It still rules out every point.
+void contradictoryFixedRows() {
+  M P(2, 2), A(3, 2);
+  P.insert(1, 1) = 1;
+  A.insert(0, 0) = 1;
+  A.insert(1, 0) = 1;
+  A.insert(2, 1) = 1;
+  V b(3);
+  b << 1e14, 1e14 - .25, 1000;
+  for (int eq : {1, 2}) {
+    DefaultSolver<> solver(P, V::Zero(2), A, b,
+                           {ZeroConeT<>(eq), NonnegativeConeT<>(3 - eq)});
+    solver.solve();
+    check(solver.info().status == Status::PrimalInfeasible,
+          "contradiction on a projected fixed variable");
+  }
+}
+
 void certificates() {
   M P(1, 1), A(2, 1);
   A.insert(0, 0) = 1;
@@ -988,6 +1007,7 @@ int main() {
   scalingSweep();
   small();
   projectedIntervals();
+  contradictoryFixedRows();
   largeBoundUnits();
   certificates();
   synthetic();

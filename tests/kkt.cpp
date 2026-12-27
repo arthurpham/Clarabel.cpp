@@ -67,12 +67,41 @@ void checkWideRowScaling() {
   b << 1e6, 1e-8, 1, 1e5;
   const V rhs = b;
   DefaultSettings<> settings;
-  Scaling sc(P, q, A, b, settings, {false, false, false, true});
-  if (std::abs(sc.e[0] - 1e-3) > 1e-14 || sc.e[1] > 2501 ||
+  Scaling sc(P, q, A, b, settings, {false, true, false, true});
+  if (std::abs(sc.e[0] - 1e-3) > 1e-14 || std::abs(sc.e[1] - 1e4) > 1e-10 ||
       sc.e[2] != .25 || sc.e[3] != 1 ||
       !b.isApprox(rhs.cwiseProduct(sc.e), 1e-14) ||
       !(A * sc.d.cwiseInverse()).head(3).isApprox(b.head(3), 1e-14))
     throw std::runtime_error("wide row scaling changed an equality");
+}
+
+// A row that hit the Ruiz limit must not be damped further. A large
+// bound elsewhere can mask violations of this equation in relative norms.
+void checkWeakEquations() {
+  constexpr int n = 32;
+  for (bool wide : {false, true}) {
+    M P(n, n), A(n + 3, n);
+    P.setIdentity();
+    A.insert(0, 0) = 1e-13;
+    A.insert(0, 1) = -1e-13;
+    A.insert(1, 2) = wide ? 1e6 : 1;
+    A.insert(1, 3) = wide ? -1e6 : -1;
+    for (int j = 0; j < n; ++j)
+      A.insert(j + 2, j) = -1;
+    A.insert(n + 2, 0) = 1;
+    A.insert(n + 2, 1) = 1;
+    V q = V::Zero(n), b = V::Zero(n + 3);
+    q[0] = 2;
+    q[1] = -2;
+    b[1] = wide ? 1e5 : 1;
+    b[n + 2] = wide ? 1e7 : 1000;
+    std::vector<bool> inequalities(b.size(), true);
+    inequalities[0] = inequalities[1] = false;
+    DefaultSettings<> settings;
+    Scaling sc(P, q, A, b, settings, inequalities);
+    if (std::abs(sc.e[0] - settings.equilibrate_max_scaling) > 1e-10)
+      throw std::runtime_error("weakened an equation at the Ruiz limit");
+  }
 }
 
 // The nearly singular block forces a retry because the initial shift
@@ -307,6 +336,7 @@ int main() {
   checkEquilibrationBounds();
   checkMixedScaling();
   checkWideRowScaling();
+  checkWeakEquations();
   checkRetryScale();
   checkRefinementScale();
   checkFactorColumns();
