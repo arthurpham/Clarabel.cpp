@@ -164,9 +164,13 @@ bool Barrier::interior(const Cone &c, const Eigen::Vector3d &p,
   } else {
     // At extreme scales both sides of the squared test can round to
     // infinity or zero. Avoid forming an overflowing dual head as well.
+    if (r == 0)
+      return true;
+    if (std::isfinite(x) && std::isfinite(y))
+      return a * logRatio(x, r) + b * logRatio(y, r) > 0;
     const double lx = dual ? logRatio(p[0], a) : std::log(p[0]);
     const double ly = dual ? logRatio(p[1], b) : std::log(p[1]);
-    return r == 0 || a * lx + b * ly > std::log(r);
+    return a * lx + b * ly > std::log(r);
   }
   return powerProduct(c, x, y) > p[2] * p[2];
 }
@@ -179,11 +183,16 @@ bool Barrier::power_interior(const Cone &c, Eigen::Ref<const V> p,
   const double product = genPowerProduct(c, p, dual);
   if (product >= std::numeric_limits<double>::min() && std::isfinite(product))
     return product > tail.squaredNorm();
-  double logp = 0;
-  for (int i = 0; i < k; ++i)
-    logp += c.alpha[i] * (dual ? logRatio(p[i], c.alpha[i]) : std::log(p[i]));
   const double radius = tail.stableNorm();
-  return radius == 0 || logp > std::log(radius);
+  if (radius == 0)
+    return true;
+  double margin = 0;
+  for (int i = 0; i < k; ++i) {
+    const double w = c.alpha[i], head = dual ? p[i] / w : p[i];
+    margin += w * (std::isfinite(head) ? logRatio(head, radius)
+                                       : logRatio(p[i], w) - std::log(radius));
+  }
+  return margin > 0;
 }
 // Generalized power barrier Hessian H = mu*(D + pp' - qq' - rr').
 // Pack sqrt(mu)*q and sqrt(mu)*r together, since q has only head entries

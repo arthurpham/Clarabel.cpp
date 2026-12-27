@@ -1,25 +1,14 @@
 #include "qp_ray.hpp"
+#include "compensated.hpp"
 #include <Eigen/LU>
 
 namespace clarabel::detail {
 namespace {
-// Accumulate both the product error and the error of adding each term.
-// In particular, MSVC long double has the same precision as double.
-struct Dot {
-  double sum = 0., error = 0.;
-  void add(double a, double x) {
-    const double p = a * x, next = sum + p, v = next - sum;
-    error += (sum - (next - v)) + (p - v) + std::fma(a, x, -p);
-    sum = next;
-  }
-  double value() const { return sum + error; }
-};
-
 // Each column of a represents one equation, optionally with a slack.
 bool accurate(const M &a, const V &ray, const V *slack, double tol) {
   V residual(a.cols());
   for (int j = 0; j < a.cols(); ++j) {
-    Dot dot;
+    CompensatedDot dot;
     if (slack)
       dot.sum = (*slack)[j];
     for (M::InnerIterator it(a, j); it; ++it)
@@ -35,7 +24,7 @@ bool accurate(const M &a, const V &ray, const V *slack, double tol) {
 bool validQpRay(const M &P, const V &q, const M &A, const V &b, bool primal,
                 const V &ray, const V &slack, double tol) {
   const V &linear = primal ? b : q;
-  Dot dot{1.};
+  CompensatedDot dot{1.};
   for (int i = 0; i < ray.size(); ++i)
     dot.add(linear[i], ray[i]);
   if (!(std::abs(1. + linear.dot(ray)) <= tol && std::abs(dot.value()) <= tol))
@@ -119,7 +108,7 @@ bool polishQpRay(const M &P, const V &q, const M &A, const V &b,
       auto correction = [&]() -> V {
         V residuals(d.rows());
         for (int i = 0; i < d.rows(); ++i) {
-          Dot dot{-rhs[i]};
+          CompensatedDot dot{-rhs[i]};
           for (int j = 0; j < ray.size(); ++j)
             dot.add(d(i, j), col[j] * ray[j]);
           residuals[i] = dot.value();
@@ -129,7 +118,7 @@ bool polishQpRay(const M &P, const V &q, const M &A, const V &b,
       bool added = false;
       for (int step = 0; step < 4; ++step) {
         ray -= correction();
-        Dot normal;
+        CompensatedDot normal;
         for (int j = 0; j < ray.size(); ++j)
           normal.add(linear[j], ray[j]);
         const double scale = -normal.value();
@@ -181,7 +170,7 @@ bool polishQpRay(const M &P, const V &q, const M &A, const V &b,
         for (int i = 0; i < n + m && consistent; ++i) {
           if (primal && i >= n && !inequality[i - n])
             continue;
-          Dot dot;
+          CompensatedDot dot;
           for (int j = 0; j < ray.size(); ++j) {
             dot.add(rows(i, j), ray[j]);
             dot.add(-rows(i, j), update[j]);

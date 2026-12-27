@@ -1,6 +1,7 @@
 // Nesterov-Todd scaling and Jordan products adapted from Clarabel.rs.
 // Copyright 2022 University of Oxford Control Group, Apache-2.0.
 #include "conic.hpp"
+#include "compensated.hpp"
 #include "psd.hpp"
 #include <algorithm>
 #include <cmath>
@@ -14,6 +15,14 @@ double lorentz(Eigen::Ref<const V> x) {
   if (!(x[0] > r))
     throw Failure{};
   return (x[0] - r) * (x[0] + r);
+}
+
+double lorentzProduct(Eigen::Ref<const V> x, Eigen::Ref<const V> y) {
+  CompensatedDot dot;
+  dot.add(x[0], y[0]);
+  for (int i = 1; i < x.size(); ++i)
+    dot.add(-x[i], y[i]);
+  return dot.value();
 }
 } // namespace
 bool ConeSystem::Block::symmetric() const {
@@ -191,8 +200,15 @@ double ConeSystem::Block::limit(Eigen::Ref<const V> p, Eigen::Ref<const V> dp,
                              backtrack);
       return std::min(step, std::ldexp(t, ep - ed));
     }
-    const double a = head2 - tail2;
-    const double b = p[0] * dp[0] - p.tail(n - 1).dot(dp.tail(n - 1));
+    double a = head2 - tail2;
+    double b = p[0] * dp[0] - p.tail(n - 1).dot(dp.tail(n - 1));
+    // A direction nearly tangent to the cone can lose an entire tail
+    // component in the sum of squares. Recover the low parts only when
+    // the direction's Lorentz determinant is susceptible to cancellation.
+    if (std::abs(a) < 1e-12 * (head2 + tail2)) {
+      a = lorentzProduct(dp, dp);
+      b = lorentzProduct(p, dp);
+    }
     const double c = lorentz(p);
     const double disc = std::sqrt(std::max(0., b * b - a * c));
     // First positive root of a*t^2 + 2*b*t + c. When b > 0 the

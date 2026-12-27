@@ -308,6 +308,18 @@ void socLimits() {
         std::cerr << "SOC outward step missed the boundary\n";
         ++failures;
       }
+      // A second tail contributes 16 to a squared norm of order 2^60.
+      // Even if that sum rounds to the head squared, the ray exits.
+      p[1] = -p[1];
+      d[0] = d[1] = std::ldexp(1., 30);
+      d[2] = 4.;
+      const double c = (1. - p[1]) * (1. + p[1]);
+      const double exit = (4. + std::sqrt(16. + 16. * c)) / 16.;
+      if (!(std::abs(block.limit(p, d, dual, 1., .8) - exit) < 1e-15)) {
+        std::cerr << "SOC transverse component lost in squared norm\n";
+        ++failures;
+      }
+      d[2] = 0.;
       // With only one nonzero tail entry the boundary is given by
       // two linear inequalities. The cap applies in original units.
       for (int e : {-600, 0, 600}) {
@@ -420,6 +432,13 @@ void refinedLimits() {
 // on both sides of the boundary, including when the bounds coincide.
 void powerInterior() {
   detail::Barrier barrier;
+  for (double scale : {1e-180, 1e155, 1e180}) {
+    if (barrier.interior(PowerConeT<>(.1), Eigen::Vector3d::Constant(scale),
+                         false)) {
+      std::cerr << "Power boundary classified as interior\n";
+      ++failures;
+    }
+  }
   GenPowerConeT<> general({.5, .5}, 2);
   for (bool dual : {false, true})
     for (double scale : {1e-180, 1e180})
