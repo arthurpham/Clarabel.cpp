@@ -566,6 +566,13 @@ DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
         if (sc.balanced || fixedTau)
           for (int i = 0; i < m; ++i) {
             const double error = ax[i] - b[i];
+            // With tau fixed there is no certificate direction. Demand
+            // equality accuracy close to roundoff before accepting this
+            // shortcut, even for an inconsistency smaller than tol_feas.
+            if (fixedTau && !inequality[i] &&
+                std::abs(error) > 64 * std::numeric_limits<double>::epsilon() *
+                                      std::max(1., std::abs(b[i])))
+              return false;
             if ((inequality[i] ? error - s[i] : std::abs(error)) >
                 tol + 16 * std::numeric_limits<double>::epsilon() * std::abs(b[i]))
               return false;
