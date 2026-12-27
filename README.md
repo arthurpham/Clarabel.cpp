@@ -257,15 +257,18 @@ GitHub Actions builds the native and reference suites on Linux, Windows
 (MSVC and ClangCL) and macOS. Use `-T ClangCL` to select ClangCL with
 the Visual Studio generator. ClangCL is recommended for performance on
 Windows, especially for Win32. Linux and Windows run the
-[Maros–Mészáros regression cases](benchmarks/README.md). Linux x64 also
-checks 20 independent objective bounds and the original QBEACONF and BOYD2
+[Maros–Mészáros regression cases](benchmarks/README.md). All platforms check
+individual primal and stationarity equations and independent objective
+bounds on 40 QPs. Linux x64 also checks the original QBEACONF and BOYD2
 inputs against converged reference solutions. For BOYD2, the reference
 normalizes the equality rows to avoid hitting its iteration limit.
 The same jobs run 318 additional conic problems, including large
 second-order and generalized power cones, and report timings by cone family.
 The regression workflow also checks 2,970 singular QPs with known optima
 and 2,011 nearly dependent equality systems. It independently checks both
-solvers against the original data. For the nearly dependent systems, it
+solvers against the original data. For problems with inequalities it
+checks each scaled row violation and stationarity error at 1e-8.
+For the nearly dependent systems, it
 also checks the variables fixed by the perturbed equations at 1e-8.
 Run `python benchmarks/singular.py build/reference_driver` to repeat it.
 The reference builds also run [23,280 equality stress cases](benchmarks/README.md#equality-stress-tests)

@@ -127,6 +127,14 @@ def check(data, solved, rp, rd, x, z, s):
               norm(px + q + a.T @ z) / max(1., norm(q) + norm(x) + norm(z)),
               norm(s[:e]), -np.min(s[e:], initial=0.), -np.min(z[e:], initial=0.)]
     worst = np.max(errors)
+    if e < len(b):
+        violation = a @ x - b
+        violation[e:] = np.maximum(0., violation[e:])
+        rows = np.maximum(1., abs(a) @ abs(x) + abs(b))
+        cols = np.maximum(1., abs(p) @ abs(x) + abs(q) + abs(a.T) @ abs(z))
+        local = max(norm(violation / rows), norm((px + q + a.T @ z) / cols))
+        if not local <= 1e-8:
+            return False, float(local)
     return bool(worst <= 1e-6), float(worst)
 
 
