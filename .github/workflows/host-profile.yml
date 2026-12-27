@@ -25,20 +25,28 @@ jobs:
           run-id: 52078123523
           name: solvers
           path: bin
-      - name: Build test variants for MSVC Win32
-        shell: cmd
+      - name: Build the Release library for 32-bit Windows
+        shell: bash
         run: |
           python -m pip install cmeel-eigen==3.4.1
+          prefix=$(python -c 'import sysconfig, pathlib; print((pathlib.Path(sysconfig.get_path("purelib")) / "cmeel.prefix").as_posix())')
+          cmake -S . -B build -A Win32 -DCMAKE_PREFIX_PATH="$prefix" -DCLARABEL_EXPECTED_BITS=32 -DCLARABEL_REFERENCE_TESTS=ON
+          cmake --build build --config Release --parallel 3 --target benchmark_driver reference_driver qp_tests
+          build/Release/qp_tests.exe
+          mv -f bin/benchmark_driver.exe bin/baseline.exe
+          cp build/Release/{benchmark_driver,reference_driver}.exe bin/
+          cp benchmarks/{paired20,scale_check}.py bin/
+      - name: Build a separate profiling executable
+        shell: cmd
+        run: |
+          python -m pip install clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
+          python benchmarks\phase_probe.py
+          if errorlevel 1 exit /b 1
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars32.bat"
           set CL=/nologo /std:c++17 /EHsc /O2 /Ob3 /DNDEBUG /MD /bigobj /Iinclude /I"%pythonLocation%\Lib\site-packages\cmeel.prefix\include\eigen3"
-          copy /y bin\benchmark_driver.exe bin\baseline.exe
-          copy /y experiments\group.hpp src\kkt.hpp
-          cl /Fe:bin\test.exe benchmarks\driver.cpp src\solver.cpp src\presolve.cpp bin\clarabel.lib
+          cl /Fe:bin\test.exe benchmarks\driver.cpp src\solver.cpp src\presolve.cpp build\Release\clarabel.lib
           if errorlevel 1 exit /b 1
-          copy /y experiments\vec.hpp src\kkt.hpp
-          cl /Fe:bin\vec.exe benchmarks\driver.cpp src\solver.cpp src\presolve.cpp bin\clarabel.lib
-          if errorlevel 1 exit /b 1
-          copy /y benchmarks\paired20.py bin\
+          copy /y benchmarks\phase_probe.py bin\
       - uses: actions/upload-artifact@v4
         with:
           name: solvers
@@ -50,8 +58,28 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        sample: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
-    timeout-minutes: 15
+        include:
+          - {size: standard, sample: 1}
+          - {size: large, sample: 1}
+          - {size: standard, sample: 2}
+          - {size: large, sample: 2}
+          - {size: standard, sample: 3}
+          - {size: large, sample: 3}
+          - {size: standard, sample: 4}
+          - {size: large, sample: 4}
+          - {size: standard, sample: 5}
+          - {size: large, sample: 5}
+          - {size: standard, sample: 6}
+          - {size: large, sample: 6}
+          - {size: standard, sample: 7}
+          - {size: large, sample: 7}
+          - {size: standard, sample: 8}
+          - {size: large, sample: 8}
+          - {size: standard, sample: 9}
+          - {size: standard, sample: 10}
+          - {size: standard, sample: 11}
+          - {size: standard, sample: 12}
+    timeout-minutes: 55
     steps:
       - name: Identify CPU before installing or running
         run: |
@@ -69,6 +97,38 @@ jobs:
       - name: Install comparison tools
         if: env.TARGET == 'true'
         run: python -m pip install clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
-      - name: Compare against PR 22 and native Rust i686
-        if: env.TARGET == 'true'
-        run: python paired20.py test vec
+      - name: Native Win32 paired benchmarks
+        if: env.TARGET == 'true' && matrix.size == 'standard'
+        run: |
+          python native32.py official.exe benchmark_driver.exe reference_driver.exe data timings.csv --compiler MSVC
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Get-Content timings.csv
+      - name: Interleave PR 22, this revision and Rust
+        if: always() && env.TARGET == 'true' && matrix.size == 'standard'
+        run: python paired20.py benchmark_driver
+      - name: Profile both scalar and paired KKT solves
+        if: always() && env.TARGET == 'true' && matrix.size == 'standard'
+        run: python phase_probe.py ./test.exe data
+      - name: Compare native Win32 cones
+        if: always() && env.TARGET == 'true' && matrix.size == 'standard'
+        run: python fullcone.py
+      - name: Check independent QP bounds
+        if: always() && env.TARGET == 'true' && matrix.size == 'standard'
+        run: |
+          python optimality.py benchmark_driver.exe data --output bounds.csv
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Get-Content bounds.csv
+          python singular.py reference_driver.exe --output singular.csv
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python scale_check.py reference_driver.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python scaling.py benchmark_driver.exe data
+      - name: Compare all QPs
+        if: always() && env.TARGET == 'true'
+        run: python fullqp.py ${{ matrix.size }}
+      - uses: actions/upload-artifact@v4
+        if: always() && env.TARGET == 'true'
+        with:
+          name: timings-${{ matrix.size }}-${{ matrix.sample }}
+          path: '*.csv'
+          retention-days: 30

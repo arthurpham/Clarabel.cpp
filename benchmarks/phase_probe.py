@@ -73,7 +73,7 @@ struct Scope {
 
 def report(exe,data):
     print("PROW problem,microseconds,iters,"+",".join(labels)+","+",".join("n_"+k for k in labels))
-    for name in ['QSCSD6', 'QSCSD8', 'QSCFXM2', 'QAFIRO', 'QSCORPIO', 'QPCBOEI1', 'DTOC3', 'QSCSD1', 'QPILOTNO', 'QGFRDXPN', 'QGROW15']:
+    for name in ['QSCSD6', 'QSCSD8', 'QSCFXM2', 'QAFIRO', 'QSCORPIO', 'QPCBOEI1', 'DTOC3', 'QSCSD1', 'QPILOTNO', 'QGFRDXPN', 'QGROW15', 'Q25FV47', 'CONT-050', 'AUG3DCQP']:
         problem = maros.load(Path(data)/(name+'.mat'))
         args = maros.encode(*problem)+'120\n'*9
         run = subprocess.run([exe,'--stream'],input=args,capture_output=True,text=True,check=True)
