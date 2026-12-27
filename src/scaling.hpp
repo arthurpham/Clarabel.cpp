@@ -9,6 +9,7 @@ struct Scaling {
   V d, e;
   double cost = 1;
   bool balanced = false;
+  bool positiveStandard = false;
   Scaling(M &P, V &q, M &A, V &b, const DefaultSettings<> &opt,
           const std::vector<bool> &inequality = {},
           bool rowOnly = false)
@@ -134,14 +135,18 @@ private:
           rhs * equations >= n || !(q.minCoeff() > 0) ||
           std::count(inequality.begin(), inequality.end(), true) != n)
         return;
-      std::vector<bool> used(b.size());
+      constexpr unsigned char positive = 1, negative = 2;
+      std::vector<unsigned char> signs(b.size());
       for (int j = 0; j < n; ++j) {
         bool bound = false;
         for (M::InnerIterator a(A, j); a; ++a)
           if (inequality[a.row()]) {
-            if (bound || used[a.row()] || a.value() >= 0 || b[a.row()] != 0)
+            if (bound || signs[a.row()] || a.value() >= 0 || b[a.row()] != 0)
               return;
-            bound = used[a.row()] = true;
+            bound = true;
+            signs[a.row()] = negative;
+          } else if (a.value() != 0) {
+            signs[a.row()] |= a.value() > 0 ? positive : negative;
           }
         if (!bound)
           return;
@@ -150,6 +155,14 @@ private:
       if (std::isnormal(t) && t >= opt.equilibrate_min_scaling / d.minCoeff() &&
           t >= e.maxCoeff() / opt.equilibrate_max_scaling &&
           t >= cost / opt.equilibrate_max_scaling) {
+        // A strictly positive solution requires each equation to
+        // support the sign of its RHS, and both signs for zero RHS.
+        // Otherwise keep the embedding for infeasibility detection.
+        positiveStandard = true;
+        for (int i = 0; i < b.size(); ++i)
+          if (!inequality[i] && ((b[i] >= 0 && !(signs[i] & positive)) ||
+                                 (b[i] <= 0 && !(signs[i] & negative))))
+            positiveStandard = false;
         P *= t;
         b /= t;
         d *= t;

@@ -28,6 +28,28 @@ void checkEquilibrationBounds() {
     throw std::runtime_error("incorrect equilibration limits or zero row");
 }
 
+// A contradictory sign rules out a nonnegative solution even for
+// tiny right-hand sides. Keep the certificate direction in this case.
+void checkStandardFormSigns() {
+  constexpr int n = 64;
+  for (double rhs : {1., 0., -3e-9}) {
+    M P(n, n), A(n + 2, n);
+    P.setIdentity();
+    V q = V::Constant(n, 10.), b = V::Zero(n + 2);
+    b[0] = rhs;
+    b[1] = -1;
+    std::vector<bool> inequality(n + 2, true);
+    inequality[0] = inequality[1] = false;
+    for (int j = 0; j < n; ++j) {
+      A.insert(j % 2, j) = j % 2 ? -1. : 1.;
+      A.insert(j + 2, j) = -1.;
+    }
+    Scaling sc(P, q, A, b, {}, inequality);
+    if (sc.positiveStandard != (rhs > 0))
+      throw std::runtime_error("incorrect standard-form sign check");
+  }
+}
+
 // A mixed problem with a large nonzero equality RHS. The rows no
 // longer share one scale, so check the full transformation explicitly.
 void checkMixedScaling() {
@@ -164,11 +186,18 @@ void checkDiagonalColumns() {
 
 // Duplicate constraint rows, explicit zeros and nontrivial AMD ordering.
 // Reuse the symbolic pattern for distinct diagonal scalings.
-void checkPermutedRows() {
-  constexpr int n = 11, m = 2 * n;
+void checkPermutedRows(int width) {
+  constexpr int n = 13, m = 2 * n;
   M P(n, n), A(m, n);
   P.setIdentity();
   for (int i = m - 1; i >= 0; --i) {
+    if (i == 0) {
+      // Exercise either side of the direct permutation degree limit.
+      // The diagonal adds one entry to this dual column.
+      for (int j = 0; j < width; ++j)
+        A.insert(i, j) = j % 3 ? -.25 : .5;
+      continue;
+    }
     A.insert(i, i % n) = (i % n) % 5 ? 2. : 0.;
     A.insert(i, (i + 5) % n) = .5;
   }
@@ -177,7 +206,7 @@ void checkPermutedRows() {
   settings.static_regularization_constant = 1e-3;
   DefaultInfo<> info;
   KKT kkt(P, A, settings, info);
-  if (info.linsolver.nnzA != n + m + 2 * m)
+  if (info.linsolver.nnzA != size_t(n + m + 2 * (m - 1) + width))
     throw std::runtime_error("KKT lost a structural zero");
   const V x = V::LinSpaced(n, -1., 1.), z = V::LinSpaced(m, 2., -3.);
   V expected(n + m), rhs(n + m), second(n + m), u, v;
@@ -335,6 +364,7 @@ void checkPair(int n, unsigned refinements, bool expanded) {
 int main() {
   checkEquilibrationBounds();
   checkMixedScaling();
+  checkStandardFormSigns();
   checkWideRowScaling();
   checkWeakEquations();
   checkRetryScale();
@@ -342,7 +372,8 @@ int main() {
   checkFactorColumns();
   checkDenseTriples();
   checkDiagonalColumns();
-  checkPermutedRows();
+  for (int width : {2, 11, 12})
+    checkPermutedRows(width);
   // Check each lane, misaligned starts, scalar tails and empty input.
   const double largest = std::numeric_limits<double>::max();
   const double inf = std::numeric_limits<double>::infinity();

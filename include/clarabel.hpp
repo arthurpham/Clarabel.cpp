@@ -119,7 +119,9 @@ template <class T = double> class DefaultSolver {
   bool solve_reduced_soc(double alreadyElapsed);
   bool run_reduced(DefaultSolver &sub, double elapsed);
   bool accept_reduced(const DefaultInfo<T> &info, const V &px, const V &ax);
-  bool solve_ipm(bool restart, double alreadyElapsed, const DefaultSettings<> &);
+  enum class Retry { Done, Embedding, Recovery };
+  Retry solve_ipm(bool restart, double alreadyElapsed,
+                  const DefaultSettings<> &);
   bool dropped_zeros = false;
   std::function<bool(const DefaultInfo<T> &)> termination_callback;
   // Only print_to_buffer() exposes an internal buffer. A supplied stream
