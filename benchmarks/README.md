@@ -223,6 +223,13 @@ the script records five cycles (30 observations per solver per QP) in
 indicates whether the two C++ versions returned exactly the same status,
 cost, residuals and iteration count across all recorded trials.
 
+On pull requests the Win32 job also measures QPILOTNO, QPCBOEI1,
+Q25FV47, QSCORPIO, QGFRDXPN and QGROW15. These cases exercise a mix
+of long and short sparse columns. The job discards one warmup cycle
+and records two full cycles (12 solves per implementation) in
+`sparse-qp32.csv`. The same accuracy checks apply. The runner model
+is recorded in the job log and can vary across runs.
+
 To repeat on just the two QPs with especially short factor columns,
 build the Rust adapter as below and run the following from the source root.
 

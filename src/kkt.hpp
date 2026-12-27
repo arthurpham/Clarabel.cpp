@@ -79,6 +79,9 @@ class KKT {
   std::vector<int> diag, blockIndex;
   std::vector<size_t> reachPtr, colPtr, next;
   std::vector<int> reach, row;
+#ifdef EIGEN_VECTORIZE_SSE2
+  std::vector<int> triples;
+#endif
   std::vector<double> value;
   V D, work, x, residual, trial;
   // Number of independent dual rows before the dense primal columns.
@@ -314,6 +317,59 @@ class KKT {
       }
     }
   }
+
+  template <int Width> void forwardSubstitute(double *data) const {
+    const auto *l = value.data();
+    const auto *r = row.data();
+    const auto *col = colPtr.data();
+    // Process ungrouped columns normally. For each triple, solve
+    // the leading 3x3 block first, then visit the common rows once.
+    // Apply the three subtractions in their original column order.
+    int j = 0;
+    for (size_t k = 0;; ++k) {
+      const int stop = k < triples.size() ? triples[k] : N;
+      for (; j < stop; ++j) {
+        if constexpr (Width == 1) {
+          const double v = data[j];
+          const size_t end = col[j + 1];
+          for (size_t p = col[j]; p < end; ++p)
+            data[r[p]] -= l[p] * v;
+        } else {
+          const auto v = _mm_loadu_pd(data + size_t(2) * j);
+          const size_t end = col[j + 1];
+          for (size_t p = col[j]; p < end; ++p) {
+            double *out = data + size_t(2) * r[p];
+            _mm_storeu_pd(out, _mm_sub_pd(_mm_loadu_pd(out),
+                                          _mm_mul_pd(v, _mm_set1_pd(l[p]))));
+          }
+        }
+      }
+      if (j == N)
+        break;
+      double *u = data + size_t(Width) * j, *v = u + Width, *w = v + Width;
+      const double *a = l + col[j], *b = l + col[j + 1], *c = l + col[j + 2];
+      for (int lane = 0; lane < Width; ++lane) {
+        v[lane] -= a[0] * u[lane];
+        w[lane] = w[lane] - a[1] * u[lane] - b[0] * v[lane];
+      }
+      const auto len = col[j + 1] - col[j] - 2;
+      const auto *indices = r + col[j] + 2;
+      if constexpr (Width == 1) {
+        updateTriple(data, indices, len, a + 2, *u, b + 1, *v, c, *w);
+      } else {
+        const auto x0 = _mm_loadu_pd(u), x1 = _mm_loadu_pd(v),
+                   x2 = _mm_loadu_pd(w);
+        for (size_t p = 0; p < len; ++p) {
+          double *out = data + size_t(2) * indices[p];
+          auto x = _mm_sub_pd(_mm_loadu_pd(out),
+                              _mm_mul_pd(_mm_set1_pd(a[p + 2]), x0));
+          x = _mm_sub_pd(x, _mm_mul_pd(_mm_set1_pd(b[p + 1]), x1));
+          _mm_storeu_pd(out, _mm_sub_pd(x, _mm_mul_pd(_mm_set1_pd(c[p]), x2)));
+        }
+      }
+      j += 3;
+    }
+  }
 #endif
   // Interleave the constant and affine RHS. The two independent
   // substitutions then take one pass through the sparse columns.
@@ -321,6 +377,7 @@ class KKT {
 #ifdef EIGEN_VECTORIZE_SSE2
     if (primalStart)
       return denseSubstitute<Width>(data);
+    forwardSubstitute<Width>(data);
 #endif
     const auto *pivot = D.data();
     const auto *l = value.data();
@@ -328,18 +385,8 @@ class KKT {
     const auto *col = colPtr.data();
 #if defined(EIGEN_VECTORIZE_SSE2) && (defined(_M_IX86) || defined(__i386__))
     // On 32-bit x86 MSVC emits null checks and spills partial sums
-    // inside the Eigen column loops. Access the scalar or interleaved
-    // pair directly, preserving the order of every row update.
+    // inside the Eigen column loops. Accumulate each dot product directly.
     if constexpr (Width == 2) {
-      for (int j = 0; j < N; ++j) {
-        const auto v = _mm_loadu_pd(data + 2 * j);
-        const size_t end = col[j + 1];
-        for (size_t p = col[j]; p < end; ++p) {
-          auto *d = data + 2 * r[p];
-          const auto product = _mm_mul_pd(_mm_set1_pd(l[p]), v);
-          _mm_storeu_pd(d, _mm_sub_pd(_mm_loadu_pd(d), product));
-        }
-      }
       for (int j = N - 1; j >= 0; --j) {
         auto v = _mm_div_pd(_mm_loadu_pd(data + 2 * j), _mm_set1_pd(pivot[j]));
         const size_t end = col[j + 1];
@@ -349,12 +396,6 @@ class KKT {
         _mm_storeu_pd(data + 2 * j, v);
       }
     } else {
-      for (int j = 0; j < N; ++j) {
-        const auto v = data[j];
-        const size_t end = col[j + 1];
-        for (size_t p = col[j]; p < end; ++p)
-          data[r[p]] -= l[p] * v;
-      }
       for (int j = N - 1; j >= 0; --j) {
         auto v = data[j] / pivot[j];
         const size_t end = col[j + 1];
@@ -365,11 +406,13 @@ class KKT {
     }
 #else
     Panel<Width> y(data, Width, N);
+#ifndef EIGEN_VECTORIZE_SSE2
     for (int j = 0; j < N; ++j) {
       const auto v = y.col(j).eval();
       for (size_t p = col[j]; p < col[j + 1]; ++p)
         y.col(r[p]) -= l[p] * v;
     }
+#endif
     // Divide by the diagonal on entry to the backward sweep. Each
     // unscaled entry is read once and only the final result is stored.
     for (int j = N - 1; j >= 0; --j) {
@@ -617,6 +660,30 @@ public:
         row[next[reach[p]]++] = k;
     if (primalStart)
       schur.resize(n, n);
+#ifdef EIGEN_VECTORIZE_SSE2
+    if (!primalStart && hasLongColumns) {
+      // The first row in a column of L is its elimination-tree parent.
+      // All later rows in that column also occur in the parent. Thus,
+      // for three consecutive ancestors, matching lengths prove that
+      // the row lists after the 3x3 triangular block are identical.
+      size_t covered = 0;
+      // Keep short columns on the simple loop. At length 16 the
+      // common tail contains at least 14 entries per column.
+      for (int j = 0; j < N - 2; ++j) {
+        const size_t p = colPtr[j], length = colPtr[j + 1] - p;
+        if (length >= 16 && row[p] == j + 1 && row[p + 1] == j + 2 &&
+            colPtr[j + 2] - colPtr[j + 1] == length - 1 &&
+            colPtr[j + 3] - colPtr[j + 2] == length - 2) {
+          triples.push_back(j);
+          covered += 3 * length - 3;
+          j += 2;
+        }
+      }
+      // Keep the simple traversal if few entries would share updates.
+      if (covered < value.size() / 4)
+        triples.clear();
+    }
+#endif
   }
 
   void factor(const V &h, const std::vector<Eigen::MatrixXd> &blocks = {},

@@ -97,6 +97,13 @@ jobs:
           python benchmarks/compare_qp32.py baseline/build/Release/benchmark_driver.exe \
             build/Release/benchmark_driver.exe "build-rust/$target/release/clarabel-reference32.exe" \
             maros-data/data
+      - name: Compare longer sparse QPs on 32-bit MSVC
+        if: matrix.toolchain == 'Win32-MSVC' && github.event_name == 'pull_request'
+        run: |
+          python benchmarks/compare_qp32.py baseline/build/Release/benchmark_driver.exe \
+            build/Release/benchmark_driver.exe build-rust/i686-pc-windows-msvc/release/clarabel-reference32.exe \
+            maros-data/data --cases QPILOTNO QPCBOEI1 Q25FV47 QSCORPIO QGFRDXPN QGROW15 \
+            --repeats 12 --output sparse-qp32.csv
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -104,3 +111,4 @@ jobs:
           path: |
             comparison.csv
             qp32.csv
+            sparse-qp32.csv
