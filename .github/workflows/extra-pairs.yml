@@ -19,7 +19,7 @@ jobs:
             toolchain: Win32-ClangCL
           - os: windows-2022
             toolchain: x64-ClangCL
-          - os: macos-26
+          - os: macos-15
             toolchain: ARM64-AppleClang
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20

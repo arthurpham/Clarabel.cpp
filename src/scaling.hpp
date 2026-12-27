@@ -17,33 +17,46 @@ struct Scaling {
     if (!opt.equilibrate_enable || !opt.equilibrate_max_iter)
       return;
     // On recovery keep the primal variables and curvature in their
-    // original units. Also consider row scaling on the initial solve
-    // when both the linear cost and RHS exceed the scaling range.
+    // original units. On mixed QPs also consider row scaling if both
+    // the constraint matrix and the RHS exceed the scaling range.
     const double maxScale = opt.equilibrate_max_scaling;
     const bool extreme = !rowOnly && !inequality.empty() &&
-                         q.lpNorm<Eigen::Infinity>() > maxScale &&
                          b.lpNorm<Eigen::Infinity>() > maxScale &&
+                         std::find(inequality.begin(), inequality.end(), false) !=
+                             inequality.end() &&
                          std::find(inequality.begin(), inequality.end(), true) !=
                              inequality.end();
     if (extreme)
-      e = b.cwiseAbs();
+      e.setZero();
     if (rowOnly || extreme) {
       for (int j = 0; j < A.cols(); ++j)
         for (M::InnerIterator it(A, j); it; ++it)
           e[it.row()] = std::max(e[it.row()], std::abs(it.value()));
+    }
+    if (extreme) {
+      // A large RHS on an equality or a negative upper bound can
+      // force large variables. Scaling such a row by the RHS could
+      // shrink all its coefficients to the certificate tolerance.
+      bool safe = e.maxCoeff() > maxScale, weak = false;
+      for (int i = 0; i < e.size(); ++i) {
+        const double rhs = std::abs(b[i]);
+        if ((!inequality[i] || b[i] < 0) && rhs > maxScale * e[i])
+          safe = false;
+        e[i] = std::max(e[i], rhs);
+        weak |= e[i] > 0 && e[i] < opt.equilibrate_min_scaling;
+      }
       // If rows of [A b] span both ends of the scaling range, Ruiz
       // column scaling can suppress curvature in weak directions. Scale
       // the entire row together and damp the cost by its square root.
-      if (extreme && std::any_of(e.begin(), e.end(), [&](double v) {
-            return v > 0 && v < opt.equilibrate_min_scaling;
-          })) {
-        cost = std::max(opt.equilibrate_min_scaling,
-                        1 / std::sqrt(q.lpNorm<Eigen::Infinity>()));
+      if (safe && weak) {
+        const double norm = std::max(1., q.lpNorm<Eigen::Infinity>());
+        cost = std::max(opt.equilibrate_min_scaling, 1 / std::sqrt(norm));
         q *= cost;
         P *= cost;
         e = e.cwiseMax(1 / maxScale);
         rowOnly = true;
-      }
+      } else
+        e.setOnes();
     }
     if (rowOnly) {
       e = e.cwiseInverse();
@@ -53,8 +66,6 @@ struct Scaling {
           it.valueRef() *= e[it.row()];
       return;
     }
-    if (extreme)
-      e.setOnes();
     // An equality whose largest coefficient exceeds 1/min_scale^2
     // cannot be brought to unit norm even with maximal row AND column
     // downscaling. Normalize large equations together before Ruiz so
