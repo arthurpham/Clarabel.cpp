@@ -90,12 +90,10 @@ class KKT {
     size_t slot = 0;
     void assign(size_t p) { slot = p; }
     size_t position(const size_t *) const { return slot; }
-    void advance(size_t *) const {}
 #else
     static constexpr bool cached = false;
     void assign(size_t) {}
     size_t position(const size_t *offsets) const { return offsets[column]; }
-    void advance(size_t *offsets) const { ++offsets[column]; }
 #endif
   };
   std::vector<Dependency> reach;
@@ -1074,11 +1072,14 @@ private:
           d -= w * u;
           d -= q * e;
           values[end] = l;
-          values[dep[p + 1].position(offsets)] = u;
-          values[dep[p + 2].position(offsets)] = e;
-          dep[p].advance(offsets);
-          dep[p + 1].advance(offsets);
-          dep[p + 2].advance(offsets);
+          if constexpr (Dependency::cached) {
+            values[dep[p + 1].position(offsets)] = u;
+            values[dep[p + 2].position(offsets)] = e;
+          } else {
+            offsets[i] = end + 1;
+            values[offsets[i + 1]++] = u;
+            values[offsets[i + 2]++] = e;
+          }
           p += 2;
           continue;
         }
@@ -1097,7 +1098,8 @@ private:
           y[r[t]] -= values[t] * v;
         d -= v * l;
         values[end] = l;
-        dep[p].advance(offsets);
+        if constexpr (!Dependency::cached)
+          offsets[i] = end + 1;
       }
       // Compare once per pivot. An unordered comparison also fails.
       if (!(std::abs(d) <= std::numeric_limits<double>::max())) {
