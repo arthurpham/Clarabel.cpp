@@ -3,8 +3,8 @@ import sys, csv, subprocess, pathlib, os
 import maros, native32, compare_qp32
 from statistics import median
 from pathlib import Path
-targets = ['QSCSD6', 'QSCSD8', 'QSCFXM2', 'QAFIRO', 'QSCORPIO', 'QPCBOEI1', 'DTOC3']
-controls = ['QSCSD1', 'QGFRDXPN', 'QPILOTNO', 'QGROW15', 'QSCFXM1', 'QSCFXM3', 'QBANDM', 'QSHARE2B', 'QSC205', 'QRECIPE']
+targets = 'QPILOTNO QPCBOEI1 Q25FV47 QSCSD8 QGROW15 QSCFXM2 CONT-050 AUG3DCQP'.split()
+controls = 'QSCORPIO QGFRDXPN QSCSD6 QRECIPE QSC205 QAFIRO'.split()
 def run(exe, names):
     with subprocess.Popen([str(Path("official.exe").resolve())], stdin=subprocess.PIPE, stdout=subprocess.PIPE,text=True) as rust, open(exe+'.csv','w',newline='') as out:
         def emit(row):
@@ -14,7 +14,7 @@ def run(exe, names):
         emit(["problem","samples","original","candidate","rust","base_iters","new_iters","rust_iters","base_ratio","ratio","vs_base","primal","dual","cost_error","identical"])
         for name in names:
             prob=maros.load(Path("data")/(name+".mat"))
-            repeats=48 if name in ['QPCBOEI1','QSCORPIO'] else (36 if len(prob[1])<260 else 12)
+            repeats=36 if name in ['QPCBOEI1','QSCORPIO'] else (36 if len(prob[1])<260 else 12)
             pairs=list(compare_qp32.compare(rust,(Path('baseline.exe'),Path(exe+'.exe')),prob,repeats))
             times=[median(s[5] for s in solver) for solver in zip(*pairs)]
             o,c,r=times
