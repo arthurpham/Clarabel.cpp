@@ -184,6 +184,62 @@ void checkDiagonalColumns() {
     throw std::runtime_error("diagonal-only refinement failed");
 }
 
+// Four consecutive active rows, one fixed zero-curvature variable,
+// a row with only a leaf and two isolated primals.
+void checkEqualityOrdering() {
+  constexpr int rows = 20, m = rows + 1, n = 2 * rows + 1;
+  M P(n, n), A(m, n);
+  for (int j = 1; j < n; ++j)
+    P.insert(j, j) = 1.;
+  for (int j = 0; j < rows - 1; ++j)
+    for (int i = j; i < std::min(rows, j + 4); ++i)
+      A.insert(i, j) = i == j ? 1. : -.25;
+  for (int i = 1; i < m; ++i)
+    A.insert(i, rows + i - 2) = 1.;
+  P.makeCompressed();
+  A.makeCompressed();
+  DefaultSettings<> settings;
+  DefaultInfo<> info;
+  KKT kkt(P, A, settings, info, {}, true);
+  // Fill joins each dual to at most the next three, with no gaps.
+  if (info.linsolver.nnzL != size_t(A.nonZeros() + 3 * rows - 6))
+    throw std::runtime_error("unexpected equality factor pattern");
+  V x = V::LinSpaced(n, -1., 1.), z = V::LinSpaced(m, 1., 3.);
+  V expected(n + m), rhs(n + m);
+  expected << x, z;
+  rhs << P * x + A.transpose() * z, A * x;
+  kkt.factor(V::Zero(m));
+  if (!kkt.solve(rhs).isApprox(expected, 1e-11))
+    throw std::runtime_error("inaccurate equality solve");
+
+  auto checkAMD = [&] {
+    DefaultInfo<> candidate, baseline;
+    KKT ordered(P, A, settings, candidate, {}, true);
+    KKT amd(P, A, settings, baseline);
+    if (candidate.linsolver.nnzL != baseline.linsolver.nnzL)
+      throw std::runtime_error("expected fallback to AMD");
+  };
+  settings.static_regularization_enable = false;
+  checkAMD();
+  settings.static_regularization_enable = true;
+  settings.iterative_refinement_enable = false;
+  checkAMD();
+  settings.iterative_refinement_enable = true;
+  P.coeffRef(2, 2) = 0.; // no singleton fixes this variable
+  checkAMD();
+  P.coeffRef(2, 2) = 1.;
+  const M diagonal = P;
+  P.insert(2, 1) = .125; // still only n entries, but off diagonal
+  P.makeCompressed();
+  checkAMD();
+  P = diagonal;
+  // Keep the second row active into the next window. The fifth
+  // active row forces a fallback after partial permutation writes.
+  A.coeffRef(1, rows - 2) = .25;
+  A.makeCompressed();
+  checkAMD();
+}
+
 // Duplicate constraint rows, explicit zeros and nontrivial AMD ordering.
 // Reuse the symbolic pattern for distinct diagonal scalings.
 void checkPermutedRows(int width) {
@@ -385,6 +441,7 @@ int main() {
   checkFactorColumns();
   checkDenseTriples();
   checkDiagonalColumns();
+  checkEqualityOrdering();
   for (int width : {2, 11, 12})
     checkPermutedRows(width);
   // Check each lane, misaligned starts, scalar tails and empty input.

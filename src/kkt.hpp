@@ -105,11 +105,88 @@ class KKT {
     return true;
   }
 
+  // With diagonal P, eliminating a primal incident on just one row
+  // changes only that dual diagonal. Remove these leaves first. Visit
+  // the other primals in input order and eliminate a dual after its
+  // last primal. Fill can only join active duals, so bounding the size
+  // of that set also bounds every column of L.
+  bool orderNarrowEqualities(const M &lower) {
+    constexpr int maxWidth = 4;
+    auto *order = perm.indices().data();
+    const auto *col = lower.outerIndexPtr();
+    const auto *row = lower.innerIndexPtr();
+    const auto *val = lower.valuePtr();
+    // Borrow the zero-initialized diagonal offsets until permutation.
+    // The two arrays fit because there are fewer rows than variables.
+    auto *degree = diag.data();
+    auto *last = degree + n;
+    for (int j = 0; j < n; ++j) {
+      const int first = col[j] + 1, end = col[j + 1];
+      if (end - first > maxWidth || (first < end && row[first] < n))
+        return false; // too wide or off-diagonal P
+      for (int p = first; p < end; ++p) {
+        const int i = row[p] - n;
+        ++degree[i];
+        if (end - first > 1)
+          last[i] = j + 1;
+      }
+    }
+    int count = 0;
+    for (int j = 0; j < n; ++j) {
+      const int first = col[j] + 1, end = col[j + 1];
+      // A regularization-sized primal pivot can spoil the Schur
+      // complement. Only allow one if a singleton fixes this variable.
+      if (val[col[j]] <= opt.static_regularization_constant) {
+        bool fixed = false;
+        for (int p = first; p < end; ++p)
+          fixed |= degree[row[p] - n] == 1 && std::abs(val[p]) >= 1.;
+        if (!fixed)
+          return false;
+      }
+      if (end - first <= 1)
+        order[count++] = j;
+    }
+    for (int i = 0; i < N - n; ++i)
+      if (!last[i])
+        order[count++] = n + i;
+
+    int active = 0;
+    for (int j = 0; j < n; ++j) {
+      const int first = col[j] + 1, end = col[j + 1];
+      if (end - first <= 1)
+        continue;
+      order[count++] = j;
+      int leaving = 0;
+      for (int p = first; p < end; ++p) {
+        auto &endColumn = last[row[p] - n];
+        if (endColumn > 0) {
+          endColumn = -endColumn; // first visit
+          if (++active > maxWidth)
+            return false;
+        }
+        if (endColumn == -(j + 1)) {
+          order[count++] = row[p];
+          ++leaving;
+        }
+      }
+      active -= leaving;
+    }
+    return true;
+  }
+
   static constexpr int exactLimit = 32;
   // On small systems exact degrees fit in one bit mask per column.
   // This avoids the fill introduced by approximate supernode merging.
-  void order(const M &lower) {
+  void order(const M &lower, bool equalityOnly) {
     if (N > exactLimit) {
+      // Equality QPs can finish after just one factorization. Avoid
+      // building the AMD graph if the input order has a small front.
+      if (equalityOnly && n < N && n > N - n && pattern.empty() &&
+          opt.static_regularization_enable &&
+          opt.static_regularization_constant > 0 &&
+          opt.iterative_refinement_enable && opt.iterative_refinement_max_iter &&
+          orderNarrowEqualities(lower))
+        return;
       Eigen::AMDOrdering<int>{}(lower.selfadjointView<Eigen::Lower>(), perm);
       return;
     }
@@ -511,7 +588,7 @@ public:
   bool denseTriples() const { return primalStart != 0; }
   static constexpr double retryShift = 1e-8;
   KKT(const M &P, const M &A, const DefaultSettings<> &cfg, DefaultInfo<> &info,
-      const std::vector<KKTBlock> &blocks = {})
+      const std::vector<KKTBlock> &blocks = {}, bool equalityOnly = false)
       : opt(cfg), n(P.cols()), original(n + A.rows()),
         N(extendedSize(original, blocks)), pattern(blocks), K(N, N), perm(N),
         diag(N), reachPtr(size_t(N) + 1), colPtr(size_t(N) + 1), D(N),
@@ -584,7 +661,7 @@ public:
       for (int i = primalStart + n; i < N; ++i)
         perm.indices()[i] = i;
     } else {
-      order(lower);
+      order(lower, equalityOnly && P.nonZeros() && P.nonZeros() <= n);
     }
     Eigen::PermutationMatrix<Eigen::Dynamic> inverse(perm.inverse());
     if (lower.nonZeros() > 4 * int64_t(N) ||
