@@ -14,7 +14,7 @@ with open('components.csv', 'w', newline='') as f:
     writer = csv.writer(f)
     writer.writerow(['case', 'sample', 'solver', 'status', 'objective', 'rp', 'rd', 'iterations', 'seconds'])
     for idx, name in enumerate(cases):
-        payload = maros.encode(*maros.load(Path('data') / (name + '.mat')))
+        payload = maros.encode(*maros.load(Path(sys.argv[1]) / (name + '.mat')))
         with ExitStack() as stack:
             drivers = []
             for exe in ['baseline.exe', 'benchmark_driver.exe']:

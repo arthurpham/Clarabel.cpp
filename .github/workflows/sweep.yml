@@ -107,7 +107,7 @@ jobs:
           python compare_qp32.py baseline.exe benchmark_driver.exe official.exe data --cases AUG2D AUG2DC AUG3D AUG3DC QPILOTNO QGFRDXPN QGROW15 QRECIPE QSC205 QPCBOEI1 Q25FV47 QSCORPIO --repeats 18 --output controls.csv
       - name: Alternate previous and new C++ on the twenty componentwise QPs
         if: matrix.sample < 3
-        run: python paired20.py ${{ matrix.sample }}
+        run: python paired20.py data
       - name: Full standard QP set
         if: matrix.bits == 64 && matrix.sample < 3
         run: python fullqp.py standard ${{ matrix.sample }}

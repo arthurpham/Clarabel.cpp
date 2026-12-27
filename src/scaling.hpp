@@ -16,14 +16,36 @@ struct Scaling {
       : d(V::Ones(q.size())), e(V::Ones(b.size())) {
     if (!opt.equilibrate_enable || !opt.equilibrate_max_iter)
       return;
-    if (rowOnly) {
-      // A Ruiz column multiplier can swamp the original curvature
-      // along weakly constrained directions. On restart leave primal
-      // variables and the objective in their original units and reduce
-      // only the rows whose largest coefficient exceeds one.
+    // On recovery keep the primal variables and curvature in their
+    // original units. Also consider row scaling on the initial solve
+    // when both the linear cost and RHS exceed the scaling range.
+    const double maxScale = opt.equilibrate_max_scaling;
+    const bool extreme = !rowOnly && !inequality.empty() &&
+                         q.lpNorm<Eigen::Infinity>() > maxScale &&
+                         b.lpNorm<Eigen::Infinity>() > maxScale &&
+                         std::find(inequality.begin(), inequality.end(), true) !=
+                             inequality.end();
+    if (extreme)
+      e = b.cwiseAbs();
+    if (rowOnly || extreme) {
       for (int j = 0; j < A.cols(); ++j)
         for (M::InnerIterator it(A, j); it; ++it)
           e[it.row()] = std::max(e[it.row()], std::abs(it.value()));
+      // If rows of [A b] span both ends of the scaling range, Ruiz
+      // column scaling can suppress curvature in weak directions. Scale
+      // the entire row together and damp the cost by its square root.
+      if (extreme && std::any_of(e.begin(), e.end(), [&](double v) {
+            return v > 0 && v < opt.equilibrate_min_scaling;
+          })) {
+        cost = std::max(opt.equilibrate_min_scaling,
+                        1 / std::sqrt(q.lpNorm<Eigen::Infinity>()));
+        q *= cost;
+        P *= cost;
+        e = e.cwiseMax(1 / maxScale);
+        rowOnly = true;
+      }
+    }
+    if (rowOnly) {
       e = e.cwiseInverse();
       b.array() *= e.array();
       for (int j = 0; j < A.cols(); ++j)
@@ -31,6 +53,8 @@ struct Scaling {
           it.valueRef() *= e[it.row()];
       return;
     }
+    if (extreme)
+      e.setOnes();
     // An equality whose largest coefficient exceeds 1/min_scale^2
     // cannot be brought to unit norm even with maximal row AND column
     // downscaling. Normalize large equations together before Ruiz so

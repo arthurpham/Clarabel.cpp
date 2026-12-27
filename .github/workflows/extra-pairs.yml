@@ -1,4 +1,4 @@
-name: Pair Linux x86, Windows x64 and macOS ARM64 native solves
+name: Check paired native solves and time additional compilers
 on:
   push:
     branches: [perf/x64-native-sweep]
@@ -15,6 +15,10 @@ jobs:
             toolchain: x64-MSVC
           - os: ubuntu-24.04
             toolchain: x86-GCC
+          - os: windows-2022
+            toolchain: Win32-ClangCL
+          - os: windows-2022
+            toolchain: x64-ClangCL
           - os: macos-26
             toolchain: ARM64-AppleClang
     runs-on: ${{ matrix.os }}
@@ -53,6 +57,8 @@ jobs:
           prefix=$(python -c 'import sysconfig, pathlib; print((pathlib.Path(sysconfig.get_path("purelib")) / "cmeel.prefix").as_posix())')
           bits=64
           case "${{ matrix.toolchain }}" in
+            Win32-ClangCL) target=(-A Win32 -T ClangCL); bits=32 ;;
+            x64-ClangCL)   target=(-A x64 -T ClangCL) ;;
             x64-MSVC) target=(-A x64) ;;
             x86-GCC) target=(-DCMAKE_CXX_FLAGS="-m32 -msse2 -mfpmath=sse"); bits=32 ;;
             ARM64-AppleClang) target=() ;;
@@ -64,14 +70,26 @@ jobs:
             cmake --build "$src/build" --config Release --parallel 2 --target benchmark_driver reference_driver
           done
       - name: Alternate solves and verify accuracy
+        if: "!contains(matrix.toolchain, 'ClangCL')"
         run: |
           dir=build
           if [[ "$RUNNER_OS" == Windows ]]; then dir=build/Release; fi
           uname -m
           python benchmarks/compare_builds.py "baseline/$dir" "$dir" maros-data/data --repeats 24
+      - name: Alternate solves on twenty QPs
+        if: contains(matrix.toolchain, 'Clang')
+        run: |
+          dir=build
+          ext=""
+          if [[ "$RUNNER_OS" == Windows ]]; then dir=build/Release; ext=".exe"; fi
+          cp "baseline/$dir/benchmark_driver$ext" baseline.exe
+          cp "$dir/benchmark_driver$ext" benchmark_driver.exe
+          python benchmarks/paired20.py maros-data/data
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: comparison-${{ matrix.toolchain }}
-          path: comparison.csv
+          path: |
+            comparison.csv
+            components.csv
           retention-days: 10
