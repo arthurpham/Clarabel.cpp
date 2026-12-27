@@ -291,7 +291,71 @@ void exponentialCorrection() {
               << "\n";
   }
 }
+void socLimits() {
+  for (int n : {3, 6}) {
+    SecondOrderConeT<> cone(n);
+    detail::ConeSystem::Block block(cone, 0);
+    for (bool dual : {false, true}) {
+      V p = V::Zero(n), d = V::Zero(n);
+      // The determinant initially increases, but the head and first
+      // tail coordinate meet before t=1. sqrt(b*b-a*c) rounds to b.
+      p[0] = 1.;
+      p[1] = -1. + std::ldexp(1., -28);
+      d[0] = std::ldexp(1., 28);
+      d[1] = d[0] + 4.;
+      const double bound = (p[0] - p[1]) / 4.;
+      if (!(std::abs(block.limit(p, d, dual, 1., .8) - bound) < 1e-15)) {
+        std::cerr << "SOC outward step missed the boundary\n";
+        ++failures;
+      }
+      // A second tail contributes 16 to a squared norm of order 2^60.
+      // Even if that sum rounds to the head squared, the ray exits.
+      p[1] = -p[1];
+      d[0] = d[1] = std::ldexp(1., 30);
+      d[2] = 4.;
+      const double c = (1. - p[1]) * (1. + p[1]);
+      const double exit = (4. + std::sqrt(16. + 16. * c)) / 16.;
+      if (!(std::abs(block.limit(p, d, dual, 1., .8) - exit) < 1e-15)) {
+        std::cerr << "SOC transverse component lost in squared norm\n";
+        ++failures;
+      }
+      d[2] = 0.;
+      // With only one nonzero tail entry the boundary is given by
+      // two linear inequalities. The cap applies in original units.
+      for (int e : {-600, 0, 600}) {
+        p[0] = std::ldexp(1., e);
+        p[1] = 0.;
+        auto checkStep = [&](double u, double v, double expected) {
+          d[0] = u * p[0];
+          d[1] = v * p[0];
+          if (block.limit(p, d, dual, .875, .8) != expected) {
+            std::cerr << "Scaled SOC step mismatch at exponent " << e << "\n";
+            ++failures;
+          }
+        };
+        checkStep(0., 2., .5);
+        checkStep(4., 6., .5);
+        checkStep(-1., 1., .5);
+        checkStep(-3., 1., .25);
+        checkStep(-2., 0., .5);
+        checkStep(1., 1., .875);
+        checkStep(0., 0., .875);
+      }
+    }
+  }
+}
+
 void exponentialLimits() {
+  // w/y overflows and y/w underflows, but log(w)-log(y) is about 921.
+  for (double t : {900., 1000.}) {
+    const double y = 1e-200, w = 1e200;
+    Eigen::Vector3d p(t * y, y, w), z(-y, -t * y, w);
+    if (detail::Barrier::exponentialInterior(p, false) != (t < 921.) ||
+        detail::Barrier::exponentialInterior(z, true) != (t < 922.)) {
+      ++failures;
+      std::cerr << "Extreme exponential ratio mismatch\n";
+    }
+  }
   // Retain the original strict test at and around both boundaries.
   for (bool dual : {false, true})
     for (double y : {1e-151, 1e-120, 1., 1e120, 1e151})
@@ -368,10 +432,29 @@ void refinedLimits() {
 // on both sides of the boundary, including when the bounds coincide.
 void powerInterior() {
   detail::Barrier barrier;
+  for (double scale : {1e-180, 1e155, 1e180}) {
+    if (barrier.interior(PowerConeT<>(.1), Eigen::Vector3d::Constant(scale),
+                         false)) {
+      std::cerr << "Power boundary classified as interior\n";
+      ++failures;
+    }
+  }
+  GenPowerConeT<> general({.5, .5}, 2);
+  for (bool dual : {false, true})
+    for (double scale : {1e-180, 1e180})
+      for (double factor : {.5, 1., 2.}) {
+        const double head = dual ? .5 * scale : scale;
+        V p(4);
+        p << head, head, factor * scale, 0.;
+        if (barrier.power_interior(general, p, dual) != (factor < 1.)) {
+          std::cerr << "Scaled generalized power membership mismatch\n";
+          ++failures;
+        }
+      }
   for (double a : {.05, .4, .5, .99}) {
     PowerConeT<> cone(a);
     for (bool dual : {false, true})
-      for (double scale : {1e-151, 1., 1e151})
+      for (double scale : {1e-180, 1e-151, 1., 1e151, 1e180})
         for (double ratio : {.25, 1., 3.}) {
           const double x = ratio * scale, y = scale;
           const double boundary = scale * std::pow(ratio, a);
@@ -398,6 +481,7 @@ int main() {
   activeFaces();
   conflictingPowerHeads();
   exponentialCorrection();
+  socLimits();
   exponentialLimits();
   refinedLimits();
   powerInterior();
