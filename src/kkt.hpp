@@ -54,6 +54,7 @@ class KKT {
   std::vector<KKTBlock> pattern;
   std::vector<int> auxSign;
   bool hasDenseBlocks = false;
+  bool narrow = false;
   bool retried = false, cancelledBorder = false;
   bool hasLongColumns = false;
   double diagNorm = 0;
@@ -185,8 +186,10 @@ class KKT {
           opt.static_regularization_enable &&
           opt.static_regularization_constant > 0 &&
           opt.iterative_refinement_enable && opt.iterative_refinement_max_iter &&
-          orderNarrowEqualities(lower))
+          orderNarrowEqualities(lower)) {
+        narrow = true;
         return;
+      }
       Eigen::AMDOrdering<int>{}(lower.selfadjointView<Eigen::Lower>(), perm);
       return;
     }
@@ -585,6 +588,7 @@ class KKT {
   }
 
 public:
+  bool narrowEqualities() const { return narrow; }
   bool denseTriples() const { return primalStart != 0; }
   static constexpr double retryShift = 1e-8;
   KKT(const M &P, const M &A, const DefaultSettings<> &cfg, DefaultInfo<> &info,

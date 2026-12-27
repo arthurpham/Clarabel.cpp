@@ -485,6 +485,32 @@ void convexRegression() {
         "convex regression objective");
 }
 
+// A weak control input makes the narrow order lose accuracy despite
+// the singleton fixing the initial, unpenalized state. The original
+// AMD initialization can solve this system without any IPM steps.
+void weakControlEqualities() {
+  constexpr int steps = 48, n = 2 * steps + 1, m = steps + 1;
+  M P(n, n), A(m, n);
+  P.setIdentity();
+  P.coeffRef(0, 0) = 0.;
+  V b = V::Zero(m);
+  double weight = 0.;
+  for (int i = 0; i < steps; ++i) {
+    A.insert(i, i) = 1.;
+    A.insert(i, i + 1) = -.5;
+    A.insert(i, steps + 1 + i) = 1e-3;
+    // Minimize (1 + weight) y^2 + u^2 subject to .5 y - .001 u = x.
+    // The minimum is the next weight times x^2.
+    weight = 1. / (.25 / (1. + weight) + 1e-6);
+  }
+  A.insert(steps, 0) = 1.;
+  b[steps] = 1.;
+  DefaultSolver<> solver(P, V::Zero(n), A, b, {ZeroConeT<>(m)});
+  solved(solver);
+  check(std::abs(solver.solution().obj_val - .5 * weight) < 1e-8 * weight,
+        "weak control objective");
+}
+
 // Rank-two curvature leaves a singular KKT system even after imposing
 // the equality. The feasible point (-1, 0, 0, 0, -1) minimizes the cost.
 void singularEquality() {
@@ -1135,6 +1161,7 @@ int main() {
   nearlyDependentEqualities();
   homogeneousPresolve();
   unpenalizedDirection();
+  weakControlEqualities();
   singularEquality();
   extremeEqualities();
   presolve();

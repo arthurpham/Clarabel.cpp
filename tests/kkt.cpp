@@ -212,6 +212,26 @@ void checkEqualityOrdering() {
   if (!kkt.solve(rhs).isApprox(expected, 1e-11))
     throw std::runtime_error("inaccurate equality solve");
 
+  // An inconsistent empty row cannot converge on the first solve.
+  // AMD must take over, without spending an IPM iteration or
+  // counting the structural nonzeros of both factorizations.
+  M inconsistent = A;
+  inconsistent.conservativeResize(m + 1, n);
+  inconsistent.makeCompressed();
+  DefaultInfo<> reference;
+  KKT original(P, inconsistent, settings, reference);
+  DefaultSettings<> limited;
+  limited.presolve_enable = false;
+  limited.max_iter = 0;
+  DefaultSolver<> solver(P, V::Zero(n), inconsistent, V::Ones(m + 1),
+                         {ZeroConeT<>(m + 1)}, limited);
+  solver.solve();
+  auto result = solver.info();
+  if (result.status != SolverStatus::MaxIterations || result.iterations != 0 ||
+      result.linsolver.nnzL != reference.linsolver.nnzL ||
+      result.linsolver.nnzA != reference.linsolver.nnzA)
+    throw std::runtime_error("failed to retry equality initialization with AMD");
+
   auto checkAMD = [&] {
     DefaultInfo<> candidate, baseline;
     KKT ordered(P, A, settings, candidate, {}, true);
