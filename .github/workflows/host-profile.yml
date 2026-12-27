@@ -1,4 +1,4 @@
-name: Validate PR 23 on Apple Silicon and repeat close Win32 timings
+name: Check PR 23 on macOS 15 arm64
 on:
   push:
     branches: [perf/win32-qp-probes]
@@ -9,50 +9,12 @@ env:
   OPENBLAS_NUM_THREADS: 1
   PYTHONUTF8: '1'
 jobs:
-  measure:
-    runs-on: windows-2022
-    strategy:
-      fail-fast: false
-      matrix:
-        sample: [1, 2, 3, 4, 5, 6, 7, 8]
-    timeout-minutes: 55
-    steps:
-      - name: Identify CPU before installing or running
-        run: |
-          $model=(Get-CimInstance Win32_Processor).Name
-          Write-Host "CPU $model"
-          if ($model -like '*9V74*') { "TARGET=true" >> $env:GITHUB_ENV }
-      - uses: actions/download-artifact@v4
-        if: env.TARGET == 'true'
-        with:
-          github-token: ${{ github.token }}
-          run-id: 52083420892
-          name: solvers
-      - uses: actions/setup-python@v5
-        if: env.TARGET == 'true'
-        with:
-          python-version: '3.12'
-      - name: Install comparison tools
-        if: env.TARGET == 'true'
-        run: python -m pip install clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
-      - name: Compare eight full cycles with the same binaries
-        if: env.TARGET == 'true'
-        shell: bash
-        run: |
-          python compare_qp32.py baseline.exe benchmark_driver.exe official.exe data --cases Q25FV47 QSCSD6 DTOC3 QSC205 QPILOTNO QPCBOEI1 --repeats 48 --output repeat.csv
-          sed 's/^/DETAIL /' repeat.csv
-      - uses: actions/upload-artifact@v4
-        if: always() && env.TARGET == 'true'
-        with:
-          name: repeat-${{ matrix.sample }}
-          path: 'repeat.csv'
-          retention-days: 30
   compare:
     name: ${{ matrix.os }} / ${{ matrix.bits }}-bit
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-26]
+        os: [macos-15]
         bits: [64]
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 60 || startsWith(matrix.os, 'macos-') && 45 || 15 }}
