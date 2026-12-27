@@ -159,6 +159,13 @@ def check_generated(case, result):
     gap = max(abs(cost - lower), abs(cost - result[1])) / max(1., abs(cost))
     if not (primal <= 1e-8 and dual <= 1e-8 and gap <= 1e-6):
         raise RuntimeError(f"KKT failure on {label}: {primal=} {dual=} {gap=}")
+    check_cones(label, cones, s, z)
+    return gap
+
+
+def check_cones(label, cones, s, z):
+    """Check primal and dual membership, including boundary points."""
+    norm = np.linalg.norm
     start = 0
     for spec, _ in cones:
         kind, dim, *args = spec.split()
@@ -195,7 +202,6 @@ def check_generated(case, result):
             if not margin >= -1e-8 * max(1., norm(v)):
                 raise RuntimeError(f"Cone violation on {label}: {spec} {is_dual=} {margin=}")
         start = end
-    return gap
 
 
 def driver_payload(pp, q, a, b, specs, runs):
