@@ -78,8 +78,13 @@ class KKT {
   M K;
   Eigen::PermutationMatrix<Eigen::Dynamic> perm;
   std::vector<int> diag, blockIndex;
-  std::vector<size_t> reachPtr, colPtr, next;
-  std::vector<int> reach, row;
+  std::vector<size_t> reachPtr, colPtr;
+  struct Entry {
+    int column;
+    size_t slot;
+  };
+  std::vector<Entry> reach;
+  std::vector<int> row;
 #ifdef EIGEN_VECTORIZE_SSE2
   std::vector<int> triples;
 #endif
@@ -716,7 +721,7 @@ public:
           seen[i] = k;
           if (parent[i] < 0)
             parent[i] = k;
-          reach.push_back(i);
+          reach.push_back({i, 0});
           ++colPtr[i + 1];
         }
         std::reverse(reach.begin() + begin, reach.end());
@@ -735,10 +740,13 @@ public:
     }
     row.resize(reach.size());
     value.resize(reach.size());
-    next = colPtr;
+    auto next = colPtr;
     for (int k = 0; k < N; ++k)
-      for (size_t p = reachPtr[k]; p < reachPtr[k + 1]; ++p)
-        row[next[reach[p]]++] = k;
+      for (size_t p = reachPtr[k]; p < reachPtr[k + 1]; ++p) {
+        auto &entry = reach[p];
+        entry.slot = next[entry.column]++;
+        row[entry.slot] = k;
+      }
     if (primalStart)
       schur.resize(n, n);
 #ifdef EIGEN_VECTORIZE_SSE2
@@ -958,7 +966,6 @@ private:
         }
       }
     }
-    next = colPtr;
     work.head(N).setZero();
     // Cache the sparse buffers across the numeric sweep. In particular
     // writes to the insertion offsets must not force reloads of the
@@ -968,9 +975,9 @@ private:
     const double *const a = K.valuePtr();
     const int *const permuted = perm.indices().data();
     const size_t *const rp = reachPtr.data(), *const col = colPtr.data();
-    const int *const dep = reach.data(), *const r = row.data();
+    const Entry *const dep = reach.data();
+    const int *const r = row.data();
     double *const values = value.data(), *const dval = D.data();
-    auto *const offsets = next.data();
     const auto *const diagIndex = diag.data();
     for (int k = 0; k < N; ++k) {
       const bool tail = primalStart && k >= primalStart && k < primalStart + n;
@@ -1018,12 +1025,12 @@ private:
         d += sign * shift;
       }
       for (size_t p = rp[k] + (tail ? primalStart : 0); p < rp[k + 1]; ++p) {
-        int i = dep[p];
+        int i = dep[p].column;
         double v = y[i];
         // The column update below is independent of this division.
         const double l = v / dval[i];
         y[i] = 0;
-        const size_t start = col[i], end = offsets[i];
+        const size_t start = col[i], end = dep[p].slot;
         size_t t = start;
 #ifdef EIGEN_VECTORIZE_SSE2
         const size_t length = end - start;
@@ -1033,9 +1040,9 @@ private:
         // counts prove identical row lists. Apply this twice to match
         // the tails of three adjacent updates.
         if (GroupColumns && length > 32 && r[start] == i + 1 &&
-            r[start + 1] == i + 2 && p + 2 < rp[k + 1] && dep[p + 1] == i + 1 &&
-            dep[p + 2] == i + 2 && offsets[i + 1] - col[i + 1] == length - 1 &&
-            offsets[i + 2] - col[i + 2] == length - 2) {
+            r[start + 1] == i + 2 && p + 2 < rp[k + 1] && dep[p + 1].column == i + 1 &&
+            dep[p + 2].column == i + 2 && dep[p + 1].slot - col[i + 1] == length - 1 &&
+            dep[p + 2].slot - col[i + 2] == length - 2) {
           const double w = y[i + 1] - values[start] * v;
           const double u = w / dval[i + 1];
           y[i + 1] = 0;
@@ -1049,9 +1056,8 @@ private:
           d -= w * u;
           d -= q * e;
           values[end] = l;
-          offsets[i] = end + 1;
-          values[offsets[i + 1]++] = u;
-          values[offsets[i + 2]++] = e;
+          values[dep[p + 1].slot] = u;
+          values[dep[p + 2].slot] = e;
           p += 2;
           continue;
         }
@@ -1070,7 +1076,6 @@ private:
           y[r[t]] -= values[t] * v;
         d -= v * l;
         values[end] = l;
-        offsets[i] = end + 1;
       }
       // Compare once per pivot. An unordered comparison also fails.
       if (!(std::abs(d) <= std::numeric_limits<double>::max())) {

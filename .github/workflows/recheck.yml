@@ -1,0 +1,74 @@
+name: Recheck Win32 timings with the tested binaries
+on:
+  push:
+    branches: [perf/win32-factor-slots]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build:
+    runs-on: windows-2022
+    strategy:
+      matrix:
+        version: [slot, flags]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - shell: bash
+        run: |
+          if [[ "${{ matrix.version }}" == flags ]]; then
+            cp variants/flags.hpp src/kkt.hpp
+          fi
+          python -m pip install cmeel-eigen==3.4.1
+          prefix=$(python -c 'import sysconfig, pathlib; print((pathlib.Path(sysconfig.get_path("purelib")) / "cmeel.prefix").as_posix())')
+          cmake -S . -B build -A Win32 -DCMAKE_PREFIX_PATH="$prefix" -DCMAKE_BUILD_TYPE=Release -DCLARABEL_EXPECTED_BITS=32 -DCLARABEL_JSON=ON -DCLARABEL_REFERENCE_TESTS=ON
+          cmake --build build --parallel 3 --config Release --target benchmark_driver
+          cp build/Release/benchmark_driver.exe "${{ matrix.version }}.exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.version }}
+          path: ${{ matrix.version }}.exe
+  compare:
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [0, 1, 2, 3, 4, 5]
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      OMP_NUM_THREADS: 1
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52155577888
+          name: drivers-windows-2022-32
+      - uses: actions/download-artifact@v4
+        with:
+          name: slot
+      - uses: actions/download-artifact@v4
+        with:
+          name: flags
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Alternate previous main, candidate and Rust on the same host
+        shell: bash
+        run: |
+          echo "CPU $(powershell.exe -NoProfile -Command '(Get-CimInstance Win32_Processor).Name' | head -1)"
+          python -m pip install clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
+          for variant in slot flags; do
+            echo "Testing $variant"
+            python compare_qp32.py benchmark_driver.exe "$variant.exe" official.exe data --cases QISRAEL QGROW15 QRECIPE QSC205 QPCBOEI1 DTOC3 --repeats 72 --output "$variant.csv"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: recheck-${{ matrix.sample }}
+          path: '*.csv'
+          retention-days: 10
