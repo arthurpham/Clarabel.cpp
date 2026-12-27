@@ -1,4 +1,4 @@
-name: Verify the PR revision on Apple Silicon
+name: Check PR 25 on macOS 26 while the macOS 15 queue is unavailable
 on:
   push:
     branches: [perf/x64-native-sweep]
@@ -13,7 +13,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
+          - os: macos-26
             bits: 64
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 60 || startsWith(matrix.os, 'macos-') && 45 || 15 }}
