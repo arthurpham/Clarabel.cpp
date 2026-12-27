@@ -320,7 +320,10 @@ void contradictoryFixedRows() {
     DefaultSolver<> solver(P, V::Zero(2), A, b,
                            {ZeroConeT<>(eq), NonnegativeConeT<>(3 - eq)});
     solver.solve();
-    check(solver.info().status == Status::PrimalInfeasible,
+    const auto r = solver.solution();
+    check(r.status == Status::PrimalInfeasible &&
+              std::abs(1. + b.dot(r.z)) <= 1e-8 &&
+              (A.transpose() * r.z).norm() <= 1e-8,
           "contradiction on a projected fixed variable");
   }
 }
@@ -1337,6 +1340,24 @@ void boundStationarity() {
 }
 
 void componentwiseResiduals() {
+  // A large inactive row can mask errors in the returned slack.
+  {
+    M P(2, 2), A(2, 2);
+    P.setIdentity();
+    A.insert(0, 0) = -1e5;
+    A.insert(1, 1) = 1e4;
+    V b = Eigen::Vector2d(0., 1e4);
+    DefaultSolver<> solver(P, Eigen::Vector2d(1., -2.), A, b,
+                           {NonnegativeConeT<>(2)});
+    solved(solver);
+    const auto r = solver.solution();
+    const V residual = A * r.x + r.s - b;
+    check(std::abs(residual[0]) <= 1e-8 &&
+              std::abs(r.r_prim - residual.norm() /
+                        (1e4 + r.x.norm() + r.s.norm())) <= 1e-15,
+          "local slack and reported primal residual");
+  }
+
   // The first lower bound makes the global residual small even when the
   // second variable violates its much smaller bound.
   M P(2, 2), A(2, 2);
