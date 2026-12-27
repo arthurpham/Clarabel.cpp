@@ -320,6 +320,13 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
   if (conic)
     cones.setup(cone_specs, B, f, sc.e, h, degree);
   constant << -g, f;
+  KKT kkt(H, B, o, I, cones.pattern);
+  const bool denseAsymmetric =
+      kkt.denseTriples() && (cones.onlyPower || cones.onlyExponential);
+  // Only a certificate retry keeps equilibration enabled. Shorter
+  // geometric steps can help when the homogeneous scale tends to zero.
+  const bool refineCorrector =
+      denseAsymmetric && (!restart || !o.equilibrate_enable);
   x.setZero();
   s.setZero();
   z.setZero();
@@ -349,16 +356,6 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
     }
     row += count;
   }
-  const bool standard = !conic && !restart && ranges.size()==1 &&
-                        ranges.front().second==n && ranges.front().first==m-n &&
-                        f.tail(n).isZero(0);
-  KKT kkt(H, B, o, I, cones.pattern, standard);
-  const bool denseAsymmetric =
-      kkt.denseTriples() && (cones.onlyPower || cones.onlyExponential);
-  // Only a certificate retry keeps equilibration enabled. Shorter
-  // geometric steps can help when the homogeneous scale tends to zero.
-  const bool refineCorrector =
-      denseAsymmetric && (!restart || !o.equilibrate_enable);
   const bool mixed = !conic && !ranges.empty();
   // Only mix the matrix and RHS scales for systems containing both
   // equalities and inequalities. On recovery use the stricter RHS
@@ -394,8 +391,7 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
       cones.initialize(S, Z);
     } else if (!restart && mixed && ranges.size() == 1 &&
                ranges.front().second == m && f.minCoeff() >= 0 &&
-               H.nonZeros() &&
-               H.coeffs().abs().maxCoeff() <
+               H.nonZeros() && H.coeffs().abs().maxCoeff() <
                    std::sqrt(std::numeric_limits<double>::epsilon()) *
                        g.lpNorm<Eigen::Infinity>()) {
       // If the scaled objective is almost linear and zero is feasible,
@@ -453,14 +449,39 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
     V px(n), ax(m), atz(n), w(n + m), rx(n), diff(n), temp(n);
     V offset(m), rhs(n + m), v(n + m);
     Step affine, d;
+    // Ruiz scaling preserves the sparsity pattern. Cache the nonempty
+    // columns for repeated products by the scaled and unscaled Hessian.
+    // Stop counting early when the ordinary CSC loop is already dense.
+    std::vector<int> active;
+    if (n >= 64 && H.nonZeros() && H.nonZeros() < 2 * int64_t(n)) {
+      for (int j = 0; j < n; ++j) {
+        if (H.outerIndexPtr()[j+1] != H.outerIndexPtr()[j]) {
+          active.push_back(j);
+          if (active.size() > size_t(n) / 4) {
+            active.clear();
+            break;
+          }
+        }
+      }
+    }
+    auto multiply = [&](const M &matrix, const auto &u, V &out) {
+      if (active.empty()) {
+        out.noalias() = matrix * u;
+        return;
+      }
+      out.setZero();
+      auto *y = out.data();
+      const auto *r = matrix.innerIndexPtr();
+      const auto *col = matrix.outerIndexPtr();
+      const auto *a = matrix.valuePtr();
+      for (int j : active) {
+        const double t = u[j];
+        for (int p = col[j]; p < col[j+1]; ++p)
+          y[r[p]] += a[p] * t;
+      }
+    };
     double tau = 1, kappa = 1;
-    // Large initial complementarity after reducing the linear cost can
-    // cause repeated centering steps with little decrease in the gap.
-    // Aim for a smaller fraction of the current complementarity in
-    // this case. Keep the usual centering on recovery.
-    const bool reduceCentering =
-        normwise && sc.balanced && g.lpNorm<Eigen::Infinity>() < 1 &&
-        (S.dot(Z) + 1) / degree > std::sqrt(o.equilibrate_max_scaling);
+    bool reduceCentering = false;
     for (;; ++I.iterations) {
       validIterate = false;
       if (!(tau > 0 && (fixedTau || kappa > 0)))
@@ -468,7 +489,7 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
       x = sc.d.cwiseProduct(X) / tau;
       s = S.cwiseQuotient(sc.e) / tau;
       z = sc.e.cwiseProduct(Z) / (tau * sc.cost);
-      px.noalias() = P * x;
+      multiply(P, x, px);
       constraintProducts(A, x, z, ax, atz);
       ax += s;
       double quad = .5 * x.dot(px), qx = q.dot(x), bz = b.dot(z);
@@ -497,6 +518,13 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
         kappa = 0;
       }
       I.mu = (S.dot(Z) + tau * kappa) / (degree - int(fixedTau));
+      // Large initial complementarity after reducing the linear cost can
+      // cause repeated centering steps with little decrease in the gap.
+      // Aim for a smaller fraction of the current complementarity in
+      // this case. Keep the usual centering on recovery.
+      if (I.iterations == first && normwise && sc.balanced &&
+          I.mu > std::sqrt(o.equilibrate_max_scaling))
+        reduceCentering = g.lpNorm<Eigen::Infinity>() < 1;
       I.solve_time = elapsed();
       I.ktratio = kappa / tau;
       if (!std::isfinite(I.res_primal + I.res_dual + I.gap_abs + I.ktratio +
@@ -584,7 +612,8 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
         if (merit < .5 * best) {
           best = merit;
           lastProgress = I.iterations;
-        } else if (I.iterations >= stallThreshold &&
+        } else if (I.iterations - (sc.positiveStandard ? first : 0) >=
+                       stallThreshold &&
                    I.iterations - lastProgress >= 12) {
           I.status = Status::InsufficientProgress;
           break;
@@ -606,7 +635,7 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
       kkt.factor(h, cones.values, rowOnly, normwise);
       V &HX = px;
       V &rz = ax;
-      HX.noalias() = H * X;
+      multiply(H, X, HX);
       constraintProducts(B, X, Z, rz, atz);
       rx = -HX - atz - tau * g;
       rz = rz + S - tau * f;
@@ -626,9 +655,9 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
         // Eliminate the homogeneous scalar via the Schur complement.
         // Both Newton steps share the constant solve and denominator.
         diff = X / tau - wx;
-        temp.noalias() = H * diff;
+        multiply(H, diff, temp);
         den = kappa / tau - g.dot(wx) - f.dot(wz) + diff.dot(temp);
-        temp.noalias() = H * wx;
+        multiply(H, wx, temp);
         den -= wx.dot(temp);
       }
       double mu = I.mu;
