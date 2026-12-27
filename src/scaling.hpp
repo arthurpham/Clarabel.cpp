@@ -12,7 +12,7 @@ struct Scaling {
   bool positiveStandard = false;
   Scaling(M &P, V &q, M &A, V &b, const DefaultSettings<> &opt,
           const std::vector<bool> &inequality = {},
-          bool rowOnly = false)
+          bool rowOnly = false, bool scaleRhs = false)
       : d(V::Ones(q.size())), e(V::Ones(b.size())) {
     if (!opt.equilibrate_enable || !opt.equilibrate_max_iter)
       return;
@@ -26,12 +26,26 @@ struct Scaling {
                              inequality.end() &&
                          std::find(inequality.begin(), inequality.end(), true) !=
                              inequality.end();
-    if (extreme)
+    if (extreme || scaleRhs)
       e.setZero();
     if (rowOnly || extreme) {
       for (int j = 0; j < A.cols(); ++j)
         for (M::InnerIterator it(A, j); it; ++it)
           e[it.row()] = std::max(e[it.row()], std::abs(it.value()));
+    }
+    if (scaleRhs) {
+      // Normalize loose bounds along with their slacks. Keep large
+      // forcing rows visible to the certificate tests.
+      for (int i = 0; i < e.size(); ++i) {
+        const double rhs = std::abs(b[i]);
+        if ((inequality[i] && b[i] >= 0) || rhs <= maxScale * e[i])
+          e[i] = std::max(e[i], rhs);
+      }
+      e = e.cwiseMax(1 / maxScale);
+      const double norm = std::max(1., q.lpNorm<Eigen::Infinity>());
+      cost = std::max(opt.equilibrate_min_scaling, 1 / std::sqrt(norm) / std::sqrt(std::sqrt(norm)));
+      q *= cost;
+      P *= cost;
     }
     if (extreme) {
       // A large RHS on an equality or a negative upper bound can

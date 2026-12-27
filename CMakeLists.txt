@@ -6,7 +6,7 @@ if(DEFINED CLARABEL_EXPECTED_BITS AND NOT target_bits EQUAL CLARABEL_EXPECTED_BI
   message(FATAL_ERROR "Expected a ${CLARABEL_EXPECTED_BITS}-bit toolchain")
 endif()
 find_package(Eigen3 3.4 REQUIRED NO_MODULE)
-add_library(clarabel STATIC src/solver.cpp src/presolve.cpp src/equality.cpp src/conic_presolve.cpp
+add_library(clarabel STATIC src/solver.cpp src/presolve.cpp src/qp_ray.cpp src/equality.cpp src/conic_presolve.cpp
   src/chordal.cpp src/conic.cpp src/asymmetric.cpp src/float_solver.cpp)
 add_library(clarabel::clarabel ALIAS clarabel)
 target_compile_features(clarabel PUBLIC cxx_std_17)
@@ -15,7 +15,7 @@ target_link_libraries(clarabel PUBLIC Eigen3::Eigen)
 # Keep the pivot and residual updates rounded in the same order as the
 # baseline x86 builds on Apple Silicon, where contraction is on by default.
 if(CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
-  set_property(SOURCE src/solver.cpp src/presolve.cpp src/equality.cpp benchmarks/equality.cpp
+  set_property(SOURCE src/solver.cpp src/presolve.cpp src/qp_ray.cpp src/equality.cpp benchmarks/equality.cpp
     APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
 endif()
 if(MSVC)
@@ -66,6 +66,9 @@ if(BUILD_TESTING AND CLARABEL_REFERENCE_TESTS)
   add_executable(equality_stress benchmarks/equality.cpp)
   target_link_libraries(equality_stress PRIVATE clarabel)
   add_test(NAME equality_stress COMMAND equality_stress)
+  add_executable(mixed_stress benchmarks/mixed.cpp)
+  target_link_libraries(mixed_stress PRIVATE clarabel)
+  add_test(NAME mixed_stress COMMAND mixed_stress)
   add_executable(benchmark_driver benchmarks/driver.cpp)
   target_link_libraries(benchmark_driver PRIVATE clarabel)
   add_executable(reference_driver tests/reference_driver.cpp)

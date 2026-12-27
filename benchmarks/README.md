@@ -1,8 +1,9 @@
 # Maros–Mészáros benchmark
 
 The public [Maros–Mészáros collection](https://github.com/qpsolvers/maros_meszaros_qpbenchmark/tree/afa738d9a66aca7f5ae223034c72f2e9c6866aff/data)
-contains 138 convex QPs. GitHub Actions checks eleven of them on Linux and
-Windows for both 32-bit and 64-bit C++ builds on each PR and push to main.
+contains 138 convex QPs. On each PR and push to main, GitHub Actions
+checks 40 difficult QPs on all reference builds. Linux and Windows also
+run an eleven-case smoke test on both 32-bit and 64-bit builds.
 Running **Compare with official Clarabel** manually
 from the Actions tab also benchmarks all 138 on 64-bit Linux. Download the
 corresponding `maros-meszaros-<os>-<bits>` artifact for per-problem results.
@@ -70,9 +71,11 @@ jobs the reference still uses the 64-bit Python wheel.
 
 ## Independent checks
 
-The Linux x64 job checks the native objective against independent bounds on
-20 problems, including all 15 disagreements observed in a default QDLDL
-run against Rust 0.11.1. Run the same checks from the repository root.
+Each Linux, Windows and macOS build checks the native solution against
+independent bounds on 40 problems, including 20 mixed QPs where the
+global residuals once hid local errors, and all 15 disagreements observed
+in a default QDLDL run against Rust 0.11.1. The Linux x64 job also runs
+the reference diagnostics. Run the same checks from the repository root.
 
 ```sh
 python benchmarks/optimality.py build/benchmark_driver ../maros-data/data --reference --output bounds.csv
@@ -80,10 +83,22 @@ python benchmarks/optimality.py build/benchmark_driver ../maros-data/data --refe
 
 The script requires a native Solved result, reported residuals at most
 1e-8 and agreement among the objective and both bounds within
-`1e-6 * max(1, abs(upper))`. The optional reference columns show the
-default Rust status and its objective error against the same bounds.
-For failed reference solves the iterate can be infeasible, and the
-objective may be undefined. No retry changes the default comparison.
+`1e-8 * max(1, abs(upper))`. It also reconstructs the KKT conditions
+from the returned vectors and the original data. It requires nonnegative
+inequality multipliers and checks the following errors against 1e-8.
+
+- Divide each constraint violation by the corresponding entry of
+  `|A||x| + |b|` and each stationarity error by the corresponding entry
+  of `|P||x| + |q| + |Aᵀ||z|`. Floor each denominator at one.
+- Check the absolute objective gap and sum of absolute inequality
+  complementarity products, each divided by `max(1, abs(objective))`.
+
+The optional reference columns retain the default Rust result. For a
+primal infeasibility claim, check the sign conditions and report
+`||Aᵀz||₂ / (−bᵀz)` for the ray. A failed solve can return an infeasible
+iterate or an undefined objective. If the default result misses the usual
+comparison criteria, separate diagnostic columns report a Rust retry as
+described below. These retries never enter timing or default match counts.
 
 - For BOYD1 and BOYD2, dualize only the equalities. For BOYD1 the
   remaining problem separates into scalar quadratics with a lower
@@ -94,8 +109,17 @@ objective may be undefined. No retry changes the default comparison.
 - For QBORE3D, QSHARE1B and QSIERRA, use SciPy HiGHS to minimize
   the objective's affine tangent over the original constraints. Verify
   the signs and stationarity of the LP multipliers and the dual value.
+  If cancellation leaves a rounding error in one LP equation, a
+  zero-RHS singleton multiplier can absorb it without changing the LP
+  objective. Recheck all LP equations at the same absolute tolerance.
   Convexity makes this a lower bound even with a singular Hessian.
   The upper bound uses the checked feasible point from C++.
+- For the 20 componentwise regression cases listed in `COMPONENT_CASES`,
+  use the same tangent LP for a lower bound. To obtain an upper bound,
+  solve a second LP that finds the smallest scaled change to the primal
+  point needed to satisfy every original constraint. Check that point's
+  feasibility and evaluate its quadratic objective. The KKT checks always
+  use the unmodified solver output.
 - For UBH1, solve the equality-only saddle system by sparse LU and verify
   that all omitted inequalities hold at the minimizer.
 - For POWELL20, the cyclic difference inequalities sum to zero, so all
@@ -105,8 +129,6 @@ objective may be undefined. No retry changes the default comparison.
   samples and check feasibility after interpolation. Its objective is
   an upper bound. Since the Hessian is the identity, a dual lower bound
   is `-0.5 * ||q + Aᵀz||² - bᵀz` for any cone-feasible multiplier vector.
-  Check that both bounds and the reported objective agree to 1e-6
-  relative to the larger of one and the absolute feasible objective.
 
 These are floating-point checks. The script reports the objective and
 bounds for each problem. To rerun selected cases with the default Rust
@@ -132,10 +154,12 @@ python benchmarks/maros.py build/benchmark_driver ../maros-data/data --cases YAO
 - BOYD1 and BOYD2 returned AlmostSolved and MaxIterations in Rust.
   Normalizing nonzero equality rows and right-hand sides by each row's
   maximum absolute coefficient preserves the feasible set. This option
-  transforms both solvers' inputs. The bounds check uses the original rows.
+  transforms both solvers' inputs in `maros.py`. In `optimality.py` only
+  the diagnostic Rust solve uses normalized rows.
 - Rust returned AlmostSolved on YAO, seven LISWET problems and QSIERRA.
   POWELL20 was reported primal infeasible despite the feasible sequence
-  above. For these and the three cost disagreements, a smaller Rust
+  above. Its normalized ray residual was 3.10e-6. For these and the
+  three cost disagreements, a smaller Rust
   static shift with tighter tolerances recovered agreement in this run.
   The diagnostic changes only the reference shift, feasibility and gap
   tolerances (1e-10), and κ/τ tolerance (1e-12). Smaller shifts can
@@ -145,6 +169,22 @@ python benchmarks/maros.py build/benchmark_driver ../maros-data/data --cases YAO
   `zᵀ(b − Ax)` and `xᵀ(Px + q + Aᵀz)` cancel, as on QBORE3D and
   QSHARE1B. An independent objective check also catches errors on
   poorly conditioned problems such as UBH1.
+
+For a QP with inequalities, the native solver checks individual rows and
+columns before accepting convergence. It can correct stationarity by
+adjusting nonnegative multipliers on single-variable bounds. It keeps
+a correction only if every column passes, the normalized dual residual
+improves, the dual objective and both gaps do not worsen, and
+complementarity stays within tolerance. Otherwise the solver continues
+within its existing budgets. It also checks the restored equations after
+presolve.
+
+In the early iterations of mixed QPs, the two predictor right-hand sides
+can use the direct factor solve when the static shift is within the
+feasibility tolerance. A pivot replacement or factorization retry restores
+refinement. The corrector right-hand side retains iterative refinement.
+Once the solver switches from its early normwise criterion to the strict
+right-hand-side test, the predictor also uses iterative refinement.
 
 The reference CTest also constructs 100 seeded rank-deficient QPs with
 rescaled rows and narrow or zero-width intervals, and 100 exponential
@@ -269,3 +309,66 @@ python benchmarks/native32.py build-rust/i686-unknown-linux-gnu/release/clarabel
 
 On Windows use the Rust target `i686-pc-windows-msvc`, the corresponding
 `.exe` paths and the Visual Studio `Release` directory for both C++ drivers.
+
+## Equality stress tests
+
+Build with `CLARABEL_REFERENCE_TESTS=ON` as above. No external problem data
+is needed for this test.
+
+```sh
+cmake --build build --config Release --target equality_stress
+ctest --test-dir build -C Release -R equality_stress --output-on-failure
+```
+
+Ten deterministic suites exercise sparse chains with diagonal, potentially
+singular Hessians. Suites 0–2 vary curvature and coefficient scales. Suites
+3–6 add singleton equations at different positions and vary the strength
+of the control variables. Suites 7–9 use shorter chains with weak controls,
+including zero linear cost. Settings include the defaults, tiny or disabled
+regularization, and disabled equilibration or iterative refinement.
+Failures identify the suite, settings mode and MT19937 seed.
+
+The 17,436 feasible cases start from a constructed primal and dual pair.
+They require `Solved`, both residuals at most 1e-8, and both objectives
+within 1e-6 of the constructed optimum relative to the larger of one and
+its magnitude. Another 4,548 cases contradict a duplicate row and 756
+introduce a free linear direction. They require the correct infeasibility
+status, undefined objectives and finite rays. The test verifies the ray
+equations and normalization directly on the original data to 1e-8.
+
+A further 540 cases combine two columns or three rows with a unit
+discrepancy at scales from 1e9 to 1e13. They check normalized certificates
+at default settings and with one or both regularization mechanisms
+disabled. When both primal and dual certificates exist, either one must
+satisfy its original equations.
+
+## Mixed QP stress tests
+
+With `CLARABEL_REFERENCE_TESTS=ON`, run the same 100,000 problems as
+the reference CI jobs on any supported platform.
+
+```sh
+cmake --build build --config Release --target mixed_stress
+ctest --test-dir build -C Release -R mixed_stress --output-on-failure
+```
+
+Each MT19937 seed from 0 through 99,999 selects a problem with 3 to 16
+variables. The generator uses integer draws and powers of two to preserve
+the witnesses exactly. It rescales rows by up to 512 in either direction.
+The seed modulo four selects one of four equally sized groups.
+
+- Groups 0 and 1 construct complementary feasible points and multipliers,
+  then set the linear cost for stationarity. Group 0 uses zero curvature
+  and group 1 uses a Gram matrix that can be singular.
+- Group 2 contradicts a nonnegative combination of two rows by one unit
+  before scaling. The dual remains feasible.
+- Group 3 constructs a feasible point and a zero-curvature direction
+  that satisfies all homogeneous constraints and decreases cost.
+
+Each case requires the full expected status. For optima the test checks
+the returned slack and multiplier signs, residuals and individual scaled
+equations at 1e-8. Cost error, gap and complementarity are checked against
+1e-6 times the larger of one and the magnitude of the known optimum.
+For either type of infeasibility the test verifies the returned normalized
+ray on the original matrices at 1e-8 and requires both objectives to be NaN.
+Failures print the seed and the numeric solver status.

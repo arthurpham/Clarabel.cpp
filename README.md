@@ -219,16 +219,46 @@ See LICENSE.md for Apache 2.0 terms.
 For QPs with inequalities, an additional feasibility check scales the errors
 by the actual matrix products. This prevents a large unpenalized variable
 from hiding a stationarity error. With equilibration enabled, stalled or
-inaccurate solves can restart once with row scaling only. Both attempts
-share the configured iteration and time limits. Callback iteration counts
-include the new initialization. If the gap stalls with a small persistent
+inaccurate solves can restart with row scaling only. If that pass also
+stalls, the solver can include the right-hand side in the row norms and
+damp the cost, keeping large forcing equations visible. All attempts
+share the configured iteration and time limits. Callbacks and verbose
+solves skip the extra pass. If the gap stalls with a small persistent
 primal residual above the dual residual, recovery can start with the
 stronger signed shift used by the KKT retry.
 
-When a pure equality problem stalls with presolve enabled, the solver
-checks whether its two largest multipliers identify contradictory
-equations. It requires identical or opposite coefficient rows and checks
-the normalized certificate before reporting primal infeasibility.
+For stalled QPs with inequalities and at most 128 variables and rows
+combined, the solver can project a candidate certificate onto its
+homogeneous equations. This uses pivoted LU and compensated residuals.
+The solver checks the normalized vectors against the original data,
+including the slack, before returning an infeasibility status. Callbacks
+and verbose solves skip the projection.
+
+For equality QPs, a single large coefficient can hide a contradiction in
+a normwise residual. Presolve checks for inconsistent zero rows, identical
+or opposite equations with incompatible right-hand sides, and linear cost
+on a variable absent from both matrices. Stored zeros are ignored. The
+solver checks the normalized certificate in original units. With callbacks
+or verbose output it defers this check until after the iteration trace.
+It also checks individual equality and stationarity residuals against the
+looser of the two feasibility tolerances plus roundoff during the interior-point
+solve, in addition to the normwise tests.
+
+When the initial sparse factorization fails or its solution misses the
+accuracy checks, presolve can try pivoted sparse LU on an augmented
+equality system. The coupling is machine epsilon times the root mean square
+of the KKT entries. This selects a small solution in nearly null directions
+without changing the QDLDL settings. If the coupling suppresses a small
+independent direction, the solver can also try pivoted LU on the original
+system. Recovery requires at most 2,048 variables and equations combined
+and at most 16 stored KKT entries per row on average. It checks each original equation and cost component to
+absolute feasibility tolerance plus roundoff, then verifies the original
+residuals and objective gap. On success `linsolver.name` is `"sparse_lu"`.
+If both sparse attempts fail and there are at most 128 variables and
+equations combined, the solver can look for certificates in a dense
+null space. It checks the unnormalized identities for exact products and
+sums and verifies the returned ray on the original sparse matrices.
+Callbacks and verbose solves stay on the ordinary iteration path.
 
 ## Portability and public benchmarks
 
@@ -236,17 +266,23 @@ GitHub Actions builds the native and reference suites on Linux, Windows
 (MSVC and ClangCL) and macOS. Use `-T ClangCL` to select ClangCL with
 the Visual Studio generator. ClangCL is recommended for performance on
 Windows, especially for Win32. Linux and Windows run the
-[Maros–Mészáros regression cases](benchmarks/README.md). Linux x64 also
-checks 20 independent objective bounds and the original QBEACONF and BOYD2
+[Maros–Mészáros regression cases](benchmarks/README.md). All platforms check
+individual primal and stationarity equations and independent objective
+bounds on 40 QPs. Linux x64 also checks the original QBEACONF and BOYD2
 inputs against converged reference solutions. For BOYD2, the reference
 normalizes the equality rows to avoid hitting its iteration limit.
 The same jobs run 318 additional conic problems, including large
 second-order and generalized power cones, and report timings by cone family.
-The regression workflow also checks 2,970 singular QPs with known optima
+The regression workflow also checks 2,999 singular QPs with known optima
 and 2,011 nearly dependent equality systems. It independently checks both
-solvers against the original data. For the nearly dependent systems, it
+solvers against the original data, including each scaled constraint
+equation with its returned slack and each stationarity error at 1e-8.
+For the nearly dependent systems, it
 also checks the variables fixed by the perturbed equations at 1e-8.
 Run `python benchmarks/singular.py build/reference_driver` to repeat it.
+The reference builds also run [23,280 equality stress cases](benchmarks/README.md#equality-stress-tests)
+and [100,000 mixed QPs](benchmarks/README.md#mixed-qp-stress-tests)
+with known optima or verifiable infeasibility certificates.
 The full 138-problem comparison is available through a manual workflow run.
 Windows and Linux jobs also publish repeated timing measurements against
 single-threaded Rust QDLDL. Both 32-bit and 64-bit C++ programs run as
