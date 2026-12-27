@@ -958,13 +958,15 @@ template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
   M reducedRows = A.transpose(), hessian;
   V linear, shifted;
   bool box = false;
-  // With many bounds in both directions, prefer the loose-bound pass
-  // unless short affine equations can already remove a substantial
-  // fraction of columns. Count rows in the transpose we need anyway.
-  if (!linked && n >= 64 && equalities - candidates >= minimum) {
+  // Keep the loose-bound pass for full boxes. With fewer bounds,
+  // short affine equations may eliminate a substantial fraction of
+  // the columns. Count them using the existing transpose.
+  if (!linked && n >= 64 && (upper + lower) / 2 < n &&
+      equalities - candidates >= minimum) {
     int shortRows = 0;
     for (int i = 0; i < m; ++i)
-      if (!inequality[i] && b[i] != 0 && reducedRows.innerVector(i).nonZeros() <= 2)
+      if (!inequality[i] && b[i] != 0 &&
+          reducedRows.innerVector(i).nonZeros() <= 2)
         ++shortRows;
     linked = shortRows >= minimum;
   }
