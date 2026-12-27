@@ -132,6 +132,54 @@ class KKT {
     }
   }
 
+  // For low-degree KKT graphs insert each edge into both permuted
+  // columns directly. A short insertion sort restores CSC row order
+  // without a second full matrix and transpose. Fall back before
+  // sorting when a large front would make this path quadratic.
+  bool permuteSparse(const M &lower, const int *index) {
+    const int *outer = lower.outerIndexPtr();
+    const int *inner = lower.innerIndexPtr();
+    for (int j = 0; j < N; ++j) {
+      const int count = outer[j + 1] - outer[j];
+      if (count > 12)
+        return false;
+      diag[index[j]] = count;
+    }
+    for (int j = 0; j < N; ++j)
+      for (int p = outer[j] + 1; p < outer[j + 1]; ++p)
+        if (++diag[index[inner[p]]] > 12)
+          return false;
+    auto *col = K.outerIndexPtr();
+    col[0] = 0;
+    for (int j = 0; j < N; ++j) {
+      col[j + 1] = col[j] + diag[j];
+      diag[j] = col[j];
+    }
+    K.resizeNonZeros(col[N]);
+    auto *row = K.innerIndexPtr();
+    auto *val = K.valuePtr();
+    auto insert = [&](int j, int r, double v) {
+      int p = diag[j]++;
+      while (p > col[j] && row[p - 1] > r) {
+        row[p] = row[p - 1];
+        val[p] = val[p - 1];
+        --p;
+      }
+      row[p] = r;
+      val[p] = v;
+    };
+    for (int j = 0; j < N; ++j) {
+      int c = index[j];
+      insert(c, c, lower.valuePtr()[outer[j]]);
+      for (int p = outer[j] + 1; p < outer[j + 1]; ++p) {
+        int r = index[inner[p]];
+        insert(c, r, lower.valuePtr()[p]);
+        insert(r, c, lower.valuePtr()[p]);
+      }
+    }
+    return true;
+  }
+
   template <int Width>
   using Panel = Eigen::Map<Eigen::Array<double, Width, Eigen::Dynamic>>;
 
@@ -496,7 +544,9 @@ public:
       order(lower);
     }
     Eigen::PermutationMatrix<Eigen::Dynamic> inverse(perm.inverse());
-    K = symmetric.twistedBy(inverse);
+    if (lower.nonZeros() > 4 * int64_t(N) ||
+        !permuteSparse(lower, inverse.indices().data()))
+      K = symmetric.twistedBy(inverse);
     // Cache permuted offsets for the two update vectors per block, their
     // transposes and the auxiliary pivots. The negative updates share one
     // column of numerical data when their supports do not overlap.

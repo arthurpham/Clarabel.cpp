@@ -20,6 +20,142 @@ void solved(DefaultSolver<> &solver) {
         "convergence");
   check(solver.info().gap_rel <= 1e-8, "gap");
 }
+// Use nonconsecutive Hessian columns and an off-diagonal entry.
+// Check both sides of the sparse product threshold. The variables
+// with positive cost attain their individual lower bounds at zero.
+void sparseCosts() {
+  constexpr int n = 64;
+  for (int count : {3, n / 4, n / 4 + 1}) {
+    M P(n, n), A(n + 2, n);
+    V expected = V::Zero(n), q = V::Constant(n, 2.);
+    for (int k = 0; k < count; ++k) {
+      const int i = (n - 1 + 19 * k) % n;
+      P.insert(i, i) = 2.;
+      expected[i] = k + 1;
+      q[i] = 0;
+    }
+    P.insert(37, n - 1) = .5;
+    const V gradient = P.selfadjointView<Eigen::Upper>() * expected;
+    q -= gradient;
+    for (int j = 0; j < n; ++j) {
+      A.insert(0, j) = 1.;
+      A.insert(j + 1, j) = -1.;
+    }
+    A.insert(n + 1, n - 1) = 1.;
+    V b = V::Zero(n + 2);
+    b[0] = expected.sum();
+    b[n + 1] = 9000.;
+    DefaultSolver<> solver(P, q, A, b,
+                           {ZeroConeT<>(1), NonnegativeConeT<>(n + 1)});
+    solved(solver);
+    const auto r = solver.solution();
+    const double optimum = -.5 * expected.dot(gradient);
+    check((r.x - expected).lpNorm<Eigen::Infinity>() < 1e-6 &&
+              std::abs(r.obj_val - optimum) < 1e-8 * std::abs(optimum),
+          "sparse quadratic objective");
+  }
+}
+
+void diagonalCosts() {
+  constexpr int n = 65;
+  for (bool coupled : {false, true}) {
+    M P(n, n), A(n, n);
+    V expected = V::LinSpaced(n, 1., 2.);
+    for (int j = 0; j < n; ++j) {
+      A.insert(j, j) = -1.;
+      if (!coupled || j < n - 2)
+        P.insert(j, j) = 1. + j;
+    }
+    // Two missing diagonals and one symmetric pair still give n
+    // stored values. The full matrix must determine the gradient.
+    if (coupled) {
+      P.insert(0, 1) = .25;
+      expected.tail(2).setZero();
+    }
+    const V gradient = P.selfadjointView<Eigen::Upper>() * expected;
+    V q = -gradient;
+    if (coupled)
+      q.tail(2).setOnes();
+    DefaultSolver<> solver(P, q, A, V::Zero(n), {NonnegativeConeT<>(n)});
+    solved(solver);
+    const auto r = solver.solution();
+    check((r.x - expected).lpNorm<Eigen::Infinity>() < 1e-5 &&
+              std::abs(r.obj_val + .5 * expected.dot(gradient)) < 1e-5,
+          "diagonal and coupled quadratic costs");
+  }
+}
+
+void standardPositive() {
+  constexpr int n = 64, m = 4;
+  M P(n, n), A(m + n, n);
+  P.setIdentity();
+  V b = V::Zero(m + n);
+  b.head(m) << 1, 2, 3, 4;
+  for (int j = 0; j < n; ++j) {
+    A.insert(j % m, j) = 1;
+    A.insert(m + j, j) = -1;
+  }
+  std::vector<SupportedConeT<>> cones{ZeroConeT<>(m), NonnegativeConeT<>(n)};
+  DefaultSolver<> solver(P, V::Ones(n), A, b, cones);
+  solved(solver);
+  // Within each equation the sum is fixed, so the diagonal quadratic
+  // is minimized by an equal split among its 16 variables.
+  check(std::abs(solver.solution().obj_val - (10 + 15. / 16)) < 1e-7,
+        "positive standard-form objective");
+  DefaultSettings<> opt;
+  opt.max_iter = 1;
+  DefaultSolver<> limited(P, V::Ones(n), A, b, cones, opt);
+  limited.solve();
+  check(limited.info().status == Status::MaxIterations &&
+            limited.info().iterations == 1,
+        "standard-form iteration budget");
+  // Conservative steps can require more than a full stall window.
+  opt.max_step_fraction = .4;
+  opt.max_iter = 64;
+  DefaultSolver<> slow(P, V::Ones(n), A, b, cones, opt);
+  solved(slow);
+  // The sum of nonnegative variables cannot be negative, even
+  // if the contradiction is smaller than the feasibility tolerance.
+  for (double rhs : {-1., -1e-6}) {
+    b[0] = rhs;
+    DefaultSolver<> conflict(P, V::Ones(n), A, b, cones);
+    conflict.solve();
+    const auto r = conflict.solution();
+    check(r.status == Status::PrimalInfeasible &&
+              std::abs(b.dot(r.z) + 1.) < 1e-8 &&
+              (A.transpose() * r.z).norm() < 1e-8 &&
+              r.z.tail(n).minCoeff() >= 0,
+          "standard-form infeasibility");
+  }
+}
+
+// Two copies of the same equation differ in the RHS by less than
+// tol_feas. A fixed-tau iterate can satisfy the residual tolerance
+// while the embedding still detects the conflicting equations.
+void conflictingStandardRows() {
+  constexpr int n = 64, m = 8;
+  M P(n, n), A(m + n, n);
+  P.setIdentity();
+  for (int j = 0; j < n; ++j) {
+    if (j % m == 0) {
+      A.insert(0, j) = 1.;
+      A.insert(1, j) = 1.;
+    } else if (j % m > 1)
+      A.insert(j % m, j) = 1.;
+    A.insert(m + j, j) = -1.;
+  }
+  V b = V::Zero(n + m);
+  b.head(m).setOnes();
+  b[0] += std::ldexp(1., -33);
+  DefaultSolver<> solver(P, V::Constant(n, .1), A, b,
+                         {ZeroConeT<>(m), NonnegativeConeT<>(n)});
+  solver.solve();
+  const auto status = solver.info().status;
+  check(status == Status::PrimalInfeasible ||
+            status == Status::AlmostPrimalInfeasible,
+        "conflicting standard-form equations");
+}
+
 void small() {
   M P(2, 2), A(2, 2);
   P.insert(0, 0) = 2;
@@ -1006,6 +1142,10 @@ int main() {
   apiChecks();
   scalingSweep();
   small();
+  diagonalCosts();
+  standardPositive();
+  conflictingStandardRows();
+  sparseCosts();
   projectedIntervals();
   contradictoryFixedRows();
   largeBoundUnits();

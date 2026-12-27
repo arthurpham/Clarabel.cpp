@@ -119,7 +119,8 @@ void detail::validate_settings(const DefaultSettings<> &opt) {
     throw std::invalid_argument("invalid scaling or kappa/tau tolerance");
 }
 template <>
-bool DefaultSolver<double>::solve_ipm(bool, double, const DefaultSettings<> &);
+DefaultSolver<double>::Retry
+DefaultSolver<double>::solve_ipm(bool, double, const DefaultSettings<> &);
 template <> void DefaultSolver<double>::solve() {
   auto start = std::chrono::steady_clock::now();
   auto elapsed = [&] {
@@ -220,11 +221,21 @@ template <> void DefaultSolver<double>::solve() {
     I.solve_time = elapsed();
     return;
   }
-  const bool canRestart = solve_ipm(false, elapsed(), o);
+  auto next = solve_ipm(false, elapsed(), o);
+  // Standard primal-dual steps cannot produce an infeasibility
+  // certificate. If they stall, release the factorization before
+  // re-entering the embedding with the original scaling and budget.
+  if (next == Retry::Embedding && I.iterations < o.max_iter &&
+      elapsed() < o.time_limit) {
+    const auto count = I.iterations;
+    I = {};
+    I.iterations = count + 1;
+    next = solve_ipm(false, elapsed(), o);
+  }
   // If the original-unit retry also stalls while approaching a ray,
   // allow a final pass with equilibration and geometric backtracking.
-  for (int pass = 0; canRestart && pass < 2 && I.iterations < o.max_iter &&
-                     elapsed() < o.time_limit;
+  for (int pass = 0; next == Retry::Recovery && pass < 2 &&
+                     I.iterations < o.max_iter && elapsed() < o.time_limit;
        ++pass) {
     const bool ray = I.status == Status::AlmostPrimalInfeasible ||
                      I.status == Status::AlmostDualInfeasible;
@@ -296,8 +307,9 @@ template <> void DefaultSolver<double>::solve() {
 }
 
 template <>
-bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
-                                      const DefaultSettings<> &o) {
+DefaultSolver<double>::Retry
+DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
+                                 const DefaultSettings<> &o) {
   const auto start = std::chrono::steady_clock::now();
   auto elapsed = [&] {
     return alreadyElapsed +
@@ -379,6 +391,13 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
   bool reducedFeasible = false;
   auto reducedStatus = Status::Unsolved;
   bool validIterate = false;
+  // Reserve a full stall window for a return to the embedding. Never
+  // switch again after a restart or during an observed iteration trace.
+  const bool allowFixedTau = sc.positiveStandard && !restart && !first &&
+                             o.presolve_enable && o.max_step_fraction >= .9 &&
+                             o.max_iter >= 2 * stallThreshold &&
+                             !termination_callback && !o.verbose;
+  bool fixedTau = false;
   try {
     V X(n), Z(m), S(m);
     if (conic) {
@@ -445,15 +464,60 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
     V px(n), ax(m), atz(n), w(n + m), rx(n), diff(n), temp(n);
     V offset(m), rhs(n + m), v(n + m);
     Step affine, d;
+    // Ruiz scaling preserves the sparsity pattern of P. A complete
+    // diagonal puts its values in vector order in both P and H.
+    // Check column offsets as well as row indices before mapping it.
+    bool diagonal = H.nonZeros() == n;
+    if (diagonal)
+      for (int j = 0; j < n; ++j)
+        if (H.outerIndexPtr()[j] != j || H.innerIndexPtr()[j] != j) {
+          diagonal = false;
+          break;
+        }
+    // Otherwise cache nonempty columns when most are empty.
+    std::vector<int> active;
+    if (!diagonal && n >= 64 && H.nonZeros() && H.nonZeros() < 4 * int64_t(n)) {
+      for (int j = 0; j < n; ++j) {
+        if (H.outerIndexPtr()[j + 1] != H.outerIndexPtr()[j]) {
+          active.push_back(j);
+          if (active.size() > size_t(n) / 4) {
+            active.clear();
+            break;
+          }
+        }
+      }
+    }
+    auto multiply = [&](const M &matrix, const auto &u, V &out) {
+      if (diagonal) {
+        out.array() =
+            Eigen::Map<const V>(matrix.valuePtr(), n).array() * u.array();
+        return;
+      }
+      if (active.empty()) {
+        out.noalias() = matrix * u;
+        return;
+      }
+      out.setZero();
+      auto *y = out.data();
+      const auto *r = matrix.innerIndexPtr();
+      const auto *col = matrix.outerIndexPtr();
+      const auto *a = matrix.valuePtr();
+      for (int j : active) {
+        const double t = u[j];
+        for (int p = col[j]; p < col[j + 1]; ++p)
+          y[r[p]] += a[p] * t;
+      }
+    };
     double tau = 1, kappa = 1;
+    bool reduceCentering = false;
     for (;; ++I.iterations) {
       validIterate = false;
-      if (!(tau > 0 && kappa > 0))
+      if (!(tau > 0 && (fixedTau || kappa > 0)))
         throw Failure{};
       x = sc.d.cwiseProduct(X) / tau;
       s = S.cwiseQuotient(sc.e) / tau;
       z = sc.e.cwiseProduct(Z) / (tau * sc.cost);
-      px.noalias() = P * x;
+      multiply(P, x, px);
       constraintProducts(A, x, z, ax, atz);
       ax += s;
       double quad = .5 * x.dot(px), qx = q.dot(x), bz = b.dot(z);
@@ -472,7 +536,24 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
       I.res_primal_inf = natz * tau / std::max(1., nz * tau);
       I.res_dual_inf = std::max(npx * tau * sc.cost / std::max(1., nx * tau),
                                 nax * tau / std::max(1., (nx + ns) * tau));
-      I.mu = (S.dot(Z) + tau * kappa) / degree;
+      // For a positive-cost QP on the nonnegative orthant the objective
+      // is bounded below. Once feasibility and the gap are close, fix
+      // tau and finish with ordinary primal-dual Newton steps. This
+      // avoids a second predictor RHS and both Schur products.
+      if (allowFixedTau && !fixedTau && I.iterations < stallThreshold &&
+          kappa <= tau &&
+          std::max({I.gap_rel, I.res_dual, I.res_primal}) < .1) {
+        fixedTau = true;
+        kappa = 0;
+      }
+      I.mu = (S.dot(Z) + tau * kappa) / (degree - int(fixedTau));
+      // Large initial complementarity after reducing the linear cost can
+      // cause repeated centering steps with little decrease in the gap.
+      // Aim for a smaller fraction of the current complementarity in
+      // this case. Keep the usual centering on recovery.
+      if (I.iterations == first && normwise && sc.balanced &&
+          I.mu > std::sqrt(o.equilibrate_max_scaling))
+        reduceCentering = g.lpNorm<Eigen::Infinity>() < 1;
       I.solve_time = elapsed();
       I.ktratio = kappa / tau;
       if (!std::isfinite(I.res_primal + I.res_dual + I.gap_abs + I.ktratio +
@@ -494,9 +575,16 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
       // Check rebalanced constraints individually. Large bounds can
       // otherwise mask violations of much smaller ones.
       auto rowCheck = [&](double tol) {
-        if (sc.balanced)
+        if (sc.balanced || fixedTau)
           for (int i = 0; i < m; ++i) {
             const double error = ax[i] - b[i];
+            // With tau fixed there is no certificate direction. Demand
+            // equality accuracy close to roundoff before accepting this
+            // shortcut, even for an inconsistency smaller than tol_feas.
+            if (fixedTau && !inequality[i] &&
+                std::abs(error) > 64 * std::numeric_limits<double>::epsilon() *
+                                      std::max(1., std::abs(b[i])))
+              return false;
             if ((inequality[i] ? error - s[i] : std::abs(error)) >
                 tol + 16 * std::numeric_limits<double>::epsilon() * std::abs(b[i]))
               return false;
@@ -556,10 +644,16 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
         if (merit < .5 * best) {
           best = merit;
           lastProgress = I.iterations;
-        } else if (I.iterations >= stallThreshold &&
-                   I.iterations - lastProgress >= 12) {
-          I.status = Status::InsufficientProgress;
-          break;
+        } else {
+          // A stalled primal-dual iteration may need a certificate.
+          // Give the embedding its own stall window on re-entry.
+          const auto stallStart = sc.positiveStandard ? first : 0;
+          const bool ready =
+              fixedTau || I.iterations - stallStart >= stallThreshold;
+          if (ready && I.iterations - lastProgress >= (fixedTau ? 5u : 12u)) {
+            I.status = Status::InsufficientProgress;
+            break;
+          }
         }
       }
       for (auto [i, count] : ranges) {
@@ -578,24 +672,33 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
       kkt.factor(h, cones.values, rowOnly, normwise);
       V &HX = px;
       V &rz = ax;
-      HX.noalias() = H * X;
+      multiply(H, X, HX);
       constraintProducts(B, X, Z, rz, atz);
       rx = -HX - atz - tau * g;
       rz = rz + S - tau * f;
       // The affine RHS is known before the homogeneous scalar step.
-      // Solve it alongside the constant RHS in one traversal of L.
+      // The embedding also needs the constant RHS. Solve both in
+      // one traversal of L when that scalar direction is active.
       rhs << rx, S - rz;
-      kkt.solvePair(constant, w, rhs, v);
+      if (fixedTau) {
+        kkt.solve(rhs, v);
+      } else {
+        kkt.solvePair(constant, w, rhs, v);
+      }
       auto wx = w.head(n), wz = w.tail(m);
-      double rt = g.dot(X) + f.dot(Z) + kappa + X.dot(HX) / tau;
+      double rt = 0, den = 0;
+      if (!fixedTau) {
+        rt = g.dot(X) + f.dot(Z) + kappa + X.dot(HX) / tau;
+
+        // Eliminate the homogeneous scalar via the Schur complement.
+        // Both Newton steps share the constant solve and denominator.
+        diff = X / tau - wx;
+        multiply(H, diff, temp);
+        den = kappa / tau - g.dot(wx) - f.dot(wz) + diff.dot(temp);
+        multiply(H, wx, temp);
+        den -= wx.dot(temp);
+      }
       double mu = I.mu;
-      // Eliminate the homogeneous scalar via the Schur complement.
-      // Both Newton steps share the constant solve and denominator.
-      diff = X / tau - wx;
-      temp.noalias() = H * diff;
-      double den = kappa / tau - g.dot(wx) - f.dot(wz) + diff.dot(temp);
-      temp.noalias() = H * wx;
-      den -= wx.dot(temp);
       auto direction = [&](Step &d, double sigma, const Step *pred) {
         double tk = tau * kappa;
         if (pred) {
@@ -613,12 +716,18 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
           rhs << (1 - sigma) * rx, offset - (1 - sigma) * rz;
           kkt.solve(rhs, v);
         }
-        d.tau = ((1 - sigma) * rt - tk / tau + g.dot(v.head(n)) +
-                 f.dot(v.tail(m)) + 2 * HX.dot(v.head(n)) / tau) /
-                den;
-        d.kappa = -(tk + kappa * d.tau) / tau;
-        d.x = v.head(n) + d.tau * wx;
-        d.z = v.tail(m) + d.tau * wz;
+        if (fixedTau) {
+          d.tau = d.kappa = 0;
+          d.x = v.head(n);
+          d.z = v.tail(m);
+        } else {
+          d.tau = ((1 - sigma) * rt - tk / tau + g.dot(v.head(n)) +
+                   f.dot(v.tail(m)) + 2 * HX.dot(v.head(n)) / tau) /
+                  den;
+          d.kappa = -(tk + kappa * d.tau) / tau;
+          d.x = v.head(n) + d.tau * wx;
+          d.z = v.tail(m) + d.tau * wz;
+        }
         const V &shifted = pred ? offset : S;
         if (conic) {
           // Form the primal Newton step directly for every nonlinear cone.
@@ -663,6 +772,8 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
       };
       direction(affine, 0, nullptr);
       I.sigma = std::pow(1 - affine.alpha, 3);
+      if (reduceCentering)
+        I.sigma *= .75;
       direction(d, I.sigma, &affine);
       double a = o.max_step_fraction * d.alpha;
       if (cones.asymmetric && !cones.dual && a < o.min_switch_step_length) {
@@ -746,6 +857,8 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
     I.cost_primal = I.cost_dual = NAN;
   }
   I.solve_time = elapsed();
-  return canRestart;
+  if (fixedTau && I.status != Status::Solved)
+    return Retry::Embedding;
+  return canRestart ? Retry::Recovery : Retry::Done;
 }
 } // namespace clarabel
