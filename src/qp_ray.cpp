@@ -1,4 +1,5 @@
 #include "qp_ray.hpp"
+#include "asymmetric.hpp"
 #include "compensated.hpp"
 #include <Eigen/LU>
 
@@ -16,6 +17,47 @@ bool accurate(const M &a, const V &ray, const V *slack, double tol) {
     residual[j] = dot.value();
   }
   return residual.stableNorm() <= tol;
+}
+
+// For a primal certificate only the nonnegative rows need sign constraints
+// in the projection. Reject a correction that leaves any other dual cone.
+bool dualInterior(const std::vector<SupportedConeT<>> &cones, const V &z) {
+  // Keep the projection strictly inside the nonlinear dual blocks.
+  // A rounded norm or weighted product can put an exterior ray a few
+  // ulps inside, even with exact homogeneous equations.
+  constexpr double guard = 1e-12;
+  Barrier barrier;
+  int row = 0;
+  for (const auto &cone : cones) {
+    const int n = static_cast<int>(cone.dim);
+    if (!n)
+      continue;
+    const auto v = z.segment(row, n);
+    row += n;
+    switch (cone.kind) {
+    case ConeKind::Zero:
+    case ConeKind::Nonnegative:
+      break;
+    case ConeKind::SecondOrder:
+      if (!(v[0] > (1 + guard) * v.tail(n - 1).stableNorm()))
+        return false;
+      break;
+    case ConeKind::Exponential:
+    case ConeKind::Power: {
+      Eigen::Vector3d point = v;
+      if (cone.kind == ConeKind::Exponential)
+        point[1] -= guard * std::max(std::abs(v[0]), std::abs(v[1]));
+      else
+        point[2] *= 1 + guard;
+      if (!barrier.interior(cone, point, true))
+        return false;
+      break;
+    }
+    default:
+      return false;
+    }
+  }
+  return true;
 }
 } // namespace
 
@@ -38,13 +80,14 @@ bool validQpRay(const M &P, const V &q, const M &A, const V &b, bool primal,
          accurate(A.transpose(), ray, &slack, tol);
 }
 
-// On a stalled small QP, project an approximate separating direction onto
+// On a stalled small problem, project an approximate separating direction onto
 // the homogeneous equations. Retain the free coordinates of the IPM ray.
 bool polishQpRay(const M &P, const V &q, const M &A, const V &b,
                  const std::vector<bool> &inequality, const Scaling &sc,
-                 const DefaultSettings<> &o, bool primal, V &x, V &s, V &z) {
+                 const DefaultSettings<> &o, bool primal, V &x, V &s, V &z,
+                 const std::vector<SupportedConeT<>> *cones) {
   const int n = q.size(), m = b.size();
-  if (n > 128 || m > 128 - n)
+  if ((cones && !primal) || n > 128 || m > 128 - n)
     return false;
   const V &linear = primal ? b : q;
   V ray = primal ? z : x;
@@ -188,7 +231,8 @@ bool polishQpRay(const M &P, const V &q, const M &A, const V &b,
             added = active[i - n] = true;
           }
         }
-        if (!consistent)
+        if (!consistent || (cones && (!dualInterior(*cones, ray) ||
+                                      !dualInterior(*cones, ray - update))))
           continue;
         if (primal) {
           x.setZero();

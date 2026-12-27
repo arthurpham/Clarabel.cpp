@@ -75,6 +75,12 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then
             python benchmarks/singular.py build-clang/Release/reference_driver.exe --output singular-clang.csv
           fi
+      - name: Verify conic optima and infeasibility certificates
+        run: |
+          python benchmarks/cone_stress.py "${DRIVER/benchmark_driver/reference_driver}"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python benchmarks/cone_stress.py build-clang/Release/reference_driver.exe --output cone-stress-clang.csv
+          fi
       - name: Fetch pinned Maros–Mészáros data
         uses: actions/checkout@v4
         with:
@@ -146,6 +152,7 @@ jobs:
           name: maros-meszaros-${{ matrix.os }}-${{ matrix.bits }}
           path: |
             singular*.csv
+            cone-stress*.csv
             bounds*.csv
             smoke.csv
             timing.csv

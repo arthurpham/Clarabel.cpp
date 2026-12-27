@@ -222,6 +222,29 @@ script records this specific failure as `ReferencePanic` and prints the
 problem name. That row cannot count as a strict match or enter timing
 ratios. All native checks still apply, and other exceptions fail the job.
 
+## Conic stress tests
+
+Run `python benchmarks/cone_stress.py build/reference_driver` to check
+3,000 cases each for second-order, exponential, power and mixed cones.
+Use `--count` to vary the number per family. Each problem has its own
+seed, so a larger run retains all earlier cases. The CSV records each
+solver's status, iteration count and the first check that failed.
+
+The generator uses small binary fractions to construct exact witnesses.
+One third of the cases have complementary primal and dual points with a
+known optimum. The others have either a separating dual vector or a feasible
+point and a direction of unbounded descent. Curvature ranges from zero to
+Gram matrices of different ranks.
+
+Each solver is checked independently. A solution must have the expected
+full status, pass both reported and recomputed feasibility checks at 1e-8,
+and satisfy cone membership. Both objective values, their recomputed
+counterparts and complementarity must agree with the known optimum or zero
+to 1e-6 relative to the larger of one and the absolute optimum. Certificates
+must satisfy the appropriate cone, unit normalization and homogeneous
+equations to 1e-8. Rust certificates are rescaled before comparison.
+Every native failure fails the job. A Rust failure is recorded separately.
+
 ## Comparing two native builds
 
 The **Compare native builds** workflow checks out the base and candidate
