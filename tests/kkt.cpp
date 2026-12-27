@@ -54,6 +54,27 @@ void checkMixedScaling() {
       throw std::runtime_error("inconsistent equality or inequality scaling");
 }
 
+// Protect a strongly downscaled equation while damping the others.
+// A large upper bound should retain its original inequality scaling.
+void checkWideRowScaling() {
+  M P(3, 3), A(4, 3);
+  P.setIdentity();
+  A.insert(0, 0) = 1e6;
+  A.insert(1, 1) = 1e-8;
+  A.insert(2, 2) = 1;
+  A.insert(3, 2) = 1;
+  V b(4), q = V::Ones(3);
+  b << 1e6, 1e-8, 1, 1e5;
+  const V rhs = b;
+  DefaultSettings<> settings;
+  Scaling sc(P, q, A, b, settings, {false, false, false, true});
+  if (std::abs(sc.e[0] - 1e-3) > 1e-14 || sc.e[1] > 2501 ||
+      sc.e[2] != .25 || sc.e[3] != 1 ||
+      !b.isApprox(rhs.cwiseProduct(sc.e), 1e-14) ||
+      !(A * sc.d.cwiseInverse()).head(3).isApprox(b.head(3), 1e-14))
+    throw std::runtime_error("wide row scaling changed an equality");
+}
+
 // The nearly singular block forces a retry because the initial shift
 // rounds away. Its scale must not overwhelm the unrelated unit pivot.
 void checkRetryScale() {
@@ -285,6 +306,7 @@ void checkPair(int n, unsigned refinements, bool expanded) {
 int main() {
   checkEquilibrationBounds();
   checkMixedScaling();
+  checkWideRowScaling();
   checkRetryScale();
   checkRefinementScale();
   checkFactorColumns();

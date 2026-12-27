@@ -68,7 +68,8 @@ void largeBoundUnits() {
   // Keep exercising IPM scaling independently of the direct box solve.
   DefaultSettings<> opt;
   opt.presolve_enable = false;
-  const std::vector<SupportedConeT<>> cones{ZeroConeT<>(1), NonnegativeConeT<>(3)};
+  const std::vector<SupportedConeT<>> cones{ZeroConeT<>(1),
+                                            NonnegativeConeT<>(3)};
   DefaultSolver<> solver(P, q, A, b, cones, opt);
   solved(solver);
   auto r = solver.solution();
@@ -109,6 +110,19 @@ void projectedIntervals() {
             (A * r.x + r.s - b).norm() < 1e-12 &&
             (P * r.x + q + A.transpose() * r.z).norm() < 1e-12,
         "weak curvature with a distant inactive bound");
+
+  // The linear terms cancel exactly on x0 = x1. The uncertainty of
+  // that slope is harmless over a bounded interval of width one.
+  M flat(3, 3);
+  flat.insert(2, 2) = 1;
+  DefaultSolver<> tied(flat, Eigen::Vector3d(1, -1, -1), A,
+                       Eigen::Vector4d(0, 2, -1, 1e18),
+                       {ZeroConeT<>(1), NonnegativeConeT<>(3)});
+  solved(tied);
+  auto point = tied.solution();
+  check(point.iterations == 0 && point.x[1] >= 1 && point.x[1] <= 2 &&
+            std::abs(point.obj_val + .5) < 1e-12,
+        "bounded interval with a flat projected objective");
 
   // Inconsistent and unbounded intervals still need IPM certificates.
   P.coeffRef(0, 0) = 1;
@@ -831,7 +845,7 @@ void explicitResiduals() {
         "least-squares residuals and multipliers");
 }
 
-void affinePresolve() {
+void affinePresolve(bool mixedBounds) {
   // Fixed variables and two linked substitutions with nonzero RHS.
   // Cross terms in P and an active bound on a shifted variable exercise
   // both the translated linear cost and dual recovery.
@@ -851,7 +865,7 @@ void affinePresolve() {
     A.insert(i + 1, j + 2) = 2;
     A.insert(i + 2, j + 1) = 1;
     A.insert(i + 2, j + 3) = 1;
-    A.insert(r, j + 3) = 1;
+    A.insert(r, j + 3) = mixedBounds ? -1 : 1;
     A.insert(r + 1, j) = 1;
     A.insert(r + 1, j + 4) = 1;
   }
@@ -951,7 +965,8 @@ int main() {
   weightedInitialBounds();
   largeInitialShifts();
   singletonFallback();
-  affinePresolve();
+  affinePresolve(false);
+  affinePresolve(true);
   explicitResiduals();
   signPresolve();
   explicitSlacks();

@@ -392,10 +392,11 @@ bool solveBox(const M &P, const V &q, const M &A, const V &b,
   }
   const V shift = P * c;
   const V cost = t * (q + shift);
-  // A nearly cancelled linear term can choose the wrong endpoint of a
-  // very wide interval. Fall back if its sign is uncertain.
+  // Estimate the error in each projected linear coefficient.
   const V magnitude = t.cwiseAbs() * (q.cwiseAbs() + shift.cwiseAbs());
-  const double roundoff = (q.size() + 2.) * std::numeric_limits<double>::epsilon();
+  const double roundoff =
+      (q.size() + 2.) * std::numeric_limits<double>::epsilon();
+  double loss = 0;
   if (!curvature.allFinite() || !cost.allFinite() || !magnitude.allFinite())
     return false;
   V y(t.rows());
@@ -405,8 +406,6 @@ bool solveBox(const M &P, const V &q, const M &A, const V &b,
     if (lo.value > hi.value)
       return false;
     const double h = curvature[k], g = cost[k];
-    if (magnitude[k] && std::abs(g) <= roundoff * magnitude[k])
-      return false;
     if (!h && g)
       y[k] = g > 0 ? lo.value : hi.value;
     else
@@ -414,6 +413,16 @@ bool solveBox(const M &P, const V &q, const M &A, const V &b,
     if (!std::isfinite(y[k]))
       return false;
     const double gradient = h * y[k] + g;
+    // A perturbation d of the slope costs at most |d| times the interval
+    // width, or d^2/(2h) by strong convexity. A bound with multiplier
+    // larger than the perturbation remains optimal.
+    const double error = roundoff * magnitude[k];
+    if (error && std::abs(gradient) <= error) {
+      double range = hi.value - lo.value;
+      if (h)
+        range = std::min(range, .5 * error / h);
+      loss += error * range;
+    }
     const auto &active = gradient > 0 ? lo : hi;
     if (gradient && y[k] == active.value)
       z[active.row] = -gradient / active.scale;
@@ -427,10 +436,15 @@ bool solveBox(const M &P, const V &q, const M &A, const V &b,
   // Cancellation across coordinates must not hide large local errors.
   const V atz = A.transpose() * z;
   gradient = px + q + atz;
-  const double scale = std::max(1., std::abs(.5 * x.dot(px) + q.dot(x)));
+  const double quad = .5 * x.dot(px);
+  const double scale = std::max(1., std::abs(quad + q.dot(x)));
+  // Leave room for summation errors when the objective nearly cancels.
+  loss += (roundoff + b.size() * std::numeric_limits<double>::epsilon()) *
+          (quad + x.cwiseAbs().dot(q.cwiseAbs()) +
+           z.cwiseAbs().dot(b.cwiseAbs()));
   const double gap = x.cwiseAbs().dot(gradient.cwiseAbs()) +
                      z.cwiseAbs().dot(s.cwiseAbs());
-  if (!(gap <= std::max(opt.tol_gap_abs, opt.tol_gap_rel * scale)))
+  if (!(gap + loss <= std::max(opt.tol_gap_abs, opt.tol_gap_rel * scale)))
     return false;
   for (int j = 0; j < q.size(); ++j)
     if (std::abs(gradient[j]) >
@@ -439,7 +453,7 @@ bool solveBox(const M &P, const V &q, const M &A, const V &b,
       return false;
   for (int i = 0; i < b.size(); ++i) {
     if ((inequality[i] ? -s[i] : std::abs(s[i])) >
-        opt.tol_feas * std::max(1., std::abs(b[i])))
+        opt.tol_feas + 16 * std::numeric_limits<double>::epsilon() * std::abs(b[i]))
       return false;
     s[i] = inequality[i] ? std::max(0., s[i]) : 0;
   }
@@ -932,7 +946,7 @@ template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
   const bool slopes = !monotone && n >= 64 && equalities == 0 &&
                       upper >= minimum && zero >= minimum &&
                       A.nonZeros() / m <= 3;
-  const bool linked =
+  bool linked =
       monotone || (n >= 64 && (candidates >= minimum || translated));
   if (!(upper + lower) || (!linked && !slopes && !(signs && m / 2 > n) &&
                            (!positive || upper < minimum || lower < minimum)))
@@ -944,6 +958,16 @@ template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
   M reducedRows = A.transpose(), hessian;
   V linear, shifted;
   bool box = false;
+  // With many bounds in both directions, prefer the loose-bound pass
+  // unless short affine equations can already remove a substantial
+  // fraction of columns. Count rows in the transpose we need anyway.
+  if (!linked && n >= 64 && equalities - candidates >= minimum) {
+    int shortRows = 0;
+    for (int i = 0; i < m; ++i)
+      if (!inequality[i] && b[i] != 0 && reducedRows.innerVector(i).nonZeros() <= 2)
+        ++shortRows;
+    linked = shortRows >= minimum;
+  }
   if (linked) {
     const bool built =
         monotone
