@@ -120,7 +120,7 @@ jobs:
             python benchmarks/native32.py "$rust" build-clang/Release/benchmark_driver.exe \
               build-clang/Release/reference_driver.exe maros-data/data native32-clang.csv --compiler ClangCL
           fi
-      - name: Check KKT conditions and independent objective bounds on 20 difficult QPs
+      - name: Check KKT conditions and independent objective bounds on 40 difficult QPs
         run: |
           options=()
           if [[ "$RUNNER_OS" == Linux && "${{ matrix.bits }}" == 64 ]]; then

@@ -1,8 +1,9 @@
 # Maros–Mészáros benchmark
 
 The public [Maros–Mészáros collection](https://github.com/qpsolvers/maros_meszaros_qpbenchmark/tree/afa738d9a66aca7f5ae223034c72f2e9c6866aff/data)
-contains 138 convex QPs. GitHub Actions checks eleven of them on Linux and
-Windows for both 32-bit and 64-bit C++ builds on each PR and push to main.
+contains 138 convex QPs. On each PR and push to main, GitHub Actions
+checks 40 difficult QPs on all reference builds. Linux and Windows also
+run an eleven-case smoke test on both 32-bit and 64-bit builds.
 Running **Compare with official Clarabel** manually
 from the Actions tab also benchmarks all 138 on 64-bit Linux. Download the
 corresponding `maros-meszaros-<os>-<bits>` artifact for per-problem results.
@@ -71,7 +72,8 @@ jobs the reference still uses the 64-bit Python wheel.
 ## Independent checks
 
 Each Linux, Windows and macOS build checks the native solution against
-independent bounds on 20 problems, including all 15 disagreements observed
+independent bounds on 40 problems, including 20 mixed QPs where the
+global residuals once hid local errors, and all 15 disagreements observed
 in a default QDLDL run against Rust 0.11.1. The Linux x64 job also runs
 the reference diagnostics. Run the same checks from the repository root.
 
@@ -109,6 +111,12 @@ described below. These retries never enter timing or default match counts.
   the signs and stationarity of the LP multipliers and the dual value.
   Convexity makes this a lower bound even with a singular Hessian.
   The upper bound uses the checked feasible point from C++.
+- For the 20 componentwise regression cases listed in `COMPONENT_CASES`,
+  use the same tangent LP for a lower bound. To obtain an upper bound,
+  solve a second LP that finds the smallest scaled change to the primal
+  point needed to satisfy every original constraint. Check that point's
+  feasibility and evaluate its quadratic objective. The KKT checks always
+  use the unmodified solver output.
 - For UBH1, solve the equality-only saddle system by sparse LU and verify
   that all omitted inequalities hold at the minimizer.
 - For POWELL20, the cyclic difference inequalities sum to zero, so all
@@ -159,12 +167,19 @@ python benchmarks/maros.py build/benchmark_driver ../maros-data/data --cases YAO
   QSHARE1B. An independent objective check also catches errors on
   poorly conditioned problems such as UBH1.
 
-On QSIERRA a global residual can hide inaccuracies in individual bound
-multipliers. The native solver checks for this after convergence. Where
-possible it reduces multipliers on single-variable inequalities to restore
-local stationarity. It retains the correction only if every column passes,
-the normalized dual residual improves and neither gap increases. This
-leaves the primal variables and primal objective unchanged.
+For a QP with inequalities, the native solver checks individual rows and
+columns before accepting convergence. It can correct stationarity by
+adjusting nonnegative multipliers on single-variable bounds. It keeps
+a correction only if every column passes, the normalized dual residual
+improves, the dual objective and both gaps do not worsen, and
+complementarity stays within tolerance. Otherwise the solver continues
+within its existing budgets. It also checks the restored equations after
+presolve.
+
+In the early iterations of mixed QPs, the two predictor right-hand sides
+use the direct factor solve. The corrector retains iterative refinement.
+Once the solver switches from its early normwise criterion to the strict
+right-hand-side test, the predictor also uses iterative refinement.
 
 The reference CTest also constructs 100 seeded rank-deficient QPs with
 rescaled rows and narrow or zero-width intervals, and 100 exponential

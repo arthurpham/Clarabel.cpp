@@ -1336,7 +1336,37 @@ void boundStationarity() {
   }
 }
 
+void componentwiseResiduals() {
+  // The first lower bound makes the global residual small even when the
+  // second variable violates its much smaller bound.
+  M P(2, 2), A(2, 2);
+  P.setIdentity();
+  A = -P;
+  V q(2), b(2);
+  q << 0., 1e4;
+  b << -1e5, 0.;
+  DefaultSolver<> bounds(P, q, A, b, {NonnegativeConeT<>(2)});
+  solved(bounds);
+  check(bounds.solution().x[1] >= -1e-8, "small bound next to a large bound");
+
+  // A shared multiplier cannot be corrected independently for one
+  // variable. Both components must satisfy stationarity together.
+  M H(3, 3), C(1, 3);
+  H.setIdentity();
+  C.insert(0, 1) = -1.;
+  C.insert(0, 2) = -1.;
+  V g(3);
+  g << -1e3, 1., 1.;
+  DefaultSolver<> coupled(H, g, C, V::Zero(1), {NonnegativeConeT<>(1)});
+  solved(coupled);
+  const auto r = coupled.solution();
+  for (int j : {1, 2})
+    check(std::abs(r.x[j] + g[j] - r.z[0]) <= 1e-8,
+          "local stationarity with a shared multiplier");
+}
+
 int main() {
+  componentwiseResiduals();
   boundStationarity();
   weightedInitialBounds();
   largeInitialShifts();

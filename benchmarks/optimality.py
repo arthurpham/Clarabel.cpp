@@ -1,4 +1,4 @@
-"""Independent checks for cases where default solver results disagree."""
+"""Check original-coordinate KKT errors and independent objective bounds."""
 import argparse
 import csv
 from pathlib import Path
@@ -9,6 +9,13 @@ from scipy.optimize import linprog
 from scipy.sparse.linalg import spsolve
 
 from maros import load, native, normalize_equalities, reference, reference_solution
+
+
+COMPONENT_CASES = (
+    "Q25FV47 QADLITTL QBANDM QBRANDY QCAPRI QETAMACR QFORPLAN QISRAEL "
+    "QPCBOEI1 QPILOTNO QSCAGR25 QSCFXM1 QSCFXM2 QSCFXM3 QSEBA QSHARE2B "
+    "QSHIP04S QSHIP08L QSHIP12L QSTAIR"
+).split()
 
 
 def boyd_bounds(p, q, a, b, e, x, z):
@@ -59,18 +66,42 @@ def boyd_bounds(p, q, a, b, e, x, z):
     return lower, upper
 
 
+def solve_lp(c, a, b, e):
+    result = linprog(c, A_ub=a[e:], b_ub=b[e:], A_eq=a[:e], b_eq=b[:e],
+                     bounds=(None, None), method="highs",
+                     options={"primal_feasibility_tolerance": 1e-10,
+                              "dual_feasibility_tolerance": 1e-10})
+    if not result.success:
+        raise RuntimeError(f"Objective check LP failed: {result.message}")
+    return result
+
+
+def feasible_point(a, b, e, x):
+    """Minimize the largest scaled change to x subject to the original rows."""
+    n = x.size
+    identity = sp.eye(n)
+    # |y - x| <= t * max(1, |x|). The two extra inequalities per
+    # coordinate imply t >= 0. All original variables remain free.
+    scale = np.maximum(1., abs(x))
+    augmented = sp.hstack([sp.vstack([a, identity, -identity]),
+                           np.r_[np.zeros(b.size), -scale, -scale][:, None]],
+                          format="csc")
+    correction = solve_lp(np.r_[np.zeros(n), 1.], augmented, np.r_[b, x, -x], e)
+    y = correction.x[:n]
+    residual = a @ y - b
+    residual[e:] = np.maximum(residual[e:], 0.)
+    if not np.all(abs(residual) <= 1e-8 * np.maximum(1., abs(a) @ abs(y) + abs(b))):
+        raise AssertionError("LP correction missed primal feasibility")
+    return y
+
+
 def tangent_lower(p, q, a, b, e, x):
     """Minimize the objective's affine minorant over the original polyhedron."""
     px = p @ x
     # For PSD P the difference between f(v) and this tangent at x is
     # (v-x)'P(v-x)/2 >= 0. No inverse of the singular P is required.
     c = px + q
-    lp = linprog(c, A_ub=a[e:], b_ub=b[e:], A_eq=a[:e], b_eq=b[:e],
-                 bounds=(None, None), method="highs",
-                 options={"primal_feasibility_tolerance": 1e-10,
-                          "dual_feasibility_tolerance": 1e-10})
-    if not lp.success:
-        raise RuntimeError(f"Tangent LP failed: {lp.message}")
+    lp = solve_lp(c, a, b, e)
     # HiGHS marginals use the opposite sign to the KKT multipliers.
     y = -np.r_[lp.eqlin.marginals, lp.ineqlin.marginals]
     if not np.all(y[e:] >= -1e-9):
@@ -105,6 +136,8 @@ def bounds(name, problem, obj, x, z):
     np.testing.assert_allclose(obj, cost(x), atol=1e-10, rtol=1e-10)
     if name in ("BOYD1", "BOYD2"):
         return boyd_bounds(p, q, a, b, e, x, z)
+    if name in COMPONENT_CASES:
+        return tangent_lower(p, q, a, b, e, x), cost(feasible_point(a, b, e, x))
     if name in ("QBORE3D", "QSHARE1B", "QSIERRA"):
         feasible = x
         lower = tangent_lower(p, q, a, b, e, x)
@@ -246,6 +279,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     names = ["BOYD1", "BOYD2", "QBORE3D", "QSHARE1B", "QSIERRA", "UBH1",
              "POWELL20", "YAO"] + [f"LISWET{i}" for i in range(1, 13)]
+    names.extend(COMPONENT_CASES)
     results = [check(args.driver, args.data / (name + ".mat"), args.reference) for name in names]
     if args.output:
         with args.output.open("w", newline="") as out:
