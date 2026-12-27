@@ -100,7 +100,7 @@ Eigen::Vector3d primalGradient(const Cone &c, const Eigen::Vector3d &s) {
   if (c.kind == ConeKind::Exponential) {
     // u = omega(1+p) - 1 solves u + log(1+u) = p. Form the
     // margin before dividing to limit cancellation near p = 0.
-    const double ratio = std::log(s[2] / s[1]);
+    const double ratio = Barrier::logRatio(s[2], s[1]);
     // Use the same margin as the interior test unless the product
     // or subtraction could overflow at extreme scales.
     const double p = s[1] < 1e300 && std::abs(s[0]) < 1e300
@@ -161,14 +161,29 @@ bool Barrier::interior(const Cone &c, const Eigen::Vector3d &p,
       return false;
     if (r * (a * y + b * x) < x * y * (1 - guard))
       return true;
+  } else {
+    // At extreme scales both sides of the squared test can round to
+    // infinity or zero. Avoid forming an overflowing dual head as well.
+    const double lx = dual ? logRatio(p[0], a) : std::log(p[0]);
+    const double ly = dual ? logRatio(p[1], b) : std::log(p[1]);
+    return r == 0 || a * lx + b * ly > std::log(r);
   }
   return powerProduct(c, x, y) > p[2] * p[2];
 }
 bool Barrier::power_interior(const Cone &c, Eigen::Ref<const V> p,
                              bool dual) const {
   int k = static_cast<int>(c.alpha.size());
-  return p.head(k).minCoeff() > 0 &&
-         genPowerProduct(c, p, dual) > p.tail(p.size() - k).squaredNorm();
+  if (!(p.head(k).minCoeff() > 0))
+    return false;
+  const auto tail = p.tail(p.size() - k);
+  const double product = genPowerProduct(c, p, dual);
+  if (product >= std::numeric_limits<double>::min() && std::isfinite(product))
+    return product > tail.squaredNorm();
+  double logp = 0;
+  for (int i = 0; i < k; ++i)
+    logp += c.alpha[i] * (dual ? logRatio(p[i], c.alpha[i]) : std::log(p[i]));
+  const double radius = tail.stableNorm();
+  return radius == 0 || logp > std::log(radius);
 }
 // Generalized power barrier Hessian H = mu*(D + pp' - qq' - rr').
 // Pack sqrt(mu)*q and sqrt(mu)*r together, since q has only head entries
@@ -205,7 +220,7 @@ Eigen::Matrix3d Barrier::scale(const Cone &c, const Eigen::Vector3d &s,
   // F(z) = -log(psi(z)) - sum weights[i] log |z[i]|.
   if (c.kind == ConeKind::Exponential) {
     const double r = -z[0] / z[2];
-    const double logR = std::log(r);
+    const double logR = logRatio(-z[0], z[2]);
     dpsi << logR, 1., r;
     psi = z[1] - z[0] + z[0] * logR;
     // Only pay for the compensated calculation when cancellation

@@ -3,6 +3,8 @@
 #include "conic.hpp"
 #include "psd.hpp"
 #include <algorithm>
+#include <cmath>
+#include <limits>
 namespace clarabel::detail {
 using D = Eigen::MatrixXd;
 using Kind = ConeKind;
@@ -170,12 +172,35 @@ double ConeSystem::Block::limit(Eigen::Ref<const V> p, Eigen::Ref<const V> dp,
     return 0;
   }
   if (cone.kind == Kind::SecondOrder) {
-    double a = dp[0] * dp[0] - dp.tail(n - 1).squaredNorm();
-    double b = p[0] * dp[0] - p.tail(n - 1).dot(dp.tail(n - 1));
-    double c = lorentz(p);
-    double root = std::sqrt(std::max(0., b * b - a * c)) - b;
-    if (root > 0)
-      step = std::min(step, c / root);
+    const double head2 = dp[0] * dp[0];
+    const double tail2 = dp.tail(n - 1).squaredNorm();
+    // The discriminant is quartic in the data. At extreme scales bring
+    // both vectors into range with exact binary shifts. The transformed
+    // point has head in [1,2), so this path runs at most once.
+    if (!(p[0] >= 1e-60 && p[0] <= 1e60 && head2 + tail2 <= 1e120)) {
+      if (!(p[0] > 0 && std::isfinite(p[0])) || !dp.allFinite())
+        throw Failure{};
+      const double speed = dp.lpNorm<Eigen::Infinity>();
+      const int ep = std::ilogb(p[0]), ed = speed ? std::ilogb(speed) : 0;
+      V u(n), v(n);
+      for (int i = 0; i < n; ++i) {
+        u[i] = std::ldexp(p[i], -ep);
+        v[i] = std::ldexp(dp[i], -ed);
+      }
+      const double t = limit(u, v, dual, std::numeric_limits<double>::infinity(),
+                             backtrack);
+      return std::min(step, std::ldexp(t, ep - ed));
+    }
+    const double a = head2 - tail2;
+    const double b = p[0] * dp[0] - p.tail(n - 1).dot(dp.tail(n - 1));
+    const double c = lorentz(p);
+    const double disc = std::sqrt(std::max(0., b * b - a * c));
+    // First positive root of a*t^2 + 2*b*t + c. When b > 0 the
+    // subtraction disc - b can round to zero even for a finite step.
+    if (b > 0 && a < 0)
+      step = std::min(step, (disc + b) / -a);
+    else if (b <= 0 && disc > b)
+      step = std::min(step, c / (disc - b));
     if (dp[0] < 0)
       step = std::min(step, -p[0] / dp[0]);
     return step;

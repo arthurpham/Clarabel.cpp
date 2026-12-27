@@ -1,6 +1,7 @@
 #pragma once
 #include "cones.hpp"
 #include <cmath>
+#include <limits>
 namespace clarabel::detail {
 // Differential of the dual logarithmic barrier at the current iterate.
 struct Barrier {
@@ -9,6 +10,12 @@ struct Barrier {
   // Exponential and power cones both have exactly three entries.
   Eigen::Vector3d grad, dpsi, weights;
   Eigen::Matrix3d ddpsi, hess;
+  static double logRatio(double a, double b) {
+    const double ratio = a / b;
+    return ratio >= std::numeric_limits<double>::min() && std::isfinite(ratio)
+               ? std::log(ratio)
+               : std::log(a) - std::log(b);
+  }
   static bool exponentialInterior(const Eigen::Vector3d &p, bool dual) {
     const double y = dual ? -p[0] : p[1], w = p[2];
     if (!(y > 0 && w > 0))
@@ -22,8 +29,8 @@ struct Barrier {
       if (lhs < 1e150 && lhs > 0 && lhs * w > y * y)
         return true;
     }
-    return dual ? p[1] - p[0] + p[0] * std::log(y / w) > 0
-                : y * std::log(w / y) > p[0];
+    return dual ? p[1] - p[0] + p[0] * logRatio(y, w) > 0
+                : y * logRatio(w, y) > p[0];
   }
   bool interior(const SupportedConeT<> &, const Eigen::Vector3d &,
                 bool dual) const;
