@@ -1105,6 +1105,74 @@ template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
   return accept_reduced(sub.stats, px, ax);
 }
 
+// A large cost in one column can hide a stationarity error in another.
+// A singleton bound changes exactly one gradient component. Only decrease
+// its nonnegative multiplier, so complementarity cannot increase.
+template <>
+void DefaultSolver<double>::refine_bound_duals(const V &px, const V &atz,
+                                               double tau) {
+  const double tol = settings.tol_feas;
+  auto accurate = [&](int j, double v) {
+    const double scale = std::abs(px[j]) + std::abs(q[j]) + std::abs(v);
+    return std::abs(px[j] + q[j] + v) <= tol * std::max(1., scale);
+  };
+  V candidate;
+  std::vector<int> counts;
+  for (int j = 0; j < A.cols(); ++j) {
+    if (accurate(j, atz[j]))
+      continue;
+    if (!candidate.size()) {
+      counts.resize(A.rows());
+      for (int k = 0; k < A.nonZeros(); ++k)
+        ++counts[A.innerIndexPtr()[k]];
+      candidate = z;
+    }
+    const double error = px[j] + q[j] + atz[j];
+    bool corrected = false;
+    for (M::InnerIterator a(A, j); a; ++a) {
+      const int i = a.row();
+      if (counts[i] != 1 || !inequality[i] || b[i] < 0 || a.value() == 0)
+        continue;
+      const double decrement = error / a.value();
+      if (decrement > 0 && decrement <= z[i]) {
+        candidate[i] -= decrement;
+        corrected = true;
+        break;
+      }
+    }
+    if (!corrected)
+      return;
+  }
+  if (!candidate.size())
+    return;
+
+  // Check the rounded update in the original coordinates before committing.
+  const V updated = A.transpose() * candidate;
+  for (int j = 0; j < A.cols(); ++j)
+    if (!accurate(j, updated[j]))
+      return;
+  const double nz = candidate.norm(), natz = updated.norm();
+  const double nq = q.lpNorm<Eigen::Infinity>();
+  const double dual = (px + q + updated).norm();
+  const double residual = dual / std::max(1., nq + x.norm() + nz);
+  const double cost = -.5 * x.dot(px) - b.dot(candidate);
+  const double gap = std::abs(stats.cost_primal - cost);
+  const double relative =
+      gap / std::max(1., std::min(std::abs(stats.cost_primal), std::abs(cost)));
+  const double ray = natz * tau / std::max(1., nz * tau);
+  if (!std::isfinite(dual + nz + natz + gap + ray) ||
+      dual > tol * std::max({1., nq, px.norm(), natz}) ||
+      residual >= stats.res_dual || cost < stats.cost_dual ||
+      gap > stats.gap_abs || relative > stats.gap_rel)
+    return;
+  z.swap(candidate);
+  stats.cost_dual = cost;
+  stats.gap_abs = gap;
+  stats.gap_rel = relative;
+  stats.res_dual = residual;
+  stats.res_primal_inf = ray;
+}
+
 template <>
 bool DefaultSolver<double>::accept_reduced(const DefaultInfo<> &info,
                                            const V &px, const V &ax) {

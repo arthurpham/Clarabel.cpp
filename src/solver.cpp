@@ -657,6 +657,9 @@ DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
       if (meetsTolerance(o.tol_feas, o.tol_gap_abs, o.tol_gap_rel)) {
         if (productCheck(o.tol_feas) && rowCheck(o.tol_feas)) {
           I.status = Status::Solved;
+          if (mixed && dual > o.tol_feas && o.presolve_enable &&
+              !termination_callback && !o.verbose)
+            refine_bound_duals(px, atz, tau);
           break;
         }
         // Let the current scaling finish a nearly converged solve.

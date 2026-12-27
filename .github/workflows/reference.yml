@@ -72,7 +72,6 @@ jobs:
       - name: Check singular QPs against known optima and compare with Rust
         run: python benchmarks/singular.py "${DRIVER/benchmark_driver/reference_driver}"
       - name: Fetch pinned Maros–Mészáros data
-        if: runner.os != 'macOS'
         uses: actions/checkout@v4
         with:
           repository: qpsolvers/maros_meszaros_qpbenchmark
@@ -121,9 +120,16 @@ jobs:
             python benchmarks/native32.py "$rust" build-clang/Release/benchmark_driver.exe \
               build-clang/Release/reference_driver.exe maros-data/data native32-clang.csv --compiler ClangCL
           fi
-      - name: Check independent objective bounds on 20 difficult problems
-        if: runner.os == 'Linux' && matrix.bits == 64
-        run: python benchmarks/optimality.py "$DRIVER" maros-data/data --reference --output bounds.csv
+      - name: Check KKT conditions and independent objective bounds on 20 difficult QPs
+        run: |
+          options=()
+          if [[ "$RUNNER_OS" == Linux && "${{ matrix.bits }}" == 64 ]]; then
+            options+=(--reference)
+          fi
+          python benchmarks/optimality.py "$DRIVER" maros-data/data "${options[@]}" --output bounds.csv
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python benchmarks/optimality.py build-clang/Release/benchmark_driver.exe maros-data/data --output bounds-clang.csv
+          fi
       - name: Check original QBEACONF and BOYD2 against converged references
         if: runner.os == 'Linux' && matrix.bits == 64
         run: python benchmarks/scaling.py "$DRIVER" maros-data/data
@@ -131,12 +137,12 @@ jobs:
         if: runner.os == 'Linux' && matrix.bits == 64 && github.event_name == 'workflow_dispatch'
         run: python benchmarks/maros.py "$DRIVER" maros-data/data
       - uses: actions/upload-artifact@v4
-        if: always() && runner.os != 'macOS'
+        if: always()
         with:
           name: maros-meszaros-${{ matrix.os }}-${{ matrix.bits }}
           path: |
             singular.csv
-            bounds.csv
+            bounds*.csv
             smoke.csv
             timing.csv
             timing-clang.csv
