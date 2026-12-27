@@ -750,7 +750,9 @@ DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
       if (fixedTau) {
         kkt.solve(rhs, v);
       } else {
-        kkt.solvePair(constant, w, rhs, v);
+        // In the early normwise phase allow an approximate predictor.
+        // Always refine the corrector and both solves near convergence.
+        kkt.solvePair(constant, w, rhs, v, normwise);
       }
       auto wx = w.head(n), wz = w.tail(m);
       double rt = 0, den = 0;

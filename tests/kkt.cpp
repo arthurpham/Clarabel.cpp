@@ -162,6 +162,9 @@ void checkRefinementScale() {
         !v.isApprox(kkt.solve(b), 1e-14) ||
         !((u - a).norm() <= limit && (.01 * v - b).norm() <= limit))
       throw std::runtime_error("unrelated KKT diagonal masked a residual");
+    kkt.solvePair(a, u, b, v, true);
+    if ((u - a).norm() > limit || (.01 * v - b).norm() > limit)
+      throw std::runtime_error("large shift contaminated a predictor");
   }
 }
 
@@ -182,6 +185,82 @@ void checkDiagonalColumns() {
   b[4] = 2.;
   if (!u.isApprox(a, 1e-13) || !v.isApprox(b, 1e-13))
     throw std::runtime_error("diagonal-only refinement failed");
+}
+
+// Four consecutive active rows, one fixed zero-curvature variable,
+// a row with only a leaf and two isolated primals.
+void checkEqualityOrdering() {
+  constexpr int rows = 20, m = rows + 1, n = 2 * rows + 1;
+  M P(n, n), A(m, n);
+  for (int j = 1; j < n; ++j)
+    P.insert(j, j) = 1.;
+  for (int j = 0; j < rows - 1; ++j)
+    for (int i = j; i < std::min(rows, j + 4); ++i)
+      A.insert(i, j) = i == j ? 1. : -.25;
+  for (int i = 1; i < m; ++i)
+    A.insert(i, rows + i - 2) = 1.;
+  P.makeCompressed();
+  A.makeCompressed();
+  DefaultSettings<> settings;
+  DefaultInfo<> info;
+  KKT kkt(P, A, settings, info, {}, true);
+  // Fill joins each dual to at most the next three, with no gaps.
+  if (info.linsolver.nnzL != size_t(A.nonZeros() + 3 * rows - 6))
+    throw std::runtime_error("unexpected equality factor pattern");
+  V x = V::LinSpaced(n, -1., 1.), z = V::LinSpaced(m, 1., 3.);
+  V expected(n + m), rhs(n + m);
+  expected << x, z;
+  rhs << P * x + A.transpose() * z, A * x;
+  kkt.factor(V::Zero(m));
+  if (!kkt.solve(rhs).isApprox(expected, 1e-11))
+    throw std::runtime_error("inaccurate equality solve");
+
+  // An inconsistent empty row cannot converge on the first solve.
+  // AMD must take over, without spending an IPM iteration or
+  // counting the structural nonzeros of both factorizations.
+  M inconsistent = A;
+  inconsistent.conservativeResize(m + 1, n);
+  inconsistent.makeCompressed();
+  DefaultInfo<> reference;
+  KKT original(P, inconsistent, settings, reference);
+  DefaultSettings<> limited;
+  limited.presolve_enable = false;
+  limited.max_iter = 0;
+  DefaultSolver<> solver(P, V::Zero(n), inconsistent, V::Ones(m + 1),
+                         {ZeroConeT<>(m + 1)}, limited);
+  solver.solve();
+  auto result = solver.info();
+  if (result.status != SolverStatus::MaxIterations || result.iterations != 0 ||
+      result.linsolver.nnzL != reference.linsolver.nnzL ||
+      result.linsolver.nnzA != reference.linsolver.nnzA)
+    throw std::runtime_error("failed to retry equality initialization with AMD");
+
+  auto checkAMD = [&] {
+    DefaultInfo<> candidate, baseline;
+    KKT ordered(P, A, settings, candidate, {}, true);
+    KKT amd(P, A, settings, baseline);
+    if (candidate.linsolver.nnzL != baseline.linsolver.nnzL)
+      throw std::runtime_error("expected fallback to AMD");
+  };
+  settings.static_regularization_enable = false;
+  checkAMD();
+  settings.static_regularization_enable = true;
+  settings.iterative_refinement_enable = false;
+  checkAMD();
+  settings.iterative_refinement_enable = true;
+  P.coeffRef(2, 2) = 0.; // no singleton fixes this variable
+  checkAMD();
+  P.coeffRef(2, 2) = 1.;
+  const M diagonal = P;
+  P.insert(2, 1) = .125; // still only n entries, but off diagonal
+  P.makeCompressed();
+  checkAMD();
+  P = diagonal;
+  // Keep the second row active into the next window. The fifth
+  // active row forces a fallback after partial permutation writes.
+  A.coeffRef(1, rows - 2) = .25;
+  A.makeCompressed();
+  checkAMD();
 }
 
 // Duplicate constraint rows, explicit zeros and nontrivial AMD ordering.
@@ -385,6 +464,7 @@ int main() {
   checkFactorColumns();
   checkDenseTriples();
   checkDiagonalColumns();
+  checkEqualityOrdering();
   for (int width : {2, 11, 12})
     checkPermutedRows(width);
   // Check each lane, misaligned starts, scalar tails and empty input.
