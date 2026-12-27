@@ -50,7 +50,25 @@ struct KKTBlock {
 // order for each sparse triangular solve, independent of the cone scaling.
 class KKT {
   const DefaultSettings<> &opt;
-  int n, original, N;
+  int n, original, total, N;
+  // When the last n constraints are individual bounds, factor their
+  // diagonal block separately. Only the leading N rows need AMD.
+  V bound, boundDiag, boundL;
+  std::vector<int> primal;
+  static bool diagonalBounds(const M &A) {
+    const int n = A.cols(), start = A.rows() - n;
+    if (n < 64 || start <= 0 || start >= n)
+      return false;
+    for (int j = 0; j < n; ++j) {
+      const int p = A.outerIndexPtr()[j + 1] - 1;
+      const int first = A.outerIndexPtr()[j];
+      if (p < first || A.innerIndexPtr()[p] != start + j ||
+          !(A.valuePtr()[p] < 0) ||
+          (p > first && A.innerIndexPtr()[p-1] >= start))
+        return false;
+    }
+    return true;
+  }
   std::vector<KKTBlock> pattern;
   std::vector<int> auxSign;
   bool hasDenseBlocks = false;
@@ -270,6 +288,19 @@ class KKT {
   // Interleave the constant and affine RHS. The two independent
   // substitutions then take one pass through the sparse columns.
   template <int Width> void substitute(double *data) const {
+    // Each bound contributes one entry to its column of unit L.
+    for (int i = 0; i < total - N; ++i)
+      for (int c = 0; c < Width; ++c)
+        data[Width * primal[i] + c] -= boundL[i] * data[Width * (N+i) + c];
+    substituteCore<Width>(data);
+    for (int i = 0; i < total - N; ++i)
+      for (int c = 0; c < Width; ++c) {
+        const int j = Width * (N+i) + c;
+        data[j] = data[j] / D[N+i] - boundL[i] * data[Width * primal[i] + c];
+      }
+  }
+
+  template <int Width> void substituteCore(double *data) const {
 #ifdef EIGEN_VECTORIZE_SSE2
     if (primalStart)
       return denseSubstitute<Width>(data);
@@ -346,6 +377,29 @@ class KKT {
       return residualNorm<Width>(res);
     }
 #endif
+    if (N < total) {
+      // Evaluate the full unshifted residual, including both copies
+      // of the bound coefficient and the original bound diagonal.
+      const double *point = sol.data(), *base = rhs.data();
+      double *out = res.data();
+      for (int j = 0; j < N; ++j) {
+        const int i = perm.indices()[j];
+        Eigen::Array<double,Width,1> t;
+        t.setZero();
+        if (i < n)
+          t = bound[i] * sol.col(N+i);
+        for (int p = col[j]; p < col[j+1]; ++p)
+          t += a[p] * sol.col(r[p]);
+        res.col(j) = rhs.col(j) - t;
+      }
+      for (int i = 0; i < n; ++i)
+        for (int c = 0; c < Width; ++c) {
+          const int k = Width * (N+i) + c;
+          out[k] = base[k] - (boundDiag[i] * point[k] +
+                              bound[i] * point[Width * primal[i] + c]);
+        }
+      return residualNorm<Width>(res);
+    }
     if (!hasDenseBlocks) {
       // In polyhedral and expanded KKT matrices both triangles are
       // identical. Gather each row from its sorted CSC column.
@@ -420,11 +474,13 @@ public:
   bool denseTriples() const { return primalStart != 0; }
   static constexpr double retryShift = 1e-8;
   KKT(const M &P, const M &A, const DefaultSettings<> &cfg, DefaultInfo<> &info,
-      const std::vector<KKTBlock> &blocks = {})
+      const std::vector<KKTBlock> &blocks = {}, bool standard = false)
       : opt(cfg), n(P.cols()), original(n + A.rows()),
-        N(extendedSize(original, blocks)), pattern(blocks), K(N, N), perm(N),
-        diag(N), reachPtr(size_t(N) + 1), colPtr(size_t(N) + 1), D(N),
-        work(2 * Eigen::Index(N)), x(work.size()), residual(work.size()),
+        total(extendedSize(original, blocks)),
+        N(standard && blocks.empty() && diagonalBounds(A) ? total - n : total),
+        pattern(blocks), K(N, N), perm(N),
+        diag(N), reachPtr(size_t(N) + 1), colPtr(size_t(N) + 1), D(total),
+        work(2 * Eigen::Index(total)), x(work.size()), residual(work.size()),
         trial(work.size()) {
     // Assemble only the lower triangle. Include all diagonal slots so that
     // the sparsity pattern is independent of the numerical cone scaling.
@@ -441,6 +497,12 @@ public:
     }
     if (count > uint64_t(std::numeric_limits<int>::max()))
       throw std::length_error("KKT exceeds sparse index capacity");
+    if (N < total) {
+      bound.resize(n);
+      boundDiag.resize(n);
+      boundL.resize(n);
+      primal.resize(n);
+    }
     M lower(N, N);
     lower.reserve((count + N) / 2);
     for (int j = 0; j < n; ++j) {
@@ -453,7 +515,10 @@ public:
       for (; it; ++it)
         lower.insertBack(it.row(), j) = it.value();
       for (M::InnerIterator a(A, j); a; ++a)
-        lower.insertBack(n + a.row(), j) = a.value();
+        if (n + a.row() < N)
+          lower.insertBack(n + a.row(), j) = a.value();
+        else
+          bound[j] = a.value();
     }
     auto block = blocks.begin();
     end = n;
@@ -497,6 +562,11 @@ public:
     }
     Eigen::PermutationMatrix<Eigen::Dynamic> inverse(perm.inverse());
     K = symmetric.twistedBy(inverse);
+    if (N < total) {
+      for (int j = 0; j < n; ++j)
+        primal[j] = inverse.indices()[j];
+      info.linsolver.nnzA += size_t(2) * n;
+    }
     // Cache permuted offsets for the two update vectors per block, their
     // transposes and the auxiliary pivots. The negative updates share one
     // column of numerical data when their supports do not overlap.
@@ -506,7 +576,7 @@ public:
     };
     // Include a slot for each auxiliary diagonal in addition to the
     // cone off-diagonals counted above.
-    blockIndex.reserve(size_t(count - fixed) + (N - original));
+    blockIndex.reserve(size_t(count - fixed) + (total - original));
     aux = original;
     for (auto [start, length, expanded, cut] : blocks) {
       if (expanded) {
@@ -553,7 +623,7 @@ public:
       std::reverse(reach.begin() + reachPtr[k], reach.end());
       reachPtr[k + 1] = reach.size();
     }
-    info.linsolver.nnzL = reach.size();
+    info.linsolver.nnzL = reach.size() + (total - N);
     for (int i = 0; i < N; ++i) {
       // The last entry has one fewer predecessor than the row count.
       hasLongColumns |= colPtr[i + 1] > 33;
@@ -611,6 +681,10 @@ public:
       if (i >= n && i < original)
         d = -h[i - n];
       norm = std::max(norm, std::abs(d));
+    }
+    if (N < total) {
+      boundDiag = -h.tail(n);
+      norm = std::max(norm,boundDiag.lpNorm<Eigen::Infinity>());
     }
     diagNorm = normwise ? norm : 0;
     double reg = opt.static_regularization_enable
@@ -758,6 +832,24 @@ private:
         }
       }
     }
+    // Bound pivots have no predecessors. Apply the same static shift,
+    // retry policy and dynamic floor as the sparse factorization.
+    if (N < total) {
+      for (int i = 0; i < n; ++i) {
+        const double h = -boundDiag[i];
+        const double shift = limitShift && h > 0 ? std::min(reg, .01 * h)
+                                                : h ? reg : equalityShift;
+        double d = h + shift;
+        if (retry && !(d > 0 && std::isfinite(d)))
+          return false;
+        if (opt.dynamic_regularization_enable && d < opt.dynamic_regularization_eps)
+          d = opt.dynamic_regularization_delta;
+        if (!(d > 0 && std::isfinite(d)))
+          throw Failure{};
+        D[N+i] = -d;
+        boundL[i] = bound[i] / -d;
+      }
+    }
     next = colPtr;
     work.head(N).setZero();
     // Cache the sparse buffers across the numeric sweep. In particular
@@ -816,6 +908,8 @@ private:
           shift = std::max(shift, 16 * std::numeric_limits<double>::epsilon() *
                                       std::abs(d));
         d += sign * shift;
+        if (N < total && index < n)
+          d -= bound[index] * boundL[index];
       }
       for (size_t p = rp[k] + (tail ? primalStart : 0); p < rp[k + 1]; ++p) {
         int i = dep[p];
@@ -917,8 +1011,8 @@ private:
   template <int Width>
   void solvePanel(std::array<const V *, Width> rhs,
                   std::array<V *, Width> result) {
-    Panel<Width> base(work.data(), Width, N), sol(x.data(), Width, N),
-        res(residual.data(), Width, N), tmp(trial.data(), Width, N);
+    Panel<Width> base(work.data(), Width, total), sol(x.data(), Width, total),
+        res(residual.data(), Width, total), tmp(trial.data(), Width, total);
     // Cache the buffers across the permutation loops. The paired RHS
     // uses consecutive slots, including two zeros for auxiliary pivots.
     const int *index = perm.indices().data();
@@ -929,6 +1023,11 @@ private:
       start[Width * j] = saved[Width * j] = i < original ? left[i] : 0;
       if constexpr (Width == 2)
         start[2 * j + 1] = saved[2 * j + 1] = i < original ? right[i] : 0;
+    }
+    for (int j = N; j < total; ++j) {
+      start[Width * j] = saved[Width * j] = left[j];
+      if constexpr (Width == 2)
+        start[2 * j + 1] = saved[2 * j + 1] = right[j];
     }
     auto *currentPoint = &sol, *candidatePoint = &tmp;
     substitute<Width>(sol.data());
@@ -975,7 +1074,7 @@ private:
             double point = 0, step = 0;
             const double *a = candidatePoint->data() + c;
             const double *b = currentPoint->data() + c;
-            for (int k = 0; k < N; ++k) {
+            for (int k = 0; k < total; ++k) {
               point = std::max(point, std::abs(a[Width * k]));
               step = std::max(step, std::abs(a[Width * k] - b[Width * k]));
             }
@@ -1018,6 +1117,11 @@ private:
         if constexpr (Width == 2)
           v[i] = out[2 * j + 1];
       }
+    }
+    for (int j = N; j < total; ++j) {
+      u[j] = out[Width * j];
+      if constexpr (Width == 2)
+        v[j] = out[2 * j + 1];
     }
   }
 };

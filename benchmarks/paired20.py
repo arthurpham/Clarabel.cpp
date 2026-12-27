@@ -3,8 +3,8 @@ import sys, csv, subprocess, pathlib, os
 import maros, native32, compare_qp32
 from statistics import median
 from pathlib import Path
-targets = ['QSHARE2B', 'QSCFXM1', 'QSCFXM3', 'QGFRDXPN', 'QSCFXM2', 'QBANDM', 'QFFFFF80', 'LOTSCHD', 'QCAPRI', 'QSCSD8', 'QPILOTNO', 'QSCSD6', 'QSCORPIO', 'QAFIRO', 'QPCBOEI1', 'DTOC3', 'QBRANDY']
-controls = "QGROW15 QRECIPE QSC205 QSCSD1 QADLITTL CVXQP1_M".split()
+targets = ['QSCSD6', 'QSCSD8', 'QSCFXM2', 'QAFIRO', 'QSCORPIO', 'QPCBOEI1', 'DTOC3']
+controls = ['QSCSD1', 'QGFRDXPN', 'QPILOTNO', 'QGROW15', 'QSCFXM1', 'QSCFXM3', 'QBANDM', 'QSHARE2B', 'QSC205', 'QRECIPE']
 def run(exe, names):
     with subprocess.Popen([str(Path("official.exe").resolve())], stdin=subprocess.PIPE, stdout=subprocess.PIPE,text=True) as rust, open(exe+'.csv','w',newline='') as out:
         def emit(row):

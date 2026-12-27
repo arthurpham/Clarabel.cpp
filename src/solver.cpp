@@ -320,13 +320,6 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
   if (conic)
     cones.setup(cone_specs, B, f, sc.e, h, degree);
   constant << -g, f;
-  KKT kkt(H, B, o, I, cones.pattern);
-  const bool denseAsymmetric =
-      kkt.denseTriples() && (cones.onlyPower || cones.onlyExponential);
-  // Only a certificate retry keeps equilibration enabled. Shorter
-  // geometric steps can help when the homogeneous scale tends to zero.
-  const bool refineCorrector =
-      denseAsymmetric && (!restart || !o.equilibrate_enable);
   x.setZero();
   s.setZero();
   z.setZero();
@@ -356,6 +349,16 @@ bool DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
     }
     row += count;
   }
+  const bool standard = !conic && !restart && ranges.size()==1 &&
+                        ranges.front().second==n && ranges.front().first==m-n &&
+                        f.tail(n).isZero(0);
+  KKT kkt(H, B, o, I, cones.pattern, standard);
+  const bool denseAsymmetric =
+      kkt.denseTriples() && (cones.onlyPower || cones.onlyExponential);
+  // Only a certificate retry keeps equilibration enabled. Shorter
+  // geometric steps can help when the homogeneous scale tends to zero.
+  const bool refineCorrector =
+      denseAsymmetric && (!restart || !o.equilibrate_enable);
   const bool mixed = !conic && !ranges.empty();
   // Only mix the matrix and RHS scales for systems containing both
   // equalities and inequalities. On recovery use the stricter RHS
