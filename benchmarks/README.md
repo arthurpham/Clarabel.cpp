@@ -177,7 +177,8 @@ within its existing budgets. It also checks the restored equations after
 presolve.
 
 In the early iterations of mixed QPs, the two predictor right-hand sides
-use the direct factor solve. The corrector retains iterative refinement.
+can use the direct factor solve when the static shift is within the
+feasibility tolerance. The corrector retains iterative refinement.
 Once the solver switches from its early normwise criterion to the strict
 right-hand-side test, the predictor also uses iterative refinement.
 

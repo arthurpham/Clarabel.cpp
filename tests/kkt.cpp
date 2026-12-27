@@ -162,6 +162,9 @@ void checkRefinementScale() {
         !v.isApprox(kkt.solve(b), 1e-14) ||
         !((u - a).norm() <= limit && (.01 * v - b).norm() <= limit))
       throw std::runtime_error("unrelated KKT diagonal masked a residual");
+    kkt.solvePair(a, u, b, v, true);
+    if ((u - a).norm() > limit || (.01 * v - b).norm() > limit)
+      throw std::runtime_error("large shift contaminated a predictor");
   }
 }
 

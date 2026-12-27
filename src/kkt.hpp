@@ -1107,14 +1107,20 @@ public:
     return result;
   }
   void solve(const V &rhs, V &result) { solvePanel<1>({&rhs}, {&result}); }
-  void solvePair(const V &a, V &u, const V &b, V &v) {
-    solvePanel<2>({&a, &b}, {&u, &v});
+  void solvePair(const V &a, V &u, const V &b, V &v,
+                 bool earlyPredictor = false) {
+    // A large regularization shift can swamp a weak pivot even when an
+    // unrelated diagonal makes the normwise residual appear small.
+    const double shift = opt.static_regularization_constant +
+                         opt.static_regularization_proportional * diagNorm;
+    const bool refine = !earlyPredictor || !diagNorm || shift > opt.tol_feas;
+    solvePanel<2>({&a, &b}, {&u, &v}, refine);
   }
 
 private:
   template <int Width>
   void solvePanel(std::array<const V *, Width> rhs,
-                  std::array<V *, Width> result) {
+                  std::array<V *, Width> result, bool refine = true) {
     Panel<Width> base(work.data(), Width, N), sol(x.data(), Width, N),
         res(residual.data(), Width, N), tmp(trial.data(), Width, N);
     // Cache the buffers across the permutation loops. The paired RHS
@@ -1130,11 +1136,7 @@ private:
     }
     auto *currentPoint = &sol, *candidatePoint = &tmp;
     substitute<Width>(sol.data());
-    // Early mixed-QP predictors only estimate the centering parameter
-    // and homogeneous direction. Refine the corrector that advances the
-    // iterate, and both solves once the outer residuals approach tolerance.
-    const bool earlyPredictor = Width == 2 && diagNorm > 0;
-    if (!earlyPredictor && opt.iterative_refinement_enable &&
+    if (refine && opt.iterative_refinement_enable &&
         opt.iterative_refinement_max_iter) {
       auto norm = computeResidual<Width>(sol, base, res);
       std::array<double, Width> tol, guard{};
