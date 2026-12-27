@@ -1,0 +1,103 @@
+name: Native x64 Clarabel.rs and Clarabel.cpp on Linux and Windows
+on:
+  push:
+    branches: [perf/x64-native-sweep]
+permissions:
+  contents: read
+env:
+  OPENBLAS_NUM_THREADS: 1
+  OMP_NUM_THREADS: 1
+  PYTHONUTF8: '1'
+defaults:
+  run:
+    shell: bash
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: qpsolvers/maros_meszaros_qpbenchmark
+          ref: afa738d9a66aca7f5ae223034c72f2e9c6866aff
+          path: maros-data
+          sparse-checkout: data
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build native C++ Release executables
+        run: |
+          mkdir -p bin/data
+          python -m pip install cmeel-eigen==3.4.1
+          prefix=$(python -c 'import sysconfig, pathlib; print((pathlib.Path(sysconfig.get_path("purelib")) / "cmeel.prefix").as_posix())')
+          target=()
+          dir=build
+          ext=""
+          if [[ "$RUNNER_OS" == Windows ]]; then target=(-A x64); dir=build/Release; ext=".exe"; fi
+          cmake -S . -B build "${target[@]}" -DCMAKE_PREFIX_PATH="$prefix" -DCMAKE_BUILD_TYPE=Release -DCLARABEL_EXPECTED_BITS=64 -DCLARABEL_REFERENCE_TESTS=ON
+          cmake --build build --parallel 3 --config Release --target benchmark_driver reference_driver
+          cp "$dir/benchmark_driver$ext" bin/benchmark_driver.exe
+          cp "$dir/reference_driver$ext" bin/reference_driver.exe
+          cp benchmarks/*.py bin/
+          cp maros-data/data/*.mat bin/data/
+      - name: Compile Rust Clarabel 0.11.1 for the same architecture
+        run: |
+          rustc -Vv
+          ext=""
+          if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
+          cargo build --manifest-path benchmarks/rust32/Cargo.toml --target-dir build-rust --release
+          cp build-rust/release/clarabel-reference32$ext bin/official.exe
+          bin/official.exe < /dev/null
+          cp benchmarks/rust32/Cargo.lock bin/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: drivers-${{ matrix.os }}
+          path: bin/
+          retention-days: 7
+  measure:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04]
+        size: [large, standard]
+        sample: [0, 1, 2]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: drivers-${{ matrix.os }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Identify CPU and install comparison tools
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            echo "CPU $(powershell.exe -NoProfile -Command '(Get-CimInstance Win32_Processor).Name' | head -1)"
+          else
+            echo "CPU $(lscpu | sed -n 's/^Model name: *//p' | head -1)"
+            chmod +x ./*.exe
+          fi
+          python -m pip install clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
+      - name: Alternate complete native setup and solve on the same host
+        run: python fullqp.py ${{ matrix.size }} ${{ matrix.sample }}
+      - name: Independently verify 20 difficult QPs
+        if: matrix.size == 'standard'
+        run: |
+          python optimality.py ./benchmark_driver.exe data --output bounds.csv
+          sed 's/^/BROW /' bounds.csv
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results-${{ matrix.os }}-${{ matrix.size }}-${{ matrix.sample }}
+          path: '*.csv'
+          retention-days: 30

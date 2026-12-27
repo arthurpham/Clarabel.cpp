@@ -13,7 +13,7 @@ type Problem = (
 );
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    assert_eq!(usize::BITS, 32, "expected a 32-bit Rust executable");
+    assert_eq!(usize::BITS, 64, "expected a 64-bit Rust executable");
     let mut data: Option<Problem> = None;
     let mut stdout = io::stdout().lock();
     for line in io::stdin().lock().lines() {
@@ -27,9 +27,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             verbose: false,
             max_threads: 1,
             direct_solve_method: "qdldl".into(),
-            time_limit: 120.,
+            time_limit: 360.,
             ..DefaultSettings::default()
         };
+        let run = std::panic::catch_unwind(|| -> Result<String, Box<dyn std::error::Error>> {
         let start = Instant::now();
         let mut solver = DefaultSolver::new(p, q, a, b, cones, settings)?;
         solver.solve();
@@ -44,7 +45,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             seconds,
             &s.x,
         );
-        writeln!(stdout, "{}", serde_json::to_string(&row)?)?;
+        Ok(serde_json::to_string(&row)?)
+        });
+        let result = match run {
+            Ok(answer) => answer?,
+            Err(panic) => {
+                if panic.downcast_ref::<&str>().copied() == Some("assertion failed: ζ > T::zero()") {
+                    String::from("panic")
+                } else {
+                    std::panic::resume_unwind(panic)
+                }
+            }
+        };
+        writeln!(stdout, "{}", result)?;
         stdout.flush()?;
     }
     Ok(())
