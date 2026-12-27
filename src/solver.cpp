@@ -204,6 +204,17 @@ template <> void DefaultSolver<double>::solve() {
       return;
     }
   }
+  // Check exact contradictions before a small relative residual can
+  // mask them, including on the direct small equality path.
+  if (!conic && m && o.presolve_enable && !termination_callback && !o.verbose &&
+      o.max_iter && elapsed() < o.time_limit &&
+      std::none_of(cone_specs.begin(), cone_specs.end(), [](const auto &c) {
+        return c.dim && c.kind != ConeKind::Zero;
+      }) && equality_certificate()) {
+    I.linsolver.name = "presolve";
+    I.solve_time = elapsed();
+    return;
+  }
   if (!conic && o.presolve_enable &&
       (n >= 64 || m >= 64 ||
        (m && P.nonZeros() <= n && A.nonZeros() / m < 2 &&
@@ -413,6 +424,15 @@ DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
                              o.max_iter >= 2 * stallThreshold &&
                              !termination_callback && !o.verbose;
   bool fixedTau = false;
+  // An equality QP has a linear optimality system. If its initial
+  // factorization fails or the initial point misses the original-unit
+  // checks, try a pivoted solve before entering the embedding.
+  auto recover = [&] {
+    return !conic && ranges.empty() && m && I.iterations == first &&
+           o.presolve_enable && !o.verbose && !termination_callback &&
+           first < o.max_iter && elapsed() < o.time_limit &&
+           recover_equalities();
+  };
   try {
     V X(n), Z(m), S(m);
     if (conic) {
@@ -624,6 +644,8 @@ DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
       }
       if (kkt.narrowEqualities())
         return Retry::Ordering;
+      if (recover())
+        return Retry::Done;
       // Normalize separating rays to b'z = -1 or q'x = -1.
       // As in Clarabel.rs, allow transient large ratios during convergence.
       // Check rays in both equilibrated and original coordinates. A large
@@ -814,6 +836,8 @@ DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
   } catch (Failure &) {
     if (kkt.narrowEqualities())
       return Retry::Ordering;
+    if (!validIterate && recover())
+      return Retry::Done;
     I.status = Status::NumericalError;
   }
   if ((I.status == Status::MaxIterations || I.status == Status::MaxTime ||
@@ -829,39 +853,15 @@ DefaultSolver<double>::solve_ipm(bool restart, double alreadyElapsed,
     else if (reducedStatus == Status::DualInfeasible)
       I.status = Status::AlmostDualInfeasible;
   }
-  // Large multipliers on contradictory equations can stall the embedding.
-  // Check whether the two dominant entries alone give an exact Farkas
-  // witness. Require identical or opposite rows in the input matrix.
-  // Accepting nearly dependent rows can reject a feasible large solution.
-  if (!conic && ranges.empty() && m >= 2 && o.presolve_enable &&
-      validIterate && I.iterations && elapsed() < o.time_limit &&
-      (I.status == Status::AlmostSolved || I.status == Status::MaxIterations ||
-       I.status == Status::InsufficientProgress ||
-       I.status == Status::NumericalError)) {
-    Eigen::Index i, j;
-    V ray = z.cwiseAbs();
-    ray.maxCoeff(&i);
-    ray[i] = 0;
-    ray.maxCoeff(&j);
-    ray.setZero();
-    ray[i] = 1;
-    ray[j] = std::signbit(z[i]) == std::signbit(z[j]) ? 1 : -1;
-    const double gap = -b.dot(ray);
-    if (i != j && std::isfinite(gap) && std::abs(gap) > o.tol_infeas_abs &&
-        (A.transpose() * ray).cwiseAbs().maxCoeff() == 0) {
-      const V normalized = ray / gap;
-      const V scaled = normalized.cwiseQuotient(sc.e);
-      const double fz = f.dot(scaled);
-      if (fz < -o.tol_infeas_abs && std::isfinite(fz) &&
-          std::abs(1 + b.dot(normalized)) <= o.tol_infeas_rel &&
-          norm2(B.transpose() * scaled) <= -fz * o.tol_infeas_rel &&
-          norm2(A.transpose() * normalized) == 0) {
-        z = ray;
-        I.res_primal_inf = 0;
-        I.status = Status::PrimalInfeasible;
-      }
-    }
-  }
+  // A trace or disabled presolve skips the early certificate check.
+  // Validate a proposed solution without replaying the initial iterate.
+  if (!conic && ranges.empty() && m &&
+      ((o.presolve_enable && (termination_callback || o.verbose)) ||
+       (!o.presolve_enable && (I.status == Status::Solved ||
+                              I.status == Status::AlmostSolved))) &&
+      o.max_iter && I.status != Status::CallbackTerminated &&
+      elapsed() < o.time_limit && equality_certificate())
+    return Retry::Done;
   if (I.status == Status::AlmostPrimalInfeasible ||
       I.status == Status::PrimalInfeasible) {
     z /= -b.dot(z);

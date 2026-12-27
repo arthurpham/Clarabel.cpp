@@ -1,4 +1,4 @@
-name: Validate equality fallback with native Rust and main across four targets
+name: Measure equality certificates and singular recovery against main and Rust
 on:
   push:
     branches: [perf/x64-native-sweep]
@@ -50,7 +50,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 52105377173
+          run-id: 52106049412
           name: drivers-${{ matrix.os }}-${{ matrix.bits }}
           path: bin
       - name: Pair the new build with the previous main and Rust executables
@@ -58,6 +58,8 @@ jobs:
           run=build
           ext=""
           if [[ "$RUNNER_OS" == Windows ]]; then run=build/Release; ext=".exe"; fi
+          cp bin/benchmark_driver.exe bin/baseline.exe
+          cp bin/reference_driver.exe bin/base_ref.exe
           cp "$run/benchmark_driver$ext" bin/benchmark_driver.exe
           cp "$run/reference_driver$ext" bin/reference_driver.exe
       - uses: actions/upload-artifact@v4
