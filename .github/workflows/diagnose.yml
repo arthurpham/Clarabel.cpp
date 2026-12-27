@@ -1,0 +1,48 @@
+name: Audit known conic optima and infeasibility rays
+on:
+  push:
+    branches: [perf/conic-residuals]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            bits: 64
+    runs-on: ${{ matrix.os }}
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      OMP_NUM_THREADS: 1
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52162745282
+          name: verified-${{ matrix.os }}-${{ matrix.bits }}
+          path: bin
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          chmod +x bin/reference_driver.exe
+          python -m pip install clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
+          python benchmarks/cone_stress.py bin/reference_driver.exe --count 10000
+      - if: always()
+        run: |
+          awk -F, '$4!="pass"{print $1,$3,$4,$5}' cone-stress.csv | sort | uniq -c
+          awk -F, '$4!="pass" && $2<270{print}' cone-stress.csv | head -80
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cone-witnesses-${{ matrix.bits }}
+          path: cone-stress.csv

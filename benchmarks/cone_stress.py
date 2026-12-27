@@ -124,7 +124,7 @@ def check(data, status, value, dual_value, rp, rd, x, z, s, reference=False):
     return "pass"
 
 
-def compare(driver, data, settings):
+def compare(driver, data, settings, family, idx):
     cones, p, q, a, b, expected, _ = data
     specs, types = zip(*cones)
     pp = np.triu(p)
@@ -137,6 +137,13 @@ def compare(driver, data, settings):
     code = int(row[0])
     status = STATUSES[code - 1] if 1 <= code <= 3 else str(code)
     cpp = check(data, status, *row[1:5], x, z, s)
+    if cpp != "pass":
+        print(f"UNMET {family} {idx} {cpp} {expected} {status} {int(row[5])} {len(q)} {specs} {optimum} {row[1:5]}")
+        print(f"RAY {family} {idx} {b @ z} {np.linalg.norm(a.T @ z)} {q @ x} {np.linalg.norm(p @ x)} {np.linalg.norm(a @ x + s)} {s@z}")
+        print(f"DUAL {family} {idx} {z.tolist()}")
+        print(f"SLACK {family} {idx} {s.tolist()}")
+        print(f"DATA {family} {idx} {a.tolist()} {b.tolist()} {p.tolist()} {q.tolist()}")
+    return [expected, cpp, status, int(row[5]), 'skip', '', 0]
     ref = cb.DefaultSolver(csc_matrix(pp), q, csc_matrix(a), b, list(types), settings).solve()
     rust = check(data, str(ref.status), ref.obj_val, ref.obj_val_dual, ref.r_prim,
                  ref.r_dual, np.array(ref.x), np.array(ref.z), np.array(ref.s), True)
@@ -163,7 +170,7 @@ def main():
         for family in FAMILIES:
             cpp, rust = Counter(), Counter()
             for i in range(args.count):
-                row = compare(driver, problem(family, i), settings)
+                row = compare(driver, problem(family, i), settings, family, i)
                 writer.writerow([family, i, *row])
                 cpp[row[1]] += 1
                 rust[row[4]] += 1
