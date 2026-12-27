@@ -1,0 +1,76 @@
+name: Check ClangCL x64 paired timings
+on:
+  push:
+    branches: [perf/check-x64-clang]
+permissions:
+  contents: read
+
+jobs:
+  paired:
+    name: Compare with ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            toolchain: x64-ClangCL
+            label: main
+            ref: f0900bb22dfa893178e48c9ab1ba19c747dcf6f5
+          - os: windows-2022
+            toolchain: x64-ClangCL
+            label: recovery
+            ref: 17d98b45a67af4ec28d29b328e0b7ebb6189cd58
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          path: baseline
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: qpsolvers/maros_meszaros_qpbenchmark
+          ref: afa738d9a66aca7f5ae223034c72f2e9c6866aff
+          path: maros-data
+          sparse-checkout: data
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build both revisions on this runner
+        run: |
+          python -m pip install cmeel-eigen==3.4.1 clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
+          prefix=$(python -c 'import sysconfig, pathlib; print((pathlib.Path(sysconfig.get_path("purelib")) / "cmeel.prefix").as_posix())')
+          bits=64
+          case "${{ matrix.toolchain }}" in
+            Win32-MSVC)    target=(-A Win32); bits=32 ;;
+            Win32-ClangCL) target=(-A Win32 -T ClangCL); bits=32 ;;
+            x64-ClangCL)   target=(-A x64 -T ClangCL) ;;
+            x64-GCC)       target=() ;;
+          esac
+          for src in baseline .; do
+            git -C "$src" rev-parse HEAD
+            cmake -S "$src" -B "$src/build" "${target[@]}" -DCMAKE_PREFIX_PATH="$prefix" \
+              -DCMAKE_BUILD_TYPE=Release -DCLARABEL_EXPECTED_BITS="$bits" -DCLARABEL_REFERENCE_TESTS=ON
+            cmake --build "$src/build" --config Release --parallel 3 --target benchmark_driver reference_driver
+          done
+      - name: Alternate solves and verify accuracy
+        run: |
+          echo "CPU $(powershell.exe -NoProfile -Command '(Get-CimInstance Win32_Processor).Name' | head -1)"
+          dir=build
+          if [[ "$RUNNER_OS" == Windows ]]; then dir=build/Release; fi
+          python benchmarks/compare_builds.py "baseline/$dir" "$dir" maros-data/data --repeats 72
+      - uses: actions/upload-artifact@v4
+        with:
+          name: paired-clang-${{ matrix.label }}
+          path: comparison.csv
