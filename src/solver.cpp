@@ -11,6 +11,13 @@ using namespace detail;
 using Status = SolverStatus;
 namespace {
 constexpr unsigned stallThreshold = 32;
+// Only these cone types have a dual membership check for projected rays.
+bool smallConeSystem(const std::vector<SupportedConeT<>> &cones, int n, int m) {
+  return n <= 128 && m <= 128 - n &&
+         std::none_of(cones.begin(), cones.end(), [](const auto &c) {
+           return c.kind == ConeKind::GenPower || c.kind == ConeKind::PSDTriangle;
+         });
+}
 bool finite(const M &a) { return finiteEntries(a.valuePtr(), a.nonZeros()); }
 template <class Derived> double norm2(const Eigen::MatrixBase<Derived> &a) {
   const double n = a.norm();
@@ -265,7 +272,8 @@ template <> void DefaultSolver<double>::solve() {
   // Keep the iteration and time budgets across recovery attempts. A
   // second stall can require scaling the RHS on QPs or geometric
   // backtracking on an asymmetric cone approaching a ray.
-  for (int pass = 0; next == Retry::Recovery && pass < 2 &&
+  const bool small = next == Retry::SmallConic;
+  for (int pass = 0; (small || next == Retry::Recovery) && pass < 2 &&
                      I.iterations < o.max_iter && elapsed() < o.time_limit;
        ++pass) {
     const bool ray = I.status == Status::AlmostPrimalInfeasible ||
@@ -274,9 +282,10 @@ template <> void DefaultSolver<double>::solve() {
         I.status != Status::InsufficientProgress &&
         I.status != Status::AlmostSolved && !(conic && ray))
       break;
-    if (pass && conic && I.ktratio <= 1)
+    if (pass && conic &&
+        (small ? o.max_step_fraction <= .95 : I.ktratio <= 1))
       break;
-    const bool conservative = ray || pass;
+    const bool conservative = (ray && !small) || pass;
     // For overdetermined active faces, first try a few Newton corrections.
     // Keep callbacks on the ordinary iterates and charge every correction
     // to the same iteration and time budgets as the restart.
@@ -314,15 +323,33 @@ template <> void DefaultSolver<double>::solve() {
     // When multiple cone faces are active, even moderate differences
     // in the equilibration factors can magnify cancellation. Retry in
     // original units while retaining the same termination tolerances.
-    if (conic && !conservative) {
+    if (conic && (small || !conservative)) {
       retry.equilibrate_enable = false;
-      // Leave a larger margin from the boundary on the recovery pass.
-      retry.max_step_fraction = std::min(o.max_step_fraction, .95);
+      // On small sparse systems first change only the scaling. A shorter
+      // step can stall unnecessarily on a mixed cone boundary.
+      if (!small || pass) {
+        retry.max_step_fraction = std::min(o.max_step_fraction, .95);
+        // Near an optimum the diagonal shift can dominate a nearly
+        // active direction. On the final small-system retry reduce the
+        // shift, keeping the usual pivot safeguards and refinement.
+        if (small && pass && previous.status == Status::AlmostSolved &&
+            o.static_regularization_enable && o.dynamic_regularization_enable)
+          retry.static_regularization_constant *= .01;
+      } else if (o.max_step_fraction > .95 &&
+                 o.max_iter - I.iterations >= 2 * stallThreshold) {
+        // An unscaled iterate may keep making tiny improvements without
+        // reaching a certificate. Reserve iterations for a damped retry.
+        retry.max_iter = I.iterations + (o.max_iter - I.iterations) / 2;
+      }
     }
     const auto attempt = pass && !conic ? IpmMode::ScaleRhs : IpmMode::Recovery;
     const auto result = solve_ipm(attempt, elapsed(), retry);
     if (!conic)
       next = result;
+    // Only the local attempt reached its limit. The outer loop still
+    // enforces both caller-supplied budgets before the next attempt.
+    if (I.status == Status::MaxIterations && retry.max_iter < o.max_iter)
+      I.status = Status::InsufficientProgress;
     if (preserve && (I.status == Status::NumericalError ||
                      I.status == Status::InsufficientProgress ||
                      I.status == Status::MaxTime ||
@@ -408,8 +435,8 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
           mode == IpmMode::Automatic && !conic && ranges.empty());
   const bool denseAsymmetric =
       kkt.denseTriples() && (cones.onlyPower || cones.onlyExponential);
-  // Only a certificate retry keeps equilibration enabled. Shorter
-  // geometric steps can help when the homogeneous scale tends to zero.
+  // On large dense certificate retries keep equilibration enabled.
+  // Geometric steps can help when the homogeneous scale tends to zero.
   const bool refineCorrector =
       denseAsymmetric && (!restart || !o.equilibrate_enable);
   const bool mixed = !conic && !ranges.empty();
@@ -417,7 +444,12 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
   // equalities and inequalities. On recovery use the stricter RHS
   // criterion. The outer original-coordinate checks always apply.
   bool normwise = mixed && !restart && degree <= m;
-  const bool canRestart = !restart && (mixed || denseAsymmetric) &&
+  // Small conic systems can also stall near a face or a separating ray.
+  // Leave observed iterations and short custom budgets uninterrupted.
+  const bool smallConic = conic && !termination_callback && !o.verbose &&
+                          o.max_iter - first >= 2 * stallThreshold &&
+                          smallConeSystem(cone_specs, n, m);
+  const bool canRestart = !restart && (mixed || denseAsymmetric || smallConic) &&
                           o.equilibrate_enable && o.equilibrate_max_iter;
   // Reserve a full stall window for each pass. Observers keep the
   // ordinary iteration trace and custom limits keep their budget.
@@ -896,13 +928,17 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
   // A stalled embedding may have a useful separating direction even
   // if cancellation prevents the homogeneous ratio from growing. Try
   // a bounded projection before discarding the iterate on a restart.
-  if (mixed && !fixedTau && !termination_callback && !o.verbose &&
+  const bool conicRay = smallConic && I.ktratio > 1;
+  if ((mixed || conicRay) && !fixedTau && !termination_callback && !o.verbose &&
       (I.status == Status::InsufficientProgress ||
        I.status == Status::NumericalError) &&
       I.iterations > first && I.iterations < o.max_iter &&
       elapsed() < o.time_limit) {
     for (bool primal : {true, false}) {
-      if (!polishQpRay(P, q, A, b, inequality, sc, o, primal, x, s, z))
+      if (conicRay && !primal)
+        break;
+      if (!polishQpRay(P, q, A, b, inequality, sc, o, primal, x, s, z,
+                       conicRay ? &cone_specs : nullptr))
         continue;
       I.status = primal ? Status::PrimalInfeasible : Status::DualInfeasible;
       if (primal)
@@ -944,6 +980,8 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
   I.solve_time = elapsed();
   if (fixedTau && I.status != Status::Solved)
     return Retry::Embedding;
+  if (canRestart && smallConic && !denseAsymmetric)
+    return Retry::SmallConic;
   return canRestart || retryRows ? Retry::Recovery : Retry::Done;
 }
 } // namespace clarabel

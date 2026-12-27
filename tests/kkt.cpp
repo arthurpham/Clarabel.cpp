@@ -43,6 +43,38 @@ void checkRayProjection() {
     throw std::runtime_error("rounded slack hides certificate error");
 }
 
+// Construct A so that A'z = 0 and b'z = -1 exactly. The sign of the
+// projection then depends on membership of the nonlinear dual block.
+void checkConicProjection() {
+  const DefaultSettings<> opt;
+  const std::vector<bool> rows(3, false);
+  auto check = [&](const SupportedConeT<> &cone, const Eigen::Vector3d &ray,
+                   bool expected) {
+    std::vector<SupportedConeT<>> cones{cone};
+    M A(3, 2), P(2, 2);
+    A.insert(0, 0) = -ray[1] / ray[0];
+    A.insert(1, 0) = 1.;
+    A.insert(0, 1) = -ray[2] / ray[0];
+    A.insert(2, 1) = 1.;
+    V x = V::Zero(2), q = x, s = V::Zero(3), b = s, z = ray;
+    b[0] = -1. / ray[0];
+    M H = P, B = A;
+    V g = q, f = b;
+    Scaling sc(H, g, B, f, opt);
+    const bool found =
+        polishQpRay(P, q, A, b, rows, sc, opt, true, x, s, z, &cones);
+    if (found != expected || (!found && (z - ray).squaredNorm() != 0.))
+      throw std::runtime_error("projected certificate dual cone membership");
+  };
+  check(SecondOrderConeT<>(3), {1., .5, .5}, true);
+  // The exact squared tail exceeds one by about 9.2e-17.
+  check(SecondOrderConeT<>(3), {1., .587851776217576, .808968657735169}, false);
+  check(ExponentialConeT<>(), {-1., 0., 1.}, true);
+  check(ExponentialConeT<>(), {-1., -1., 1.}, false);
+  check(PowerConeT<>(.5), {.5, .5, .5}, true);
+  check(PowerConeT<>(.5), {.5, .5, 1.}, false);
+}
+
 // Exercise both Ruiz limits, a stored zero and a structurally empty row.
 // Extreme inequalities should not trigger the separate equality scaling.
 void checkEquilibrationBounds() {
@@ -493,6 +525,7 @@ void checkPair(int n, unsigned refinements, bool expanded) {
 
 int main() {
   checkRayProjection();
+  checkConicProjection();
   checkEquilibrationBounds();
   checkMixedScaling();
   checkStandardFormSigns();

@@ -123,7 +123,7 @@ template <class T = double> class DefaultSolver {
   bool check_qp_solution(const V &px, const V &ax, const V &atz, double tau,
                          double costScale);
   bool accept_reduced(const DefaultInfo<T> &info, const V &px, const V &ax);
-  enum class Retry { Done, Ordering, Embedding, Recovery };
+  enum class Retry { Done, Ordering, Embedding, Recovery, SmallConic };
   enum class IpmMode { Automatic, Standard, Recovery, ScaleRhs };
   Retry solve_ipm(IpmMode, double alreadyElapsed, const DefaultSettings<> &);
   bool dropped_zeros = false;
