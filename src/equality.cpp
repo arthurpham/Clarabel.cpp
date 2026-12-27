@@ -1,9 +1,77 @@
 #include "clarabel.hpp"
+#include <Eigen/LU>
 #include <Eigen/SparseLU>
 #include <algorithm>
 #include <cmath>
 
 namespace clarabel {
+namespace {
+// On a failed small solve, use a nullspace basis only to propose rays.
+// Require exact products and additions in the unscaled identities. A
+// tiny lost coefficient can distinguish a feasible problem from a ray.
+template <class T>
+bool exactDot(const T &row, const Eigen::VectorXd &v, double &sum) {
+  sum = 0.;
+  for (int j = 0; j < v.size(); ++j) {
+    if (v[j] == 0 || row[j] == 0)
+      continue;
+    const double term = row[j] * v[j];
+    // Keep any nonzero error in the product representable by the FMA.
+    constexpr double floor = 4 * std::numeric_limits<double>::min() /
+                             std::numeric_limits<double>::epsilon();
+    if (!std::isfinite(term) || std::abs(term) <= floor ||
+        std::fma(row[j], v[j], -term) != 0)
+      return false;
+    const double next = sum + term;
+    // Subtract the larger addend to recover the rounding error (FastTwoSum).
+    if (std::abs(term) > std::abs(sum) ? next - term != sum
+                                       : next - sum != term)
+      return false;
+    sum = next;
+  }
+  return std::isfinite(sum);
+}
+
+bool nullRay(const Eigen::MatrixXd &matrix, const Eigen::VectorXd &linear,
+             const DefaultSettings<> &opt, Eigen::VectorXd &result) {
+  Eigen::FullPivLU<Eigen::MatrixXd> lu(matrix);
+  lu.setThreshold(0.);
+  if (lu.rank() == matrix.cols())
+    return false;
+  const Eigen::MatrixXd basis = lu.kernel();
+  for (int j = 0; j < basis.cols(); ++j) {
+    Eigen::VectorXd v = basis.col(j);
+    // Recover small integer ratios where a fractional column in the
+    // computed basis would lose accuracy in the normalizing dot product.
+    double divisor = 1.;
+    for (double a : v)
+      if (a)
+        divisor = std::min(divisor, std::abs(a));
+    v /= divisor;
+    double gap;
+    if (!v.allFinite() || !exactDot(linear, v, gap) ||
+        std::abs(gap) <= opt.tol_infeas_abs * v.lpNorm<Eigen::Infinity>())
+      continue;
+    bool valid = true;
+    for (int i = 0; i < matrix.rows(); ++i) {
+      double dot;
+      if (!exactDot(matrix.row(i), v, dot) || dot != 0.) {
+        valid = false;
+        break;
+      }
+    }
+    if (!valid)
+      continue;
+    v /= -gap;
+    if (v.allFinite() && std::abs(1. + linear.dot(v)) <= opt.tol_infeas_rel) {
+      result.swap(v);
+      return true;
+    }
+  }
+  return false;
+}
+} // namespace
+
 // Zero rows, contradictory signed copies and free linear directions
 // can be hidden by residuals relative to a much larger RHS or cost.
 template <> bool DefaultSolver<double>::equality_certificate() {
@@ -240,6 +308,35 @@ template <> bool DefaultSolver<double>::recover_equalities() {
     return true;
   // A tiny independent column can be essential for feasibility. If the
   // coupling suppressed it, try the original KKT matrix without damping.
-  return attempt(system.topLeftCorner(size, size));
+  if (attempt(system.topLeftCorner(size, size)))
+    return true;
+  // Bound the dense work. A primal certificate is in ker(A'), and a
+  // dual certificate is in ker(P) intersected with ker(A).
+  if (size > 128)
+    return false;
+  V ray;
+  if (nullRay(Eigen::MatrixXd(A.transpose()), b, settings, ray) &&
+      (A.transpose() * ray).isZero(0.)) {
+    z = ray;
+    x.setZero();
+    stats.status = SolverStatus::PrimalInfeasible;
+    stats.res_primal_inf = 0.;
+  } else {
+    Eigen::MatrixXd stacked(size, n);
+    stacked.topRows(n) = P;
+    stacked.bottomRows(m) = A;
+    if (!nullRay(stacked, q, settings, ray) || !(P * ray).isZero(0.) ||
+        !(A * ray).isZero(0.))
+      return false;
+    x = ray;
+    z.setZero();
+    stats.status = SolverStatus::DualInfeasible;
+    stats.res_dual_inf = 0.;
+  }
+  s.setZero();
+  stats.linsolver = {};
+  stats.linsolver.name = "presolve";
+  stats.cost_primal = stats.cost_dual = NAN;
+  return true;
 }
 } // namespace clarabel
