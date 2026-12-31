@@ -372,26 +372,37 @@ bool boxRay(const M &A, const V &b, const std::vector<bool> &inequality,
   return false;
 }
 
-// Distinct rightmost nonzeros give a triangular submatrix. The rows
+// Distinct rightmost or leftmost nonzeros give a triangular submatrix. The rows
 // are independent and every RHS is attainable, even as equalities.
 bool independentRows(const M &A) {
   if (A.rows() > A.cols())
     return false;
-  std::vector<unsigned char> used(A.rows());
-  int left = A.rows();
-  for (int j = A.cols(); j-- > 0 && left;) {
-    bool pivot = false;
-    for (M::InnerIterator a(A, j); a; ++a) {
-      if (!a.value() || used[a.row()])
-        continue;
-      if (pivot)
-        return false;
-      pivot = true;
-      used[a.row()] = 1;
-      --left;
+  auto triangular = [&](auto &used, bool reverse) {
+    int left = A.rows();
+    for (int k = 0; k < A.cols() && left; ++k) {
+      const int j = reverse ? A.cols() - 1 - k : k;
+      bool pivot = false;
+      for (M::InnerIterator a(A, j); a; ++a) {
+        if (!a.value() || used[a.row()])
+          continue;
+        if (pivot)
+          return false;
+        pivot = true;
+        used[a.row()] = 1;
+        --left;
+      }
     }
+    return !left;
+  };
+  if (A.cols() <= 64) {
+    std::array<unsigned char, 64> seen{};
+    if (triangular(seen, true))
+      return true;
+    seen.fill(0);
+    return triangular(seen, false);
   }
-  return !left;
+  std::vector<unsigned char> used(A.rows());
+  return triangular(used, true);
 }
 
 using DenseRows =
@@ -498,7 +509,7 @@ bool threeRowRay(const M &A, const V &b, const std::vector<bool> &inequality,
       {std::numeric_limits<double>::epsilon(), o.tol_feas, o.tol_infeas_abs});
   const int m = A.rows(), n = A.cols();
   constexpr int limit = 64;
-  if (m < 3 || n < 2 || m + n > limit)
+  if (m < 3 || n < 2 || m + n > limit || independentRows(A))
     return false;
   // At a proposed solution only inequalities close to their boundary
   // are likely to participate. This filters candidates, never proofs.

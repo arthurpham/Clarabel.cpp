@@ -168,10 +168,12 @@ starts with the equalities, adds violated inequalities and releases
 constraints with negative multipliers. Each proposed optimum must pass
 the condition bound, ordinary and compensated checks of every original
 equation, sign checks and the original gap test. A successful direct
-solve reports zero iterations and `"lu"`. The interior-point method
-handles singular systems and cases where the search finds no verified
-optimum. Callbacks, verbose output and iteration limits below eight
-skip this search.
+solve reports zero iterations and `"lu"`. If adding inequalities fixes
+a vertex with additional tight rows, the solver keeps the full QDLDL
+system to preserve the multiplier split and factor statistics.
+The interior-point method also handles cases where the search finds
+no verified optimum. Callbacks, verbose output and iteration limits
+below eight skip this search.
 
 For large second-order and generalized power cones, presolve can rotate
 constant tail coordinates onto one axis. Their Euclidean norm gives the

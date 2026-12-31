@@ -526,6 +526,19 @@ void smallActiveSet() {
   check(!linear.info().iterations && linear.solution().z[0] == 1. &&
             (linear.solution().x - Eigen::Vector2d(2., 1.)).isZero(0.),
         "bound on a variable with linear cost");
+
+  // Both bounds are tight at x = 1. Keeping just the upper bound
+  // would discard the other multiplier and the full QDLDL diagnostics.
+  M D(1, 1), C(2, 1);
+  D.insert(0, 0) = C.insert(0, 0) = 1.;
+  C.insert(1, 0) = -1.;
+  DefaultSolver<> fixed(D, V::Constant(1, -2.), C, Eigen::Vector2d(1., -1.),
+                        {NonnegativeConeT<>(2)});
+  solved(fixed);
+  check(fixed.info().linsolver.name == ClarabelDirectSolveMethods::QDLDL &&
+            fixed.info().linsolver.nnzA == 5 &&
+            std::abs(fixed.solution().x[0] - 1.) < 1e-8,
+        "degenerate vertex lost the full factorization");
 }
 
 void certificates() {

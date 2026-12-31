@@ -799,6 +799,15 @@ template <> bool DefaultSolver<double>::solve_small_active() {
       selected[add] = true;
       continue;
     }
+    // When inequalities enter the basis and fix a vertex, every extra
+    // tight row has a dependent normal. Leave the multiplier split
+    // and factor diagnostics to the full sparse solver. The initial
+    // equality solution needs no inequality multipliers.
+    if (attempt && count == n) {
+      for (int i = 0; i < m; ++i)
+        if (!selected[i] && b[i] - ax[i] <= rowTolerance(i))
+          return false;
+    }
     const V px = P * x, atz = A.transpose() * z;
     detail::CompensatedDot primal[64];
     for (int i = 0; i < m; ++i) {
