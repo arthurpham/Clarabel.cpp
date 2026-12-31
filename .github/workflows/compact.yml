@@ -1,83 +1,98 @@
-name: Verify compact symbolic factors on Windows
+name: Verify the compact factor candidate across six targets
 on:
   push:
     branches: [perf/compact-factor]
 permissions:
   contents: read
   actions: read
+env:
+  OPENBLAS_NUM_THREADS: 1
+  OMP_NUM_THREADS: 1
+  MKL_NUM_THREADS: 1
+  PYTHONUTF8: '1'
+defaults:
+  run:
+    shell: bash
 jobs:
   build:
     strategy:
       fail-fast: false
       matrix:
-        tool: [MSVC32, Clang64]
-        variant: [simple, dispatch, compact]
-    runs-on: windows-2022
-    timeout-minutes: 18
-    defaults:
-      run:
-        shell: bash
+        tool: [MSVC32, MSVC64, Clang64, Clang32, GCC32, GCC64]
+    runs-on: ${{ startsWith(matrix.tool, 'GCC') && 'ubuntu-24.04' || 'windows-2022' }}
+    timeout-minutes: 22
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: e4f2d49f8c7ab190711aaeecec29444fe632081f
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: a5c2e700ba7fb30f2400a4444a7412f82f63f56a
+          path: candidate
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: |
+      - if: matrix.tool == 'GCC32'
+        run: sudo apt-get update && sudo apt-get install -y g++-multilib
+      - name: Compile the same targets on both revisions
+        run: |
           python -m pip install cmeel-eigen==3.4.1
           prefix=$(python -c 'import sysconfig, pathlib; print((pathlib.Path(sysconfig.get_path("purelib")) / "cmeel.prefix").as_posix())')
           case ${{ matrix.tool }} in
             MSVC32) target=(-A Win32); bits=32 ;;
+            MSVC64) target=(-A x64); bits=64 ;;
+            Clang32) target=(-A Win32 -T ClangCL); bits=32 ;;
             Clang64) target=(-A x64 -T ClangCL); bits=64 ;;
+            GCC32) target=(-DCMAKE_CXX_FLAGS="-m32 -msse2 -mfpmath=sse"); bits=32 ;;
+            GCC64) target=(); bits=64 ;;
           esac
-          python variants.py ${{ matrix.tool }}
-          cp "variants/${{ matrix.variant }}.hpp" src/kkt.hpp
-          cmake -S . -B build "${target[@]}" -DCMAKE_PREFIX_PATH="$prefix" -DCMAKE_BUILD_TYPE=Release -DCLARABEL_EXPECTED_BITS="$bits" -DCLARABEL_REFERENCE_TESTS=ON
-          cmake --build build --parallel 3 --config Release --target benchmark_driver reference_driver kkt_tests
-          ctest --test-dir build -C Release -R '^kkt$' --output-on-failure
+          for rev in base candidate; do
+            git -C "$rev" rev-parse HEAD
+            cmake -S "$rev" -B "$rev/build" "${target[@]}" -DCMAKE_PREFIX_PATH="$prefix" -DCMAKE_BUILD_TYPE=Release -DCLARABEL_EXPECTED_BITS="$bits" -DCLARABEL_REFERENCE_TESTS=ON
+            cmake --build "$rev/build" --parallel 3 --config Release --target benchmark_driver reference_driver kkt_tests
+            ctest --test-dir "$rev/build" -C Release -R '^kkt$' --output-on-failure
+            mkdir -p "bin/$rev"
+            if [[ "$RUNNER_OS" == Windows ]]; then
+              cp "$rev/build/Release/"*driver.exe "bin/$rev/"
+            else
+              cp "$rev/build/"*driver "bin/$rev/"
+            fi
+          done
       - uses: actions/upload-artifact@v4
         with:
-          name: drivers-${{ matrix.tool }}-${{ matrix.variant }}
-          path: build/Release/*driver.exe
-          retention-days: 5
+          name: drivers-${{ matrix.tool }}
+          path: bin
+          retention-days: 7
   measure:
     needs: build
     strategy:
       fail-fast: false
       matrix:
-        tool: [MSVC32, Clang64]
-        replica: [1, 2, 3]
-        exclude:
-          - {tool: Clang64, replica: 3}
-    runs-on: windows-2022
-    timeout-minutes: 15
-    env:
-      OPENBLAS_NUM_THREADS: 1
-      OMP_NUM_THREADS: 1
-      MKL_NUM_THREADS: 1
-      PYTHONUTF8: '1'
-    defaults:
-      run:
-        shell: bash
+        tool: [MSVC32, MSVC64, Clang64, Clang32, GCC32, GCC64]
+        replica: [1]
+        include:
+          - {tool: MSVC32, replica: 2}
+          - {tool: MSVC32, replica: 3}
+          - {tool: Clang64, replica: 2}
+    runs-on: ${{ startsWith(matrix.tool, 'GCC') && 'ubuntu-24.04' || 'windows-2022' }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
+          name: drivers-${{ matrix.tool }}
+      - uses: actions/download-artifact@v4
+        if: matrix.tool == 'Clang64'
+        with:
           github-token: ${{ github.token }}
           run-id: 52916960320
-          pattern: drivers-${{ matrix.tool }}-*
-      - uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: 52917849504
-          name: drivers-${{ matrix.tool }}-triple
-          path: triple
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: drivers-${{ matrix.tool }}-*
+          name: drivers-Clang64-old
+          path: old
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
@@ -87,18 +102,29 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Time the builds in balanced alternating order
+      - if: matrix.tool == 'GCC32'
+        run: sudo apt-get update && sudo apt-get install -y g++-multilib
+      - name: Check identical outputs for every paired solve
         run: |
-          echo "CPU $(powershell.exe -NoProfile -Command '(Get-CimInstance Win32_Processor).Name' | head -1)"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            echo "CPU $(powershell.exe -NoProfile -Command '(Get-CimInstance Win32_Processor).Name' | head -1)"
+          else
+            echo "CPU $(lscpu | grep 'Model name:' | cut -d: -f2 | xargs)"
+            chmod +x base/*driver candidate/*driver
+          fi
           python -m pip install clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
-          for dir in drivers-${{ matrix.tool }}-*; do mv "$dir" "${dir#drivers-${{ matrix.tool }}-}"; done
           mv bin/data data
-          case ${{ matrix.tool }} in
-            MSVC32) python -u benchmarks/time_variants.py 36 base pack triple simple dispatch compact ;;
-            Clang64) python -u benchmarks/time_variants.py 36 base old triple simple dispatch compact ;;
-          esac
+          other=()
+          if [[ "${{ matrix.tool }}" == Clang64 ]]; then other=(old); fi
+          python -u benchmarks/time_variants.py 72 base candidate "${other[@]}"
+      - if: matrix.tool == 'MSVC32'
+        name: Alternate native Rust and both MSVC builds
+        run: |
+          python benchmarks/compare_qp32.py base/benchmark_driver.exe candidate/benchmark_driver.exe bin/official.exe data --cases QISRAEL PRIMAL1 QSC205 QRECIPE QGROW15 QGFRDXPN QPCBOEI1 QPILOTNO --repeats 72 --output recent.csv
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: ratios-${{ matrix.tool }}-${{ matrix.replica }}
-          path: ratios.csv
+          path: |
+            ratios.csv
+            recent.csv
