@@ -1,4 +1,4 @@
-name: Profile narrow and wide sparse QP solves on Win32
+name: Compare sparse leaf orderings with the native Win32 reference
 on:
   push:
     branches: [perf/compact-factor]
@@ -16,75 +16,81 @@ defaults:
 jobs:
   build:
     runs-on: windows-2022
-    timeout-minutes: 12
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: a5c2e700ba7fb30f2400a4444a7412f82f63f56a
+          ref: 4336236d74b62cbce83d94e48cddefcd70e13a9a
           path: candidate
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Time exclusive phases on a separate instrumented build
+      - name: Build the pilot and a 32-bit official Rust driver
         run: |
-          python -m pip install cmeel-eigen==3.4.1 clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
+          python -m pip install cmeel-eigen==3.4.1
           prefix=$(python -c 'import sysconfig, pathlib; print((pathlib.Path(sysconfig.get_path("purelib")) / "cmeel.prefix").as_posix())')
+          python benchmarks/leaf_experiment.py candidate/src
           cd candidate
           git rev-parse HEAD
-          python ../benchmarks/phases.py
           cmake -S . -B build -A Win32 -DCLARABEL_EXPECTED_BITS=32 -DCLARABEL_REFERENCE_TESTS=ON -DCMAKE_PREFIX_PATH="$prefix"
           cmake --build build --parallel 3 --config Release --target benchmark_driver
-          cp build/Release/benchmark_driver.exe ../phases.exe
+          rustup target add i686-pc-windows-msvc
+          cargo build --manifest-path benchmarks/rust32/Cargo.toml --target-dir build-rust --release --target i686-pc-windows-msvc
+          mkdir ../bin
+          cp build/Release/benchmark_driver.exe ../bin/experiment.exe
+          cp build-rust/i686-pc-windows-msvc/release/clarabel-reference32.exe ../bin/official.exe
       - uses: actions/upload-artifact@v4
         with:
-          name: phases
-          path: phases.exe
+          name: drivers
+          path: bin
           retention-days: 7
   measure:
     needs: build
     strategy:
       fail-fast: false
       matrix:
-        replica: [1,2,3]
+        replica: [1,2,3,4]
     runs-on: windows-2022
-    timeout-minutes: 12
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 4336236d74b62cbce83d94e48cddefcd70e13a9a
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: qpsolvers/maros_meszaros_qpbenchmark
+          ref: afa738d9a66aca7f5ae223034c72f2e9c6866aff
+          path: maros-data
+          sparse-checkout: data
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: phases
-      - uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: 52920979632
-          name: drivers-MSVC32
-      - uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: 52164635990
-          name: candidate-windows-2022-32
+          name: drivers
           path: bin
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Record setup and solve phases
+      - name: Interleave orderings on the identical inputs and check original equations
         run: |
           echo "CPU $(powershell.exe -NoProfile -Command '(Get-CimInstance Win32_Processor).Name' | head -1)"
           python -m pip install clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
-          python -u benchmarks/phases.py ./phases.exe bin/data | tee phases.log
-      - name: Compare uninstrumented builds with native Rust
-        run: |
-          python -u benchmarks/compare_qp32.py base/benchmark_driver.exe candidate/benchmark_driver.exe bin/official.exe bin/data --cases Q25FV47 QGFRDXPN PRIMAL1 QISRAEL QPCBOEI1 QPILOTNO --repeats 48 --output recent.csv
+          cp benchmarks/paired_leaf.py candidate/benchmarks
+          set -o pipefail
+          python -u candidate/benchmarks/paired_leaf.py bin/experiment.exe maros-data/data --rust bin/official.exe --bits 32 --count 36 --cases QGFRDXPN QSCTAP3 QSCTAP2 QSCTAP1 | tee focus.log
+          python -u candidate/benchmarks/paired_leaf.py bin/experiment.exe maros-data/data --rust bin/official.exe --bits 32 --count 12 --cases QRECIPE QSC205 QSCAGR7 QSCORPIO QBANDM QGROW15 QAFIRO HS118 QSCRS8 AUG3DQP GOULDQP2 QSHIP04S STCQP1 | tee controls.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: timings-${{ matrix.replica }}
           path: |
-            phases.log
-            recent.csv
+            focus.log
+            controls.log
