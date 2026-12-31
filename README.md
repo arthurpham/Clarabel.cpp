@@ -228,6 +228,14 @@ solves skip the extra pass. If the gap stalls with a small persistent
 primal residual above the dual residual, recovery can start with the
 stronger signed shift used by the KKT retry.
 
+When a QP certificate meets the reduced tolerances, progress is measured
+by the normalized ray residual. If progress stalls, the same scaling
+retries can improve the certificate. The final retry limits steps to
+95% of the distance to the boundary or the configured maximum, whichever
+is smaller. The solver retains the reduced certificate unless a retry
+verifies the same type of certificate at full accuracy. Short budgets,
+callbacks and verbose solves skip these additional certificate retries.
+
 For stalled QPs with inequalities and at most 128 variables and rows
 combined, the solver can project a candidate certificate onto its
 homogeneous equations. This uses pivoted LU and compensated residuals.
@@ -292,7 +300,7 @@ also checks the variables fixed by the perturbed equations at 1e-8.
 Run `python benchmarks/singular.py build/reference_driver` to repeat it.
 The reference builds also run [70,009 conic stress cases](benchmarks/README.md#conic-stress-tests),
 [23,280 equality stress cases](benchmarks/README.md#equality-stress-tests)
-and [100,000 mixed QPs](benchmarks/README.md#mixed-qp-stress-tests)
+and [102,050 mixed QPs](benchmarks/README.md#mixed-qp-stress-tests)
 with known optima or verifiable infeasibility certificates.
 The full 138-problem comparison is available through a manual workflow run.
 Windows and Linux jobs also publish repeated timing measurements against
