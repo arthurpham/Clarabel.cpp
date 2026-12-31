@@ -301,17 +301,33 @@ struct QpRefinement {
       if (correct(retained))
         return true;
       if (lu.rank() < size) {
-        if (!pass) {
-          // Move toward a basic solution to reduce the size of the
-          // free coordinates. Back off toward the interior point if
-          // an inactive constraint or rounding prevents acceptance.
-          double step = 1.;
-          for (unsigned k = 0; k < std::min(9u, attempts) && !expired(); ++k) {
-            if (correct(1. - step))
-              return true;
-            step *= .5;
+        // Move toward a basic solution to reduce the size of the
+        // free coordinates. Back off toward the interior point if
+        // an inactive constraint or rounding prevents acceptance.
+        auto approachBasic = [&](bool shifted) {
+          if (pass)
+            return false;
+          if (correct(0.))
+            return true;
+          // Linear objectives can leave a large nullspace. Search the
+          // segment again after shifting, but use the basic solution
+          // to choose the next pivot if no trial passes verification.
+          const int pivot = worst;
+          if (!shifted || !P.nonZeros()) {
+            double step = .5;
+            for (unsigned k = 1; k < std::min(9u, attempts) && !expired();
+                 ++k) {
+              if (correct(1. - step))
+                return true;
+              step *= .5;
+            }
           }
-        }
+          if (shifted)
+            worst = pivot;
+          return false;
+        };
+        if (approachBasic(false))
+          return true;
         // A small positive shift selects a different solution on a
         // degenerate face. Use the square root to keep the direction
         // visible after elimination. Only the correction uses this shift.
@@ -321,7 +337,7 @@ struct QpRefinement {
           matrix.diagonal().head(n).array() +=
               std::sqrt(opt.static_regularization_constant);
           lu.compute(matrix);
-          if (correct(retained) || (!pass && correct(0.)))
+          if (correct(retained) || approachBasic(true))
             return true;
         }
       }
@@ -345,7 +361,7 @@ struct QpRefinement {
                  .count() >= remaining;
     };
     const int n = q.size(), m = b.size();
-    const bool direct = n && P.nonZeros() && n <= 64 && m <= maxActiveSystem;
+    const bool direct = n && n <= 64 && m <= maxActiveSystem;
     if (project && direct &&
         activeSolution(x, s, z, opt, project, accept, expired))
       return true;
@@ -368,8 +384,22 @@ struct QpRefinement {
     if (expired())
       return false;
     const bool accurate = feasible && gradient.lpNorm<Eigen::Infinity>() <= tol;
-    if (!project && accurate)
-      return false;
+    if (!project && accurate) {
+      // Small equation errors can still move a linear objective by
+      // almost the whole gap allowance. Keep a verified point unless
+      // polishing also reduces this gap.
+      if (!direct || P.nonZeros())
+        return false;
+      const double cost = q.dot(x), gap = std::abs(cost + b.dot(z));
+      if (gap <=
+          .5 * std::max(opt.tol_gap_abs, opt.tol_gap_rel * std::abs(cost)))
+        return false;
+      auto improveGap = [&](V &point, V &slack, V &dual) {
+        return std::abs(q.dot(point) + b.dot(dual)) < gap &&
+               accept(point, slack, dual);
+      };
+      return activeSolution(x, s, z, opt, false, improveGap, expired);
+    }
     if (!project && direct &&
         activeSolution(x, s, z, opt, project, accept, expired))
       return true;

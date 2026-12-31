@@ -6,6 +6,27 @@ using namespace clarabel;
 using namespace clarabel::detail;
 
 namespace {
+// The ray x=1 decreases the objective. It is not a recession direction
+// for f*x <= 0, even when f itself is below the residual tolerance.
+void checkWeakDirection() {
+  M P(1, 1), A(1, 1);
+  const V q = V::Constant(1, -1.), x = V::Ones(1), b = V::Zero(1);
+  const double f = std::ldexp(1., -70);
+  std::vector<bool> inequality(1, true);
+  A.insert(0, 0) = f;
+  auto valid = [&](const V &s) {
+    return validQpRay(P, q, A, b, false, x, s, 1.e-8, &inequality);
+  };
+  if (valid(b))
+    throw std::runtime_error("weak row admitted a positive direction");
+  A.coeffRef(0, 0) = -f;
+  if (!valid(V::Constant(1, f)))
+    throw std::runtime_error("valid weak recession direction rejected");
+  inequality[0] = false;
+  if (valid(b))
+    throw std::runtime_error("weak equality admitted a negative direction");
+}
+
 // The first two right-hand sides agree after division by 3. Another
 // adjacent pair agree after multiplication by 3. Both pairs still
 // have exactly representable separating multipliers.
@@ -1047,6 +1068,7 @@ void checkPair(int n, unsigned refinements, bool expanded) {
 } // namespace
 
 int main() {
+  checkWeakDirection();
   checkRoundedBounds();
   checkParallelRays();
   checkThreeRowRays();

@@ -520,7 +520,7 @@ satisfy its original equations.
 
 ## Mixed QP stress tests
 
-With `CLARABEL_REFERENCE_TESTS=ON`, run the same 112,322 problems as
+With `CLARABEL_REFERENCE_TESTS=ON`, run the same 116,433 problems as
 the reference CI jobs on any supported platform.
 
 ```sh
@@ -583,7 +583,7 @@ For either type of infeasibility the test verifies the returned normalized
 ray on the original matrices at 1e-8 and requires both objectives to be NaN.
 Failures print the seed and the numeric solver status.
 
-The scaled suite adds 4,096 consecutive seeds and 26 regression cases.
+The scaled suite adds 4,096 consecutive seeds and 28 regression cases.
 The six families include diagonal and coupled Gram matrices, rank
 deficiency, simple bounds and general inequalities. Row multipliers range
 from 2⁻²⁷ to 2²⁷. Known primal and dual points satisfy the equations
@@ -594,3 +594,11 @@ It also checks feasibility, slack and stationarity in absolute units at
 ulp of a large right-hand side. For very small rows it checks feasibility
 relative to the row scale as in the native QP audit.
 Run `build/mixed_stress --scaled 1200000` for a longer sweep.
+
+The linear variant uses the same rows, slack and multiplier witnesses.
+It sets the Hessian to zero and reconstructs the linear cost from
+stationarity. Each optimum can have many valid representatives. The
+checks compare objective values and the original equations, with the
+same accuracy requirements as the quadratic cases. CTest runs 4,096
+consecutive LPs and 13 more regression cases. For the extended sweep
+run `build/mixed_stress --scaled-lp 1200000`.

@@ -1230,6 +1230,64 @@ void affineBox() {
         "affine box substitution and multiplier recovery");
 }
 
+// The first upper bound is x[0] <= 3/8, even when its entire row is
+// smaller than the absolute infeasibility tolerance. A positive first
+// coordinate cannot be a recession direction. Repeat beyond the dense
+// correction limit and with a callback observing the IPM.
+void weakLinearBounds() {
+  for (int n : {1, 65})
+    for (int exponent : {45, 80, 256, 700, 1022})
+      for (bool observe : {false, true}) {
+        const double f = std::ldexp(1., -exponent);
+        M P(n, n), A(2 * n, n);
+        V q = -V::Ones(n), b(2 * n);
+        for (int j = 0; j < n; ++j) {
+          const double a = j ? 1. : f;
+          A.insert(j, j) = a;
+          A.insert(n + j, j) = -1.;
+          b[j] = .375 * a;
+          b[n + j] = 1.;
+        }
+        DefaultSettings<> opt;
+        opt.presolve_enable = !observe;
+        for (bool inconsistent : {false, true}) {
+          // A lower bound of 1/2 contradicts the small row.
+          b[n] = inconsistent ? -.5 : 1.;
+          DefaultSolver<> model(P, q, A, b, {NonnegativeConeT<>(2 * n)}, opt);
+          int calls = 0;
+          if (observe)
+            model.set_termination_callback([&](const DefaultInfo<> &) {
+              ++calls;
+              return false;
+            });
+          model.solve();
+          check(!observe || calls > 0, "row scaling bypassed callback");
+          const auto sol = model.solution();
+          check(sol.x.allFinite() && sol.s.allFinite() && sol.z.allFinite(),
+                "nonfinite result for weak linear bound");
+          if (!inconsistent) {
+            check(sol.status == Status::Solved && sol.r_prim <= 1.e-8 &&
+                      sol.r_dual <= 1.e-8 &&
+                      std::abs(sol.x[0] - .375) <= 1.e-8 &&
+                      std::abs(f * sol.z[0] - 1.) <= 1.e-8 &&
+                      std::abs(sol.obj_val + .375 * n) <=
+                          1.e-8 * std::max(1., .375 * n),
+                  "weak bound misclassified as a recession direction");
+          } else if (exponent == 1022) {
+            // The first normalized coefficient must be at least 8/f.
+            check(sol.status == Status::NumericalError,
+                  "unrepresentable certificate");
+          } else {
+            check(sol.status == Status::PrimalInfeasible &&
+                      sol.z.minCoeff() >= 0. &&
+                      std::abs(1. + b.dot(sol.z)) <= 1.e-8 &&
+                      (A.transpose() * sol.z).stableNorm() <= 1.e-8,
+                  "weak bound certificate is invalid");
+          }
+        }
+      }
+}
+
 // Recovering an affine coordinate one ulp from its exact value can
 // change either an equality or a slack by more than tol_feas. Subtract
 // the known point before applying the large row on binary64 platforms.
@@ -1983,6 +2041,7 @@ int main() {
   weakCurvature();
   slopeBounds();
   affineBox();
+  weakLinearBounds();
   affineRoundoff();
   independentCoordinates();
   impliedUpperBounds();

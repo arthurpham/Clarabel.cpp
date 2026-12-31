@@ -58,7 +58,8 @@ enum class Suite {
   Parallel,
   Bounds,
   Triples,
-  Scaled
+  Scaled,
+  ScaledLp
 };
 
 // A caller may fuse a multiply-add or combine several partial sums.
@@ -88,7 +89,7 @@ bool fusedCertificate(const Matrix &a, const Vector &b, const Vector &z,
 // solutions. Pick a primal and dual pair first, then construct the
 // objective and right-hand side. Powers of two, small integers and
 // quarter-integers keep the exact KKT witness representable.
-bool scaled(unsigned seed, Status &status) {
+bool scaled(unsigned seed, Status &status, bool linear) {
   Random rng{std::mt19937(seed)};
   auto small = [&]() { return (rng.draw(17) - 8) * .25; };
   const int n = 1 + rng.draw(32), m = 1 + rng.draw(64 - n);
@@ -125,7 +126,10 @@ bool scaled(unsigned seed, Status &status) {
     z[i] /= scale;
     slack[i] *= scale;
   }
-  const Matrix p = h.transpose() * h;
+  // Draw the same rows for the LP and QP versions of each seed.
+  Matrix p = h.transpose() * h;
+  if (linear)
+    p.setZero();
   const Vector q = -p * x - a.transpose() * z, b = a * x + slack;
   const double optimum = x.dot(.5 * p * x + q);
   DefaultSolver<> model(p.sparseView(), q, a.sparseView(), b,
@@ -197,8 +201,8 @@ bool scaled(unsigned seed, Status &status) {
 }
 
 bool run(unsigned seed, Status &status, Suite suite) {
-  if (suite == Suite::Scaled)
-    return scaled(seed, status);
+  if (suite == Suite::Scaled || suite == Suite::ScaledLp)
+    return scaled(seed, status, suite == Suite::ScaledLp);
   const bool sparse = suite == Suite::Sparse || suite == Suite::LargeSparse;
   const bool parallel = suite == Suite::Parallel;
   const bool bounds = suite == Suite::Bounds;
@@ -364,6 +368,8 @@ int main(int argc, char **argv) {
   unsigned count = 100000;
   if (argc > 1) {
     const std::string_view option(argv[1]);
+    if (option == "--scaled-lp")
+      suite = Suite::ScaledLp;
     if (option == "--scaled")
       suite = Suite::Scaled;
     if (option == "--sparse")
@@ -381,9 +387,10 @@ int main(int argc, char **argv) {
     const auto parsed = std::from_chars(input.data(), end, count);
     if (argc != 3 || suite == Suite::Small || parsed.ec != std::errc{} ||
         parsed.ptr != end || !count) {
-      std::cerr << "Usage: mixed_stress [--sparse COUNT | --large-sparse COUNT "
-                   "| --parallel-rows COUNT | --bound-combinations COUNT "
-                   "| --row-triples COUNT | --scaled COUNT]\n";
+      std::cerr
+          << "Usage: mixed_stress [--sparse COUNT | --large-sparse COUNT "
+             "| --parallel-rows COUNT | --bound-combinations COUNT "
+             "| --row-triples COUNT | --scaled COUNT | --scaled-lp COUNT]\n";
       return 2;
     }
   }
@@ -413,20 +420,28 @@ int main(int argc, char **argv) {
   // Include difficult systems beyond the short CI sweep. These cover
   // weak rows, affine recovery, singular active sets and inactive bounds.
   if (suite == Suite::Scaled)
-    for (unsigned seed :
-         {2698u,   3712u,   9356u,   12954u,  19558u,  21772u,  27772u,
-          33536u,  34372u,  37186u,  40978u,  44098u,  45598u,  51838u,
-          52556u,  53870u,  63656u,  112736u, 115918u, 183358u, 188698u,
-          212158u, 317278u, 389156u, 433076u, 565676u, 905576u, 949197u})
+    for (unsigned seed : {2698u,   3712u,   9356u,   12954u,  18086u,  19558u,
+                          21772u,  27772u,  33536u,  34372u,  37186u,  37954u,
+                          40978u,  44098u,  45598u,  51838u,  52556u,  53870u,
+                          63656u,  112736u, 115918u, 183358u, 188698u, 212158u,
+                          317278u, 389156u, 433076u, 565676u, 905576u, 949197u})
       if (seed >= count)
         test(seed, suite);
-  const char *label = suite == Suite::Small      ? "mixed"
-                      : suite == Suite::Scaled   ? "scaled"
+  if (suite == Suite::ScaledLp)
+    for (unsigned seed :
+         {23156u, 31136u, 149877u, 176214u, 268659u, 429835u, 581996u, 642774u,
+          707154u, 724256u, 795115u, 1075016u, 1118876u})
+      if (seed >= count)
+        test(seed, suite);
+  const char *label = suite == Suite::Small ? "mixed"
+                      : (suite == Suite::Scaled || suite == Suite::ScaledLp)
+                          ? "scaled"
                       : suite == Suite::Parallel ? "parallel-row"
                       : suite == Suite::Bounds   ? "combined-bound"
                       : suite == Suite::Triples  ? "three-row"
                                                  : "sparse";
-  std::cout << "Checked " << checked << ' ' << label << " QPs, failures "
-            << failed << '\n';
+  const char *kind = suite == Suite::ScaledLp ? "LPs" : "QPs";
+  std::cout << "Checked " << checked << ' ' << label << ' ' << kind
+            << ", failures " << failed << '\n';
   return failed ? 1 : 0;
 }

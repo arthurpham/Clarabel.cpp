@@ -463,16 +463,27 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
   M H = P, B = A;
   V g = q, f = b;
   const std::vector<bool> noFlags;
-  const bool smallQp = n <= 64 && m <= 128 && P.nonZeros();
+  const bool smallQp = n <= 64 && m <= 128;
   V scaleRows;
   double maxEntry = 0.;
-  if (smallQp && !conic && original &&
-      (mode == IpmMode::Automatic || mode == IpmMode::Recovery) &&
-      o.equilibrate_enable && o.equilibrate_max_iter &&
-      o.equilibrate_max_scaling > 1. && !termination_callback && !o.verbose &&
-      std::find(inequality.begin(), inequality.end(), true) != inequality.end())
-    scaleRows = normalizeWeakRows(B, f, o.equilibrate_max_scaling,
-                                  mode == IpmMode::Recovery, maxEntry);
+  // A recession direction can violate a tiny row despite meeting
+  // the absolute residual tolerance. When the problem is large, scan
+  // the contiguous values before allocating a vector of row maxima.
+  if (!conic && original && o.equilibrate_enable && o.equilibrate_max_iter &&
+      o.equilibrate_max_scaling > 1. && A.nonZeros() &&
+      std::any_of(cone_specs.begin(), cone_specs.end(),
+                  [](const auto &c) {
+                    return c.dim && c.kind == ConeKind::Nonnegative;
+                  }) &&
+      (smallQp ||
+       A.coeffs().abs().minCoeff() <= 1. / o.equilibrate_max_scaling))
+    scaleRows = normalizeWeakRows(
+        B, f, o.equilibrate_max_scaling,
+        mode == IpmMode::Recovery || mode == IpmMode::ScaleRhs, maxEntry);
+  if (!smallQp && !scaleRows.size())
+    maxEntry = 0.;
+  // Keep the unit change on the final RHS recovery too. Otherwise
+  // a tiny positive bound can disappear from the recession test.
   const bool restart = (mode == IpmMode::Recovery && !scaleRows.size()) ||
                        mode == IpmMode::ScaleRhs;
   const bool rowOnly = restart && !conic;
@@ -480,6 +491,9 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
              mode == IpmMode::ScaleRhs);
   if (scaleRows.size())
     sc.e.array() *= scaleRows.array();
+  const bool extremeScale =
+      scaleRows.size() &&
+      sc.e.maxCoeff() > std::sqrt(std::numeric_limits<double>::max());
   ConeSystem cones;
   V h = V::Zero(m), constant(n + m);
   int degree = 1;
@@ -523,8 +537,8 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
   // Keep the ordinary ordering and refinement on row-only retries and when
   // the user has disabled the numerical safeguards.
   const bool fastQp =
-      (mode == IpmMode::Automatic || scaleRows.size()) && qpRecovery &&
-      o.equilibrate_enable && o.equilibrate_max_iter &&
+      (!restart && (mode == IpmMode::Automatic || scaleRows.size())) &&
+      qpRecovery && o.equilibrate_enable && o.equilibrate_max_iter &&
       o.static_regularization_enable && o.dynamic_regularization_enable &&
       o.iterative_refinement_enable && o.iterative_refinement_max_iter;
   KKT kkt(H, B, o, I, cones.pattern,
@@ -715,9 +729,19 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
       validIterate = false;
       if (!(tau > 0 && (fixedTau || kappa > 0)))
         throw Failure{};
+      if (extremeScale) {
+        // A normalized multiplier may exceed the binary64 range.
+        // Divide before applying an extreme row scale and keep the
+        // previous iterate if the result is still unrepresentable.
+        ax = sc.e.cwiseProduct(Z / (tau * sc.cost));
+        if (!ax.allFinite())
+          throw Failure{};
+        z.swap(ax);
+      } else {
+        z = sc.e.cwiseProduct(Z) / (tau * sc.cost);
+      }
       x = sc.d.cwiseProduct(X) / tau;
       s = S.cwiseQuotient(sc.e) / tau;
-      z = sc.e.cwiseProduct(Z) / (tau * sc.cost);
       multiply(P, x, px);
       constraintProducts(A, x, z, ax, atz);
       ax += s;
@@ -937,7 +961,8 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
             return Status::DualInfeasible;
           // Scaling a large direction and its slack separately can spoil
           // cancellation. Verify the actual normalized vectors as well.
-          if (validQpRay(P, q, A, b, false, x / -qx, s / -qx, relative))
+          if (validQpRay(P, q, A, b, false, x / -qx, s / -qx, relative,
+                         mixed ? &inequality : nullptr))
             return Status::DualInfeasible;
         }
         return Status::Unsolved;

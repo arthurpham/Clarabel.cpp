@@ -187,10 +187,19 @@ For a polyhedral QP with inequalities, an absolute feasibility floor
 can hide a constraint whose coefficients and right-hand side are tiny.
 The solver checks such rows relative to the larger of the largest
 coefficient magnitude and `|b_i| + sum_j |A_ij x_j|`. Constant rows
-retain the absolute test. With equilibration enabled, small QPs (up to
-64 variables and 128 constraints) can change row units by powers of two
-before Ruiz equilibration. The solver restores the original solution
-units before checking the equations.
+retain the absolute test. For a proposed unbounded direction it also
+tests the homogeneous constraints before adding slack. With equilibration
+enabled, mixed LPs and QPs can change row units by powers of two before
+Ruiz equilibration. This applies at every problem size, including when
+callbacks observe the iterations. The solver restores the original
+solution units before checking the equations.
+
+If a normalized certificate is too large for binary64, the solver can
+report `NumericalError`. For example, the inequalities `f x <= 3 f / 8`
+and `-x <= -1 / 2` require normalized multipliers `(8/f, 8)`. At
+`f = 2^-1022`, the first entry overflows. For extreme row scales the
+solver checks the unscaled multipliers before replacing the previous
+iterate.
 
 With iterative refinement enabled, the solver can also reduce equation
 errors in original units after convergence. It can correct multipliers on
@@ -207,14 +216,16 @@ The reported residuals and stopping criteria remain normalized. Absolute
 accuracy depends on the scale of the problem and on the spacing of
 representable numbers. Callbacks and verbose solves skip this step.
 
-For small QPs with nonzero curvature the solver can also factor a
-tentative active set. The dense system has at most 128 rows. It first
-tries one correction with row pivoting. If needed, it uses complete
-pivoting for further corrections. At a singular solution it can move
-the free coordinates toward a basic solution, backing off if a bound or
-roundoff prevents acceptance. Optional regularization selects another
-candidate on the same face. All checks use the unregularized problem.
-A failed attempt leaves the original iterate available.
+For mixed LPs and QPs with at most 64 variables and 128 constraints,
+the solver can also factor a tentative active set. The dense system has
+at most 128 rows. It first tries one correction with row pivoting.
+If needed, it uses complete pivoting for further corrections. At a
+singular solution it can move the free coordinates toward a basic
+solution, backing off if a bound or roundoff prevents acceptance.
+Optional regularization selects another candidate on the same face.
+On an LP with accurate equations and a gap near the tolerance, the
+candidate must also reduce the gap. All checks use the unregularized
+problem. A failed attempt leaves the original iterate available.
 
 Near convergence, a nearly full Newton step with negligible centering
 can also supply a candidate at the end of the direction. The solver
@@ -465,7 +476,7 @@ use exact rational checks on the returned floating-point vectors.
 Run `python benchmarks/singular.py build/reference_driver` to repeat it.
 The reference builds also run [70,013 conic stress cases](benchmarks/README.md#conic-stress-tests),
 [23,280 equality stress cases](benchmarks/README.md#equality-stress-tests)
-and [112,322 mixed QPs](benchmarks/README.md#mixed-qp-stress-tests)
+and [116,433 mixed LPs and QPs](benchmarks/README.md#mixed-qp-stress-tests)
 with known optima or verifiable infeasibility certificates.
 The full 138-problem comparison is available through a manual workflow run.
 Windows and Linux jobs also publish repeated timing measurements against
