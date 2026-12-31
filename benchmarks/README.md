@@ -374,7 +374,7 @@ satisfy its original equations.
 
 ## Mixed QP stress tests
 
-With `CLARABEL_REFERENCE_TESTS=ON`, run the same 100,000 problems as
+With `CLARABEL_REFERENCE_TESTS=ON`, run the same 102,050 problems as
 the reference CI jobs on any supported platform.
 
 ```sh
@@ -394,6 +394,14 @@ The seed modulo four selects one of four equally sized groups.
   before scaling. The dual remains feasible.
 - Group 3 constructs a feasible point and a zero-curvature direction
   that satisfies all homogeneous constraints and decreases cost.
+
+The sparse suite repeats these four constructions on larger problems
+with 96 to 140 variables, lower bounds, short bands of coupled rows
+and optionally equalities. These problems exceed the size limit for
+dense certificate projection. CI runs seeds 0 through 2,047 and two
+additional regression cases. Run `build/mixed_stress --sparse 100000`
+for a longer sweep. The count selects the first seeds starting at zero.
+The test also includes seeds 27,811 and 52,578 if outside that range.
 
 Each case requires the full expected status. For optima the test checks
 the returned slack and multiplier signs, residuals and individual scaled

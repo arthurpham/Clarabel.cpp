@@ -1,9 +1,11 @@
 // Randomized polyhedral QPs with exact optimality or infeasibility witnesses.
 #include <algorithm>
+#include <charconv>
 #include <clarabel.hpp>
 #include <cmath>
 #include <iostream>
 #include <random>
+#include <string_view>
 
 namespace {
 using namespace clarabel;
@@ -29,15 +31,44 @@ struct Random {
     }
     return a;
   }
+
+  // Give each variable a bound, with short bands coupling neighbours.
+  Matrix banded(int m, int n, int e) {
+    Matrix a = Matrix::Zero(m, n);
+    for (int i = 0; i < m; ++i) {
+      if (i >= e && i < e + n) {
+        a(i, i - e) = -1.;
+        continue;
+      }
+      const int start = draw(n);
+      const int length = i < e ? 2 + draw(3) : 1 + draw(4);
+      for (int j = 0; j < length; ++j) {
+        const double sign = draw(2) ? 1. : -1.;
+        a(i, (start + j) % n) = sign * (1 + draw(4)) * .25;
+      }
+    }
+    return a;
+  }
 };
 
-bool run(unsigned seed, Status &status) {
+bool run(unsigned seed, Status &status, bool sparse) {
   Random rng{std::mt19937(seed)};
   const int kind = seed % 4;
-  const int n = 3 + rng.draw(14), e = rng.draw(n), m = e + 3 + rng.draw(n);
+  const int n = sparse ? 96 + rng.draw(45) : 3 + rng.draw(14);
+  const int e = sparse ? ((seed / 16) % 2 ? 0 : n / 8) : rng.draw(n);
+  const int m = sparse ? e + n + n / 2 + n / 4 : e + 3 + rng.draw(n);
   const int spread = (seed / 4) % 4 * 3;
   const int rank = kind == 0 ? 0 : 1 + rng.draw(n);
-  Matrix h = rng.rows(rank, n), a = rng.rows(m, n);
+  Matrix h, a;
+  if (sparse) {
+    h = Matrix::Zero(rank, n);
+    for (int i = 0; i < rank; ++i)
+      h(i, (3 * i + 1) % n) = 1.;
+    a = rng.banded(m, n, e);
+  } else {
+    h = rng.rows(rank, n);
+    a = rng.rows(m, n);
+  }
   Vector x(n), z(m), slack = Vector::Zero(m);
   for (int j = 0; j < n; ++j)
     x[j] = (rng.draw(33) - 16) / 8.;
@@ -63,7 +94,8 @@ bool run(unsigned seed, Status &status) {
     h.col(1) = h.col(0);
     a.col(1) = a.col(0);
     for (int i = e; i < m; ++i)
-      a(i, 1) += rng.draw(3);
+      if (!sparse || a(i, 0) != 0. || i % 13 == 0)
+        a(i, 1) += rng.draw(3);
     z.setZero();
   }
   Vector b = a * x + slack;
@@ -125,17 +157,38 @@ bool run(unsigned seed, Status &status) {
 }
 } // namespace
 
-int main() {
-  int failed = 0;
-  constexpr unsigned count = 100000;
-  for (unsigned seed = 0; seed < count; ++seed) {
+int main(int argc, char **argv) {
+  const bool sparse = argc > 1;
+  unsigned count = 100000;
+  if (sparse) {
+    const std::string_view input(argv[argc - 1]);
+    const auto end = input.data() + input.size();
+    const auto parsed = std::from_chars(input.data(), end, count);
+    if (argc != 3 || std::string_view(argv[1]) != "--sparse" ||
+        parsed.ec != std::errc{} || parsed.ptr != end || !count) {
+      std::cerr << "Usage: mixed_stress [--sparse COUNT]\n";
+      return 2;
+    }
+  }
+  unsigned checked = 0, failed = 0;
+  auto test = [&](unsigned seed) {
+    ++checked;
     Status status;
-    if (!run(seed, status)) {
+    if (!run(seed, status, sparse)) {
       ++failed;
       if (failed <= 20)
         std::cerr << "seed " << seed << " status " << int(status) << '\n';
     }
-  }
-  std::cout << "Checked " << count << " mixed QPs, failures " << failed << '\n';
+  };
+  for (unsigned seed = 0; seed < count; ++seed)
+    test(seed);
+  // A dual ray still improving at the stall threshold and a primal
+  // ray near a boundary on the final retry. Include each exactly once.
+  if (sparse)
+    for (unsigned seed : {27811u, 52578u})
+      if (seed >= count)
+        test(seed);
+  std::cout << "Checked " << checked << (sparse ? " sparse" : " mixed")
+            << " QPs, failures " << failed << '\n';
   return failed ? 1 : 0;
 }

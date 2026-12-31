@@ -369,6 +369,45 @@ void certificates() {
             (lower * d.x + d.s).norm() < opt.reduced_tol_infeas_rel,
         "reduced dual certificate");
 }
+
+// Keep a good reduced certificate when the budget expires during recovery.
+// The extreme ratio requirement prevents strict termination within 65 steps.
+void certificateBudget() {
+  constexpr int n = 80;
+  M P(n, n), A(2 * n, n);
+  V b = V::Ones(2 * n);
+  b[0] = -2.;
+  for (int j = 0; j < n; ++j) {
+    A.insert(j, j) = -1.;
+    A.insert(n + j, j) = 1.;
+  }
+  DefaultSettings<> opt;
+  opt.presolve_enable = false;
+  opt.max_iter = 65;
+  opt.tol_ktratio = 1e-150;
+  DefaultSolver<> solver(P, V::Zero(n), A, b, {NonnegativeConeT<>(2 * n)}, opt);
+  auto checkRay = [&]() {
+    solver.solve();
+    const auto r = solver.solution();
+    check(r.status == Status::AlmostPrimalInfeasible &&
+              r.iterations <= opt.max_iter && r.z.minCoeff() >= 0. &&
+              std::abs(1. + b.dot(r.z)) <= opt.reduced_tol_infeas_rel &&
+              (A.transpose() * r.z).norm() <= opt.reduced_tol_infeas_rel &&
+              r.x.isZero(0.) && r.s.isZero(0.) && std::isnan(r.obj_val),
+          "lost a reduced certificate at the recovery limit");
+    return r.iterations;
+  };
+  unsigned calls = 0;
+  solver.set_termination_callback([&](const DefaultInfo<> &info) {
+    check(info.iterations == calls++, "discontinuous certificate callback");
+    return false;
+  });
+  const auto observed = checkRay();
+  check(calls == observed + 1, "incorrect certificate callback count");
+  solver.unset_termination_callback();
+  check(checkRay() > observed, "certificate recovery skipped or uncharged");
+}
+
 // Weighted least squares with zero weights and total variation regularization.
 // Neighboring rows couple coefficients. No dense matrices are constructed.
 void synthetic() {
@@ -1457,5 +1496,6 @@ int main() {
   contradictoryFixedRows();
   largeBoundUnits();
   certificates();
+  certificateBudget();
   synthetic();
 }

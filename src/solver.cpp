@@ -277,14 +277,18 @@ template <> void DefaultSolver<double>::solve() {
        ++pass) {
     const bool ray = I.status == Status::AlmostPrimalInfeasible ||
                      I.status == Status::AlmostDualInfeasible;
+    // Row scaling can resolve a stalled approximate QP certificate.
+    // Leave observed solves and short remaining budgets uninterrupted.
+    const bool qpRay = ray && !conic && !termination_callback && !o.verbose &&
+                       o.max_iter - I.iterations > stallThreshold;
     if (I.status != Status::NumericalError &&
         I.status != Status::InsufficientProgress &&
-        I.status != Status::AlmostSolved && !(conic && ray))
+        I.status != Status::AlmostSolved && !(conic && ray) && !qpRay)
       break;
     if (pass && conic &&
         (small ? o.max_step_fraction <= dampedStep : I.ktratio <= 1))
       break;
-    const bool conservative = (ray && !small) || pass;
+    const bool conservative = (conic && ray && !small) || pass;
     // For overdetermined active faces, first try a few Newton corrections.
     // Keep callbacks on the ordinary iterates and charge every correction
     // to the same iteration and time budgets as the restart.
@@ -310,6 +314,10 @@ template <> void DefaultSolver<double>::solve() {
     I = {};
     I.iterations = previous.iterations + 1;
     auto retry = o;
+    // On a final scaling attempt, leave room for multipliers that
+    // otherwise approach the boundary before the ray is accurate.
+    if (qpRay && pass)
+      retry.max_step_fraction = std::min(o.max_step_fraction, dampedStep);
     // When the gap stalls with a small but persistent primal residual,
     // nearly dependent equations can cause cancellation in the Newton
     // step. Use the signed retry shift from the first recovery factor.
@@ -349,10 +357,16 @@ template <> void DefaultSolver<double>::solve() {
     // enforces both caller-supplied budgets before the next attempt.
     if (I.status == Status::MaxIterations && retry.max_iter < o.max_iter)
       I.status = Status::InsufficientProgress;
-    if (preserve && (I.status == Status::NumericalError ||
-                     I.status == Status::InsufficientProgress ||
-                     I.status == Status::MaxTime ||
-                     I.status == Status::MaxIterations)) {
+    // Two inconsistent rows can differ by less than tol_feas. A retry
+    // that appears feasible must not erase the separating direction.
+    const auto target = previous.status == Status::AlmostPrimalInfeasible
+                            ? Status::PrimalInfeasible
+                            : Status::DualInfeasible;
+    if ((qpRay && I.status != target) ||
+        (preserve && (I.status == Status::NumericalError ||
+                      I.status == Status::InsufficientProgress ||
+                      I.status == Status::MaxTime ||
+                      I.status == Status::MaxIterations))) {
       const auto count = I.iterations;
       I = previous;
       I.iterations = count;
@@ -452,9 +466,9 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
                           o.equilibrate_enable && o.equilibrate_max_iter;
   // Reserve a full stall window for each pass. Observers keep the
   // ordinary iteration trace and custom limits keep their budget.
-  const bool retryRows = mixed && mode == IpmMode::Recovery &&
-                         !termination_callback && !o.verbose &&
-                         o.max_iter - first >= 2 * stallThreshold;
+  const bool qpRecovery = mixed && !termination_callback && !o.verbose &&
+                          o.max_iter - first >= 2 * stallThreshold;
+  const bool retryRows = qpRecovery && mode == IpmMode::Recovery;
   double best = std::numeric_limits<double>::infinity();
   unsigned lastProgress = 0;
   double objectiveScale = 1;
@@ -762,7 +776,14 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
       // Track the worst relative error. Restart only after a sustained
       // stall, with time and iterations charged to the original budget.
       if (canRestart || retryRows) {
-        const double merit = std::max({I.gap_rel, I.res_primal, I.res_dual});
+        // The optimality gap need not shrink on an infeasible problem.
+        // Once a QP ray meets the reduced checks, track its residual
+        // after normalization by the separating linear form.
+        double merit = std::max({I.gap_rel, I.res_primal, I.res_dual});
+        if (qpRecovery && reducedStatus == Status::PrimalInfeasible)
+          merit = natz / -bz;
+        else if (qpRecovery && reducedStatus == Status::DualInfeasible)
+          merit = std::max(npx, nax) / -qx;
         if (merit < .5 * best) {
           best = merit;
           lastProgress = I.iterations;
