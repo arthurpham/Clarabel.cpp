@@ -6,6 +6,55 @@
 namespace clarabel {
 namespace {
 using namespace detail;
+constexpr int maxActiveSystem = 128;
+
+// Take one correction with row pivoting before paying for full
+// pivoting. The matrix is symmetric, so the columns of the copy
+// can serve as contiguous rows. A dependent column keeps its
+// interior-point value (zero correction).
+bool tryActiveStep(Eigen::MatrixXd matrix, V &rhs) {
+  const int size = matrix.rows();
+  if (size > maxActiveSystem)
+    return false;
+  const double threshold = matrix.cwiseAbs().maxCoeff() *
+                           (size * std::numeric_limits<double>::epsilon());
+  double *row[maxActiveSystem];
+  int variable[maxActiveSystem];
+  for (int i = 0; i < size; ++i)
+    row[i] = matrix.col(i).data();
+  int rank = 0;
+  for (int j = 0; j < size; ++j) {
+    int pivot = rank;
+    for (int i = rank + 1; i < size; ++i)
+      if (std::abs(row[i][j]) > std::abs(row[pivot][j]))
+        pivot = i;
+    const double diagonal = row[pivot][j];
+    if (!(std::abs(diagonal) > threshold))
+      continue;
+    std::swap(row[rank], row[pivot]);
+    std::swap(rhs[rank], rhs[pivot]);
+    for (int i = rank + 1; i < size; ++i) {
+      if (!row[i][j])
+        continue;
+      const double scale = row[i][j] / diagonal;
+      rhs[i] -= scale * rhs[rank];
+      for (int k = j + 1; k < size; ++k)
+        row[i][k] -= scale * row[rank][k];
+    }
+    variable[rank++] = j;
+  }
+  V step = V::Zero(size);
+  for (int i = rank - 1; i >= 0; --i) {
+    const int j = variable[i];
+    double r = rhs[i];
+    for (int k = j + 1; k < size; ++k)
+      r -= row[i][k] * step[k];
+    step[j] = r / row[i][j];
+  }
+  rhs.swap(step);
+  return rank > 0 && rhs.allFinite();
+}
+
 // A component can meet a backward-error tolerance and still have a
 // substantial error in original units. Work on a private candidate near
 // convergence. The caller checks all original optimality conditions again.
@@ -157,7 +206,7 @@ struct QpRefinement {
       for (int &i : index)
         if (i >= 0)
           i = size++;
-      if (size > 128)
+      if (size > maxActiveSystem)
         return false;
       Eigen::MatrixXd matrix = Eigen::MatrixXd::Zero(size, size);
       V rhs(size);
@@ -168,9 +217,9 @@ struct QpRefinement {
           if (k >= 0)
             matrix(k, j) = matrix(j, k) = factor[a.row()] * a.value();
         }
-      Eigen::FullPivLU<Eigen::MatrixXd> lu(matrix);
+      Eigen::FullPivLU<Eigen::MatrixXd> lu;
       int worst = -1;
-      auto correct = [&](double retained) {
+      auto correct = [&](double retained, bool quick = false) {
         worst = -1;
         if (expired())
           return false;
@@ -186,8 +235,12 @@ struct QpRefinement {
         }
         slack.setZero();
         for (unsigned iter = 0;; ++iter) {
-          residuals(point, slack, dual, row, gradient, work);
-          if (iter >= std::min(3u, attempts))
+          if (!retained && !iter) {
+            row = b;
+            gradient = q;
+          } else
+            residuals(point, slack, dual, row, gradient, work);
+          if (iter >= (quick ? 1u : std::min(3u, attempts)))
             break;
           rhs.head(n) = -gradient;
           for (int i = 0; i < m; ++i)
@@ -195,13 +248,17 @@ struct QpRefinement {
               rhs[index[i]] = row[i] * factor[i];
           if (rhs.isZero(0.))
             break;
-          const V solution = lu.solve(rhs);
-          if (!solution.allFinite())
+          if (quick) {
+            if (!tryActiveStep(matrix, rhs))
+              return false;
+          } else
+            rhs = lu.solve(rhs).eval();
+          if (!rhs.allFinite())
             return false;
-          point += solution.head(n);
+          point += rhs.head(n);
           for (int i = 0; i < m; ++i)
             if (index[i] >= 0)
-              dual[i] += factor[i] * solution[index[i]];
+              dual[i] += factor[i] * rhs[index[i]];
         }
         if (!row.allFinite() || !dual.allFinite() || !point.allFinite() ||
             !gradient.allFinite() || expired())
@@ -232,23 +289,37 @@ struct QpRefinement {
         }
         return false;
       };
-      // Retain the IPM nullspace component on the initial active set.
-      // With a singular factor also try the basic solution from zero
-      // and the midpoint. This trades the size of the free coordinates
-      // against feasibility of inactive constraints without refactoring.
+      // Preserve the IPM nullspace component first. A single
+      // elimination usually suffices. On failure, use complete pivoting
+      // and the same factor for successive residual corrections.
+      if (!pass && correct(1., true))
+        return true;
+      if (expired())
+        return false;
+      lu.compute(matrix);
       const double retained = pass ? 0. : 1.;
       if (correct(retained))
         return true;
       if (lu.rank() < size) {
-        if (!pass && (correct(0.) || correct(.5)))
-          return true;
+        if (!pass) {
+          // Move toward a basic solution to reduce the size of the
+          // free coordinates. Back off toward the interior point if
+          // an inactive constraint or rounding prevents acceptance.
+          double step = 1.;
+          for (unsigned k = 0; k < std::min(9u, attempts) && !expired(); ++k) {
+            if (correct(1. - step))
+              return true;
+            step *= .5;
+          }
+        }
         // A small positive shift selects a different solution on a
-        // degenerate face. Only the correction uses the shifted matrix.
+        // degenerate face. Use the square root to keep the direction
+        // visible after elimination. Only the correction uses this shift.
         // Residuals and acceptance always use the original equations.
         if (!expired() && opt.static_regularization_enable &&
             opt.static_regularization_constant > 0.) {
           matrix.diagonal().head(n).array() +=
-              opt.static_regularization_constant;
+              std::sqrt(opt.static_regularization_constant);
           lu.compute(matrix);
           if (correct(retained) || (!pass && correct(0.)))
             return true;
@@ -274,6 +345,10 @@ struct QpRefinement {
                  .count() >= remaining;
     };
     const int n = q.size(), m = b.size();
+    const bool direct = n && P.nonZeros() && n <= 64 && m <= maxActiveSystem;
+    if (project && direct &&
+        activeSolution(x, s, z, opt, project, accept, expired))
+      return true;
     std::vector<CompensatedDot> work(m);
     V row(m), gradient(n);
     V slack = s, dual = z;
@@ -295,7 +370,7 @@ struct QpRefinement {
     const bool accurate = feasible && gradient.lpNorm<Eigen::Infinity>() <= tol;
     if (!project && accurate)
       return false;
-    if (n && P.nonZeros() && n <= 64 && m <= 128 &&
+    if (!project && direct &&
         activeSolution(x, s, z, opt, project, accept, expired))
       return true;
     V point = x;

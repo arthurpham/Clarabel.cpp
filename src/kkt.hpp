@@ -186,43 +186,80 @@ class KKT {
   }
 
   static constexpr int exactLimit = 32;
-  // On small systems exact degrees fit in one bit mask per column.
-  // This avoids the fill introduced by approximate supernode merging.
-  void order(const M &lower, bool equalityOnly) {
-    if (N > exactLimit) {
-      // Equality QPs can finish after just one factorization. Avoid
-      // building the AMD graph if the input order has a small front.
-      if (equalityOnly && n < N && n > N - n && pattern.empty() &&
-          opt.static_regularization_enable &&
-          opt.static_regularization_constant > 0 &&
-          opt.iterative_refinement_enable && opt.iterative_refinement_max_iter &&
-          orderNarrowEqualities(lower)) {
-        narrow = true;
-        return;
+  // The caller supplies a nonempty mask. A single bit can denote the
+  // last row of a 64 by 64 system, even on a 32-bit target.
+  static int firstBit(uint64_t mask) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_ctzll(mask);
+#else
+    return int(std::bitset<64>((mask & (~mask + 1)) - 1).count());
+#endif
+  }
+
+  // Bucket the active columns by exact degree. Elimination changes
+  // only the neighbors of the pivot, which form a clique afterwards.
+  // Choose the first column on ties, preserving the original ordering
+  // for systems up to exactLimit.
+  void orderSmall(const M &lower) {
+    uint64_t neighbors[64]{}, bucket[64]{};
+    int degree[64];
+    uint64_t present = 0;
+    for (int j = 0; j < N; ++j) {
+      const auto bit = uint64_t{1} << j;
+      // The diagonal is always the first entry.
+      for (int p = lower.outerIndexPtr()[j] + 1;
+           p < lower.outerIndexPtr()[j + 1]; ++p) {
+        const int i = lower.innerIndexPtr()[p];
+        neighbors[j] |= uint64_t{1} << i;
+        neighbors[i] |= bit;
       }
-      Eigen::AMDOrdering<int>{}(lower.selfadjointView<Eigen::Lower>(), perm);
+      degree[j] = int(std::bitset<64>(neighbors[j]).count());
+      bucket[degree[j]] |= bit;
+      present |= uint64_t{1} << degree[j];
+    }
+    for (int k = 0; k < N; ++k) {
+      const int least = firstBit(present);
+      const int v = firstBit(bucket[least]);
+      perm.indices()[k] = v;
+      const uint64_t drop = uint64_t{1} << v;
+      bucket[least] ^= drop;
+      if (!bucket[least])
+        present ^= uint64_t{1} << least;
+      const auto active = neighbors[v];
+      for (uint64_t row = active; row; row &= row - 1) {
+        const int j = firstBit(row);
+        const uint64_t bit = uint64_t{1} << j;
+        const int before = degree[j];
+        neighbors[j] = (neighbors[j] | active) & ~(bit | drop);
+        const int after = int(std::bitset<64>(neighbors[j]).count());
+        if (before == after)
+          continue;
+        bucket[before] ^= bit;
+        if (!bucket[before])
+          present ^= uint64_t{1} << before;
+        bucket[after] |= bit;
+        present |= uint64_t{1} << after;
+        degree[j] = after;
+      }
+    }
+  }
+
+  void order(const M &lower, bool equalityOnly, bool mixed) {
+    if (N <= exactLimit || (mixed && N <= 64)) {
+      orderSmall(lower);
       return;
     }
-    std::bitset<exactLimit> neighbor[exactLimit], removed;
-    for (int j = 0; j < N; ++j)
-      for (M::InnerIterator a(lower, j); a; ++a) {
-        neighbor[j].set(a.row());
-        neighbor[a.row()].set(j);
-      }
-    for (int k = 0; k < N; ++k) {
-      int v = -1;
-      for (int j = 0; j < N; ++j)
-        if (!removed[j] && (v < 0 || neighbor[j].count() < neighbor[v].count()))
-          v = j;
-      perm.indices()[k] = v;
-      removed.set(v);
-      neighbor[v].reset(v);
-      for (int j = 0; j < N; ++j)
-        if (neighbor[v][j]) {
-          neighbor[j].reset(v);
-          neighbor[j] |= neighbor[v];
-        }
+    // Equality QPs can finish after just one factorization. Avoid
+    // building the AMD graph if the input order has a small front.
+    if (equalityOnly && n < N && n > N - n && pattern.empty() &&
+        opt.static_regularization_enable &&
+        opt.static_regularization_constant > 0 &&
+        opt.iterative_refinement_enable && opt.iterative_refinement_max_iter &&
+        orderNarrowEqualities(lower)) {
+      narrow = true;
+      return;
     }
+    Eigen::AMDOrdering<int>{}(lower.selfadjointView<Eigen::Lower>(), perm);
   }
 
   // A dual leaf with its only neighbor still active has no incoming
@@ -767,7 +804,8 @@ public:
       for (int i = primalStart + n; i < N; ++i)
         perm.indices()[i] = i;
     } else {
-      order(lower, equalityOnly && P.nonZeros() && P.nonZeros() <= n);
+      order(lower, equalityOnly && P.nonZeros() && P.nonZeros() <= n,
+            !bounds.empty());
       if (!equalityOnly && pattern.empty() && N >= 256 &&
           bounds.size() == size_t(N - n) && N - n > N / 3 &&
           lower.nonZeros() <= 8 * int64_t(N))

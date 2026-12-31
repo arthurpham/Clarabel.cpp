@@ -208,10 +208,12 @@ accuracy depends on the scale of the problem and on the spacing of
 representable numbers. Callbacks and verbose solves skip this step.
 
 For small QPs with nonzero curvature the solver can also factor a
-tentative active set with full pivoting. The dense system has at most
-128 rows. At a singular solution the solver can vary the free coordinates
-to improve accuracy, optionally using static regularization for the
-correction. It checks every candidate against the unregularized problem.
+tentative active set. The dense system has at most 128 rows. It first
+tries one correction with row pivoting. If needed, it uses complete
+pivoting for further corrections. At a singular solution it can move
+the free coordinates toward a basic solution, backing off if a bound or
+roundoff prevents acceptance. Optional regularization selects another
+candidate on the same face. All checks use the unregularized problem.
 A failed attempt leaves the original iterate available.
 
 Near convergence, a nearly full Newton step with negligible centering
@@ -301,6 +303,10 @@ Clique ordering and merging heuristics can differ from upstream.
 src/kkt.hpp implements a single-threaded QDLDL-style sparse LDLᵀ method
 with Eigen CSC and AMD, signed static and dynamic regularization, and
 refinement against the original KKT matrix. Each solve starts fresh.
+For systems with at most 32 rows it tracks exact minimum degrees using
+one bit mask per column. For mixed polyhedral problems with the default
+safeguards it can use this ordering through 64 rows. Larger systems use
+AMD or the structured orderings described below.
 On SSE2 builds, the packed factorization processes consecutive dense
 columns four at a time. It stops at intervening sparse dependencies and
 keeps the subtraction order for every row and pivot.
