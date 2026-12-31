@@ -442,6 +442,40 @@ bool solveBox(const M &P, const V &q, const M &A, const V &b,
       z[active.row] = -gradient / active.scale;
   }
   x = c + t.transpose() * y;
+  // Rounding the recovered coordinate can move a short equation
+  // several ulps of b. Compare the changes actually representable
+  // at each endpoint before reconstructing the multipliers.
+  const double ulps = 8 * std::numeric_limits<double>::epsilon();
+  if (opt.iterative_refinement_enable && opt.iterative_refinement_max_iter)
+    for (int i = 0; i < b.size(); ++i) {
+      if (std::abs(b[i]) * ulps <= opt.tol_feas)
+        continue;
+      detail::CompensatedDot residual{b[i]};
+      for (M::InnerIterator a(rows, i); a; ++a)
+        residual.add(-a.value(), x[a.row()]);
+      if (inequality[i])
+        residual.add(-1., std::max(0., residual.value()));
+      const double r = residual.value();
+      if (std::abs(r) <= opt.tol_feas)
+        continue;
+      double best = std::abs(r), proposal = 0.;
+      int column = -1;
+      for (M::InnerIterator a(rows, i); a; ++a) {
+        const double current = x[a.row()];
+        if (!a.value())
+          continue;
+        const double next = current + r / a.value(), delta = next - current;
+        const double error = std::abs(std::fma(-a.value(), delta, r));
+        if (error < best &&
+            std::abs(delta) <= ulps * std::max(1., std::abs(current))) {
+          best = error;
+          proposal = next;
+          column = a.row();
+        }
+      }
+      if (column >= 0)
+        x[column] = proposal;
+    }
   const V px = P * x;
   V gradient = px + q + A.transpose() * z;
   projection.recoverDual(gradient, z);
@@ -1558,6 +1592,7 @@ bool DefaultSolver<double>::verify_equations(const DefaultInfo<> &info,
     struct Row {
       Dot residual;
       double scale;
+      double unit = 0.;
     };
     std::vector<Row> rows(b.size());
     Dot dual, stationarity, feasibility;
@@ -1587,6 +1622,7 @@ bool DefaultSolver<double>::verify_equations(const DefaultInfo<> &info,
         const int i = a.row();
         rows[i].residual.add(a.value(), x[j]);
         rows[i].scale += std::abs(a.value() * x[j]);
+        rows[i].unit = std::max(rows[i].unit, std::abs(a.value()));
         gradient.add(a.value(), z[i]);
         size += std::abs(a.value() * z[i]);
       }
@@ -1617,6 +1653,18 @@ bool DefaultSolver<double>::verify_equations(const DefaultInfo<> &info,
         weight += rows[i].scale * std::abs(z[i]);
       if (inequality[i])
         products += std::abs(rows[i].residual.value() * z[i]);
+      // A tiny row can meet an absolute tolerance while still
+      // excluding the reported point in the original variable units.
+      // Test feasibility before adding the slack. Ignore zero rows
+      // here and keep the original absolute check for them below.
+      if (!conic && rows[i].unit > 0 && rows[i].unit < 1. &&
+          rows[i].scale < 1.) {
+        const double test = inequality[i] ? rows[i].residual.value()
+                                          : std::abs(rows[i].residual.value());
+        if (!(test <= (settings.tol_feas - margin) *
+                          std::max(rows[i].unit, rows[i].scale)))
+          return false;
+      }
       rows[i].residual.add(1., s[i]);
       const double limit =
           active ? std::min(settings.tol_feas,

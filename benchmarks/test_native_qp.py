@@ -68,7 +68,8 @@ class AuditTest(unittest.TestCase):
         errors = absolute_errors(problem, x, z, s)
         self.assertEqual(errors, dict(absolute_feasibility=0.,
                                       absolute_stationarity=2.,
-                                      absolute_slack_equation=0.))
+                                      absolute_slack_equation=0.,
+                                      small_row_violation=0.))
         x[1] += .5
         s[2] += 1.
         errors = absolute_errors(problem, x, z, s)
@@ -82,7 +83,29 @@ class AuditTest(unittest.TestCase):
                    sp.csc_matrix([[1.+d]]), np.ones(1), 1)
         errors = absolute_errors(problem, np.array([1.-d]),
                                  np.zeros(1), np.zeros(1))
+        self.assertEqual(errors.pop("small_row_violation"), 0.)
         self.assertEqual(set(errors.values()), {d*d})
+
+    def test_small_row_violation(self):
+        # The stored slack is exactly zero on the two binding rows.
+        # The ordinary floor at one hides this change in variable units.
+        for f in (2.**-50, 2.**-38, 2.**-30):
+            a = sp.csc_matrix([[f], [-f], [0.]])
+            b = np.array([0., 0., -f])
+            for e in (0, 1):
+                problem = (sp.csc_matrix((1, 1)), np.zeros(1), a, b, e)
+                z = s = np.zeros(3)
+                for x in (-.25, 0., .25):
+                    errors = absolute_errors(problem, np.array([x]), z, s)
+                    self.assertLess(errors["absolute_feasibility"], 1e-8)
+                    self.assertEqual(errors["small_row_violation"], abs(x))
+            # A large, strictly feasible slack must not count as a
+            # violation. Constant rows retain the absolute check.
+            b[:2] = 4. * f
+            errors = absolute_errors(problem, np.array([1.]), z, s)
+            self.assertEqual(errors["small_row_violation"], 3. / 5.)
+            errors = absolute_errors((*problem[:4], 0), np.array([1.]), z, s)
+            self.assertEqual(errors["small_row_violation"], 0.)
 
     def test_unchanged_reported_residuals(self):
         for change in (dict(x=(1., 1.5)), dict(z=(0., .5, 0.)),

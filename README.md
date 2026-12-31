@@ -183,6 +183,15 @@ the multipliers. It also checks the two residual contributions to the
 duality gap separately. Large multipliers or variables can amplify
 small equation errors that cancel in the reported gap.
 
+For a polyhedral QP with inequalities, an absolute feasibility floor
+can hide a constraint whose coefficients and right-hand side are tiny.
+The solver checks such rows relative to the larger of the largest
+coefficient magnitude and `|b_i| + sum_j |A_ij x_j|`. Constant rows
+retain the absolute test. With equilibration enabled, small QPs (up to
+64 variables and 128 constraints) can change row units by powers of two
+before Ruiz equilibration. The solver restores the original solution
+units before checking the equations.
+
 With iterative refinement enabled, the solver can also reduce equation
 errors in original units after convergence. It can correct multipliers on
 individual bounds, reconstruct them from consecutive slope constraints,
@@ -197,6 +206,15 @@ original checks and meets `tol_feas` on each equation in absolute units.
 The reported residuals and stopping criteria remain normalized. Absolute
 accuracy depends on the scale of the problem and on the spacing of
 representable numbers. Callbacks and verbose solves skip this step.
+
+For small QPs with nonzero curvature the solver can also factor a
+tentative active set. The dense system has at most 128 rows. It first
+tries one correction with row pivoting. If needed, it uses complete
+pivoting for further corrections. At a singular solution it can move
+the free coordinates toward a basic solution, backing off if a bound or
+roundoff prevents acceptance. Optional regularization selects another
+candidate on the same face. All checks use the unregularized problem.
+A failed attempt leaves the original iterate available.
 
 Near convergence, a nearly full Newton step with negligible centering
 can also supply a candidate at the end of the direction. The solver
@@ -285,6 +303,10 @@ Clique ordering and merging heuristics can differ from upstream.
 src/kkt.hpp implements a single-threaded QDLDL-style sparse LDLᵀ method
 with Eigen CSC and AMD, signed static and dynamic regularization, and
 refinement against the original KKT matrix. Each solve starts fresh.
+For systems with at most 32 rows it tracks exact minimum degrees using
+one bit mask per column. For mixed polyhedral problems with the default
+safeguards it can use this ordering through 64 rows. Larger systems use
+AMD or the structured orderings described below.
 On SSE2 builds, the packed factorization processes consecutive dense
 columns four at a time. It stops at intervening sparse dependencies and
 keeps the subtraction order for every row and pivot.
@@ -443,7 +465,7 @@ use exact rational checks on the returned floating-point vectors.
 Run `python benchmarks/singular.py build/reference_driver` to repeat it.
 The reference builds also run [70,013 conic stress cases](benchmarks/README.md#conic-stress-tests),
 [23,280 equality stress cases](benchmarks/README.md#equality-stress-tests)
-and [108,200 mixed QPs](benchmarks/README.md#mixed-qp-stress-tests)
+and [112,322 mixed QPs](benchmarks/README.md#mixed-qp-stress-tests)
 with known optima or verifiable infeasibility certificates.
 The full 138-problem comparison is available through a manual workflow run.
 Windows and Linux jobs also publish repeated timing measurements against

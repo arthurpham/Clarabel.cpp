@@ -1230,6 +1230,48 @@ void affineBox() {
         "affine box substitution and multiplier recovery");
 }
 
+// Recovering an affine coordinate one ulp from its exact value can
+// change either an equality or a slack by more than tol_feas. Subtract
+// the known point before applying the large row on binary64 platforms.
+void affineRoundoff() {
+  const double scale = 134217728.;
+  {
+    M P(2, 2), A(3, 2);
+    P.insert(0, 0) = 1. / 16;
+    P.insert(1, 1) = 1. / 64;
+    A.insert(0, 0) = scale;
+    A.insert(0, 1) = -1.75 * scale;
+    A.insert(1, 1) = scale / 8;
+    A.insert(2, 1) = -2048.;
+    V q(2), b(3);
+    q << 2.515625, -1.59375;
+    b << 3.25 * scale, -scale / 4, 4096.;
+    DefaultSolver<> solver(P, q, A, b, {ZeroConeT<>(1), NonnegativeConeT<>(2)});
+    solved(solver);
+    const auto &r = solver.solution();
+    check(std::abs((r.x[0] + .25) - 1.75 * (r.x[1] + 2.)) * scale <= 1e-8 &&
+              std::abs(r.x[1] + 2.) <= 1e-12,
+          "rounded affine coordinate violates original equality");
+  }
+  {
+    M P(2, 2), A(2, 2);
+    P.insert(0, 0) = 4.;
+    P.insert(1, 1) = 64.;
+    A.insert(0, 0) = -3. / 256;
+    A.insert(0, 1) = -2. / 256;
+    A.insert(1, 1) = scale;
+    V q(2), b(2);
+    q << 6.625, -48.25;
+    b << 15. / 1024, 8.75 * scale;
+    DefaultSolver<> solver(P, q, A, b, {ZeroConeT<>(1), NonnegativeConeT<>(1)});
+    solved(solver);
+    const auto &r = solver.solution();
+    check(std::abs((r.x[1] - .75) * scale + (r.s[1] - 8. * scale)) <= 1e-8 &&
+              std::abs(r.x[0] + 1.75) <= 1e-12,
+          "rounded affine coordinate loses inactive slack");
+  }
+}
+
 // Single lower bounds leave some entries at their unconstrained minima
 // and others exactly at zero. The remaining entries have active uppers.
 void independentCoordinates() {
@@ -1811,27 +1853,33 @@ void complementaryRefinement() {
 
   // Strongly convex and feasible. Restarting at a near-optimum can
   // incorrectly suggest an approximate ray when the rows are tiny.
-  for (int n : {3, 4}) {
+  // The coupled system needs eight binding rows. Leave room to
+  // solve the final system after adding the last violated row.
+  for (int n : {3, 4, 16}) {
+    const bool coupled = n == 16;
     M H(n, n), B(n, n);
     V expected = V::LinSpaced(n, 1., n), z = V::Zero(n);
     for (int j = 0; j < n; ++j) {
       const bool active = j % 2 == 0;
-      const double scale = active ? 0x1p29 : 1.;
-      H.insert(j, j) = 0x1p-8 / scale;
+      const double scale = active ? (coupled ? 0x1p28 : 0x1p29) : 1.;
+      H.insert(j, j) = (coupled ? 0x1p-12 : 0x1p-8) / scale;
       B.insert(j, j) = -1. / scale;
+      if (coupled)
+        B.insert(j, (j + 1) % n) = .5 / scale;
       expected[j] *= scale;
       if (active)
         z[j] = scale;
     }
     const V cost = -H * expected - B.transpose() * z;
-    V bound = B * expected;
+    V slack = V::Zero(n);
     for (int j = 1; j < n; j += 2)
-      bound[j] += 1.;
+      slack[j] = 1.;
+    const V bound = B * expected + slack;
     DefaultSolver<> qp(H, cost, B, bound, {NonnegativeConeT<>(n)}, opt);
     solved(qp);
     const auto solution = qp.solution();
     const double optimum = expected.dot(.5 * (H * expected) + cost);
-    check((B * solution.x + solution.s - bound).norm() <= 1e-8 &&
+    check((B * (solution.x - expected) + (solution.s - slack)).norm() <= 1e-8 &&
               (H * solution.x + cost + B.transpose() * solution.z).norm() <=
                   1e-8 &&
               solution.s.minCoeff() >= 0. && solution.z.minCoeff() >= 0. &&
@@ -1935,6 +1983,7 @@ int main() {
   weakCurvature();
   slopeBounds();
   affineBox();
+  affineRoundoff();
   independentCoordinates();
   impliedUpperBounds();
   largeEqualitySolutions();

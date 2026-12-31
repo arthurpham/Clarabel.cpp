@@ -48,6 +48,14 @@ scaled checks and all three absolute maxima at or below 1e-8. The audit
 requires C++ to pass both sets of checks on the pinned QPs. These
 columns are separate from the criteria for comparing timings.
 
+The same integer calculation also checks for small constraints obscured
+by the floor at one in a scaled residual. For nonconstant rows let
+`d_i = max(max_j |A_ij|, |b_i| + sum_j |A_ij x_j|)`. For `d_i < 1`,
+`small_row_violation` reports the maximum equality error or positive
+inequality violation divided by `d_i`, before adding any slack. The
+maximum defaults to zero if there are no such rows. The C++ limit is
+1e-8. This additional check leaves both timing subsets unchanged.
+
 A timing ratio requires a verified C++ result, a Solved Rust result with
 both reported residuals at most 1e-8, and objectives within 1e-6 times
 the larger of one and the absolute Rust objective. The summary also gives
@@ -512,7 +520,7 @@ satisfy its original equations.
 
 ## Mixed QP stress tests
 
-With `CLARABEL_REFERENCE_TESTS=ON`, run the same 108,200 problems as
+With `CLARABEL_REFERENCE_TESTS=ON`, run the same 112,322 problems as
 the reference CI jobs on any supported platform.
 
 ```sh
@@ -561,7 +569,7 @@ includes equalities in both orientations and multiplies rows by powers
 of two and odd factors from 1 through 7. Run
 `build/mixed_stress --bound-combinations 500000` for a longer sweep.
 
-The final 2,048 cases combine two constraints with positive integer
+Another 2,048 cases combine two constraints with positive integer
 weights and impose the opposite inequality. The last row allows or
 excludes the known point by 2⁻³⁸ to 2⁻⁸ before scaling. Its row scale
 includes an odd multiplier from 1 through 15. Run
@@ -574,3 +582,15 @@ equations at 1e-8. Cost error, gap and complementarity are checked against
 For either type of infeasibility the test verifies the returned normalized
 ray on the original matrices at 1e-8 and requires both objectives to be NaN.
 Failures print the seed and the numeric solver status.
+
+The scaled suite adds 4,096 consecutive seeds and 26 regression cases.
+The six families include diagonal and coupled Gram matrices, rank
+deficiency, simple bounds and general inequalities. Row multipliers range
+from 2⁻²⁷ to 2²⁷. Known primal and dual points satisfy the equations
+exactly before solution. This suite checks the original objective, gap
+and complementarity at a relative tolerance of 1e-8 with a unit floor.
+It also checks feasibility, slack and stationarity in absolute units at
+1e-8. Compensated sums with product remainders preserve errors below one
+ulp of a large right-hand side. For very small rows it checks feasibility
+relative to the row scale as in the native QP audit.
+Run `build/mixed_stress --scaled 1200000` for a longer sweep.

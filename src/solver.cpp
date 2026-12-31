@@ -459,14 +459,27 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
   // An unsuccessful presolve can consume iterations before the first
   // full solve. Only explicit restarts change the IPM strategy.
   const auto first = I.iterations;
-  const bool restart = mode == IpmMode::Recovery || mode == IpmMode::ScaleRhs;
-  const bool rowOnly = restart && !conic;
   const int n = q.size(), m = b.size();
   M H = P, B = A;
   V g = q, f = b;
   const std::vector<bool> noFlags;
+  const bool smallQp = n <= 64 && m <= 128 && P.nonZeros();
+  V scaleRows;
+  double maxEntry = 0.;
+  if (smallQp && !conic && original &&
+      (mode == IpmMode::Automatic || mode == IpmMode::Recovery) &&
+      o.equilibrate_enable && o.equilibrate_max_iter &&
+      o.equilibrate_max_scaling > 1. && !termination_callback && !o.verbose &&
+      std::find(inequality.begin(), inequality.end(), true) != inequality.end())
+    scaleRows = normalizeWeakRows(B, f, o.equilibrate_max_scaling,
+                                  mode == IpmMode::Recovery, maxEntry);
+  const bool restart = (mode == IpmMode::Recovery && !scaleRows.size()) ||
+                       mode == IpmMode::ScaleRhs;
+  const bool rowOnly = restart && !conic;
   Scaling sc(H, g, B, f, o, conic ? noFlags : inequality, rowOnly,
              mode == IpmMode::ScaleRhs);
+  if (scaleRows.size())
+    sc.e.array() *= scaleRows.array();
   ConeSystem cones;
   V h = V::Zero(m), constant(n + m);
   int degree = 1;
@@ -507,14 +520,13 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
   // ordinary iteration trace and custom limits keep their budget.
   const bool qpRecovery = mixed && !termination_callback && !o.verbose &&
                           o.max_iter - first >= 2 * stallThreshold;
-  // Keep the ordinary ordering and refinement on retries and when
+  // Keep the ordinary ordering and refinement on row-only retries and when
   // the user has disabled the numerical safeguards.
-  const bool fastQp = mode == IpmMode::Automatic && qpRecovery &&
-                      o.equilibrate_enable && o.equilibrate_max_iter &&
-                      o.static_regularization_enable &&
-                      o.dynamic_regularization_enable &&
-                      o.iterative_refinement_enable &&
-                      o.iterative_refinement_max_iter;
+  const bool fastQp =
+      (mode == IpmMode::Automatic || scaleRows.size()) && qpRecovery &&
+      o.equilibrate_enable && o.equilibrate_max_iter &&
+      o.static_regularization_enable && o.dynamic_regularization_enable &&
+      o.iterative_refinement_enable && o.iterative_refinement_max_iter;
   KKT kkt(H, B, o, I, cones.pattern,
           mode == IpmMode::Automatic && !conic && ranges.empty(),
           fastQp ? inequality : noFlags);
@@ -698,7 +710,7 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
     };
     double tau = 1, kappa = 1;
     bool reduceCentering = false;
-    bool triedProjection = false;
+    bool triedProjection = false, triedActive = false;
     for (;; ++I.iterations) {
       validIterate = false;
       if (!(tau > 0 && (fixedTau || kappa > 0)))
@@ -803,7 +815,9 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
                              o.iterative_refinement_enable &&
                              o.iterative_refinement_max_iter && !o.verbose &&
                              !termination_callback;
-      if (meetsTolerance(o.tol_feas, o.tol_gap_abs, o.tol_gap_rel)) {
+      const bool meets =
+          meetsTolerance(o.tol_feas, o.tol_gap_abs, o.tol_gap_rel);
+      if (meets) {
         const bool products = productCheck(o.tol_feas);
         const bool rows = rowCheck(o.tol_feas);
         if (products && rows &&
@@ -821,7 +835,8 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
           // product can hide a large absolute error, so allow a few ulps
           // before skipping the compensated residual calculation.
           if (canRefine &&
-              (std::max({normb, normq, npx, natz}) *
+              (std::max(
+                   {normb, normq, npx, natz, maxEntry * std::max(nx, nz)}) *
                        (8 * std::numeric_limits<double>::epsilon()) >
                    o.tol_feas ||
                (std::max(primal, dual) > o.tol_feas &&
@@ -879,6 +894,22 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
               break;
             }
           }
+        }
+      }
+      // A solution along an almost flat direction can deteriorate before
+      // full convergence. Try a verified active-set correction once.
+      if (!meets && canRefine && !triedActive && smallQp && reducedFeasible &&
+          std::max({normb, normq, nx, nz}) *
+                  (8 * std::numeric_limits<double>::epsilon()) >
+              o.tol_feas &&
+          meetsTolerance(o.reduced_tol_feas, o.reduced_tol_gap_abs,
+                         o.reduced_tol_gap_rel) &&
+          elapsed() < o.time_limit) {
+        triedActive = true;
+        if (refine_qp(kkt, sc, o, tau, kappa, degree, o.time_limit - elapsed(),
+                      true)) {
+          I.status = Status::Solved;
+          break;
         }
       }
       if (kkt.narrowEqualities())

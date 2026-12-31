@@ -542,6 +542,55 @@ void checkDiagonalColumns() {
     throw std::runtime_error("diagonal-only refinement failed");
 }
 
+// Count the fill independently, using a dense graph and a linear
+// search. Include both threshold sizes and a vertex of degree 63.
+void checkSmallOrdering() {
+  for (int size : {31, 32, 33, 63, 64, 65})
+    for (int n : {1, size / 2}) {
+      const int m = size - n;
+      M P(n, n), A(m, n);
+      P.setIdentity();
+      Eigen::MatrixXi edge = Eigen::MatrixXi::Zero(size, size);
+      for (int j = 0; j < n; ++j)
+        for (int i = 0; i < m; ++i)
+          if (n == 1 || (j * 7 + i * 13 + i * j) % 19 < 3) {
+            A.insert(i, j) = (j + 2 * i) % 5 ? .25 : -.5;
+            edge(n + i, j) = edge(j, n + i) = 1;
+          }
+      A.makeCompressed();
+      DefaultInfo<> info;
+      DefaultSettings<> settings;
+      settings.static_regularization_enable = false;
+      settings.iterative_refinement_enable = false;
+      KKT kkt(P, A, settings, info, {}, false, std::vector<bool>(m, true));
+      if (size <= 64) {
+        size_t fill = 0;
+        for (int k = 0; k < size; ++k) {
+          Eigen::Index v;
+          fill += edge.colwise().sum().minCoeff(&v);
+          for (int i = 0; i < size; ++i)
+            if (edge(i, v))
+              for (int j = 0; j < size; ++j)
+                if (i != j && edge(j, v))
+                  edge(i, j) = 1;
+          edge.row(v).setZero();
+          edge.col(v).setZero();
+          edge(v, v) = size;
+        }
+        if (info.linsolver.nnzL != fill)
+          throw std::runtime_error("unexpected minimum degree fill");
+      }
+      const V x = V::LinSpaced(n, 1., 2.), z = V::LinSpaced(m, -1., -.5);
+      const V h = V::LinSpaced(m, 1., 2.);
+      V rhs(size), expected(size);
+      rhs << x + A.transpose() * z, A * x - h.cwiseProduct(z);
+      expected << x, z;
+      kkt.factor(h);
+      if (!kkt.solve(rhs).isApprox(expected, 1e-12))
+        throw std::runtime_error("incorrect small KKT solve");
+    }
+}
+
 // Lower and upper bounds are interleaved with coupled rows. Include
 // a free diagonal, a singleton equality, and an isolated dual row.
 void checkBoundOrdering() {
@@ -1019,6 +1068,7 @@ int main() {
   checkDenseTriples();
   checkDiagonalColumns();
   checkEqualityOrdering();
+  checkSmallOrdering();
   checkBoundOrdering();
   checkOrderedBounds();
   for (int width : {2, 11, 12})
