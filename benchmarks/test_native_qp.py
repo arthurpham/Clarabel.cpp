@@ -40,6 +40,21 @@ class AuditTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.check_solution(s=(0., 0.))
 
+    def test_weighted_residual_cancellation(self):
+        # Both cost estimates round to zero. A tiny error in the
+        # equality and a tiny gradient each shift the gap by about one.
+        t = 2.**20
+        problem = (sp.csc_matrix([[2.]]), np.array([-t]),
+                   sp.csc_matrix([[1.]]), np.array([t + 1./t]), 1)
+        stats = ("Solved", 0., 0., 0., 1, .001)
+        row = audit(problem, (stats, np.array([t]), np.array([-t + 1./t]), np.zeros(1)))
+        self.assertLessEqual(row["stationarity"], 1e-8)
+        self.assertLessEqual(row["slack_equation"], 1e-8)
+        self.assertEqual(row["gap"], 0.)
+        self.assertGreater(row["weighted_stationarity"], .99)
+        self.assertGreater(row["weighted_feasibility"], .99)
+        self.assertFalse(row["checked"])
+
     def test_auto_counts(self):
         for seconds in (.0001, .001, .015, .1, .5, 1., 120.):
             count = adaptive_repeats(seconds)

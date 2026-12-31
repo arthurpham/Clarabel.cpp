@@ -120,7 +120,73 @@ struct Scaling {
           previous.array();
     };
     V dx(d.size()), de(e.size());
-    for (unsigned k = 0; k < opt.equilibrate_max_iter; ++k) {
+    V diagonal, columns;
+    const bool cached =
+        A.cols() >= 256 && A.cols() > A.rows() && A.rows() && P.nonZeros() &&
+        P.nonZeros() <= A.cols() && opt.equilibrate_max_iter > 1 &&
+        opt.equilibrate_min_scaling <= 1 && opt.equilibrate_max_scaling >= 1 &&
+        // Squaring a column scale must also be safe at an implicit
+        // zero on the Hessian diagonal.
+        maxScale <= std::sqrt(std::numeric_limits<double>::max()) *
+                        opt.equilibrate_min_scaling &&
+        !rowScale.size() && !scaleRhs && !inequality.empty() &&
+        std::find(inequality.begin(), inequality.end(), true) ==
+            inequality.end() &&
+        unitRows(P, A, de, diagonal, columns);
+    const bool linear = !cached || (q.array() != 0.).any();
+    auto scaleCost = [&](auto &matrix, double total) {
+      double norm =
+          std::max(total / q.size(), linear ? q.lpNorm<Eigen::Infinity>() : 0.);
+      double c = 1;
+      if (norm > 0) {
+        c = std::clamp(cost / norm, opt.equilibrate_min_scaling,
+                       opt.equilibrate_max_scaling) /
+            cost;
+        matrix *= c;
+        if (linear)
+          q *= c;
+        cost *= c;
+      }
+      return c;
+    };
+
+    // If every row has infinity norm one, de is identically one.
+    // Reuse the column maxima until a unit coefficient could change
+    // or a scaled coefficient can exceed one. Update A on each pass
+    // to retain the rounding of the general iteration.
+    unsigned k = 0;
+    if (cached) {
+      bool unit = true;
+      while (unit && k < opt.equilibrate_max_iter) {
+        ++k;
+        dx = columns.cwiseMax(diagonal.cwiseAbs());
+        scale(dx, d);
+        d.array() *= dx.array();
+        if (linear)
+          q.array() *= dx.array();
+        diagonal.array() *= dx.array().square();
+        double total = 0;
+        for (int j = 0; j < A.cols(); ++j) {
+          total += std::abs(diagonal[j]);
+          const double t = dx[j];
+          if (t == 1.)
+            continue;
+          if (columns[j] == 1.)
+            unit = false;
+          columns[j] *= t;
+          if (!(columns[j] <= 1.))
+            unit = false;
+          for (M::InnerIterator a(A, j); a; ++a)
+            a.valueRef() *= t;
+        }
+        if (scaleCost(diagonal, total) == 1. && (dx.array() == 1.).all())
+          k = opt.equilibrate_max_iter;
+      }
+      for (int j = 0; j < P.cols(); ++j)
+        for (M::InnerIterator p(P, j); p; ++p)
+          p.valueRef() = diagonal[j];
+    }
+    for (; k < opt.equilibrate_max_iter; ++k) {
       de.setZero();
       for (int j = 0; j < A.cols(); ++j) {
         double norm = 0;
@@ -149,16 +215,7 @@ struct Scaling {
         for (M::InnerIterator it(A, j); it; ++it)
           it.valueRef() *= dx[j] * de[it.row()];
       }
-      double norm = std::max(total / q.size(), q.lpNorm<Eigen::Infinity>());
-      double c = 1;
-      if (norm > 0) {
-        c = std::clamp(cost / norm, opt.equilibrate_min_scaling,
-                       opt.equilibrate_max_scaling) /
-            cost;
-        P *= c;
-        q *= c;
-        cost *= c;
-      }
+      const double c = scaleCost(P, total);
       // Only an exact fixed point can safely skip the remaining passes.
       if (c == 1. && (dx.array() == 1.).all() && (de.array() == 1.).all())
         break;
@@ -170,6 +227,36 @@ struct Scaling {
   }
 
 private:
+  // Check for a diagonal Hessian and a unit entry in each row.
+  // Empty columns and explicit zeros retain their original pattern.
+  static bool unitRows(const M &P, const M &A, V &seen, V &diagonal,
+                       V &columns) {
+    diagonal.setZero(P.cols());
+    columns.resize(A.cols());
+    seen.setZero();
+    for (int j = 0; j < A.cols(); ++j) {
+      M::InnerIterator p(P, j);
+      if (p) {
+        if (p.row() != j)
+          return false;
+        diagonal[j] = p.value();
+        if (++p)
+          return false;
+      }
+      double norm = 0;
+      for (M::InnerIterator a(A, j); a; ++a) {
+        const double v = std::abs(a.value());
+        if (v > 1.)
+          return false;
+        if (v == 1.)
+          seen[a.row()] = 1.;
+        norm = std::max(norm, v);
+      }
+      columns[j] = norm;
+    }
+    return seen.minCoeff() == 1.;
+  }
+
   // Ruiz equilibrates the matrix. Large right-hand sides can still leave
   // a badly scaled initial point for the homogeneous embedding.
   void balanceRhs(M &P, V &q, M &A, V &b, const DefaultSettings<> &opt,

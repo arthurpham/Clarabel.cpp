@@ -28,7 +28,7 @@ stationarity equations one at a time with the scaling in `kkt_errors`.
 It requires zero equality slacks and nonnegative inequality slacks. It
 checks the scaled equation `Ax + s = b` and complementarity with the
 returned slack as well as with the slack implied by the primal point.
-It also checks multiplier signs, the primal–dual gap,
+It also checks multiplier signs, both weighted residuals, the primal–dual gap,
 and the reported objective against the value recomputed from the upper
 triangle of P. The tolerance for scaled errors and reported residuals
 is 1e-8. Each C++ result must pass all checks. The `rust_checked` column
@@ -147,6 +147,9 @@ inequality multipliers and checks the following errors against 1e-8.
   of `|P||x| + |q| + |Aᵀ||z|`. Floor each denominator at one.
 - Check the absolute objective gap and sum of absolute inequality
   complementarity products, each divided by `max(1, abs(objective))`.
+- Use the same denominator for `abs(xᵀ(Px + q + Aᵀz))` and
+  `abs(zᵀ(Ax - b))`. Check the two terms separately to catch cancellation
+  in the gap.
 
 The optional reference columns retain the default Rust result. For a
 primal infeasibility claim, check the sign conditions and report
