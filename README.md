@@ -176,7 +176,8 @@ no verified optimum. Callbacks, verbose output and iteration limits
 below eight skip this search.
 
 For linear and quadratic problems with inequalities, the solver checks
-the final costs and each original equation with compensated products.
+the final costs and each original equation. It allows for rounding error
+and uses compensated products when the bounds are inconclusive.
 It recomputes slack from the constraints and checks the products with
 the multipliers. It also checks the two residual contributions to the
 duality gap separately. Large multipliers or variables can amplify

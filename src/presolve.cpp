@@ -720,6 +720,13 @@ bool compactEquality(const M &P, const V &q, const M &A, const V &b, V &point,
   }
   return true;
 }
+
+struct SimpleDot {
+  double sum = 0.;
+  static constexpr double error = 0.;
+  void add(double a, double v) { sum += a * v; }
+  double value() const { return sum; }
+};
 } // namespace
 
 // For small mixed QPs, first minimize over the equalities. Add the
@@ -1463,86 +1470,114 @@ bool DefaultSolver<double>::check_qp_solution(const V &px, const V &ax,
 }
 
 // Near a flat direction x'Px may lose accuracy even when the reported
-// gap is small. Accumulate errors through the final cost products and
+// gap is small. Carry error bounds through the final cost products and
 // check the equations on the original rows. Direct active-set solutions
 // also have to pass the tighter roundoff tests before bypassing the IPM.
 template <>
 bool DefaultSolver<double>::verify_qp_result(const DefaultInfo<> &info,
                                              const V &px, const V &atz,
                                              bool active) const {
-  using detail::CompensatedDot;
-  constexpr double roundoff = 64 * std::numeric_limits<double>::epsilon();
-  struct Row {
-    CompensatedDot residual;
-    double scale;
-  };
-  std::vector<Row> rows(b.size());
-  CompensatedDot cost, dual, stationarity, feasibility;
-  for (int i = 0; i < b.size(); ++i) {
-    rows[i].residual.sum = -b[i];
-    rows[i].scale = std::abs(b[i]);
-    dual.add(-b[i], z[i]);
-  }
-  for (int j = 0; j < q.size(); ++j) {
-    CompensatedDot gradient;
-    double size = std::abs(q[j]);
-    for (M::InnerIterator p(P, j); p; ++p) {
-      const double v = x[p.row()];
-      gradient.add(p.value(), v);
-      size += std::abs(p.value() * v);
+  auto verify = [&](auto cost, double margin) {
+    using Dot = decltype(cost);
+    double weight = 1.;
+    constexpr double roundoff = 64 * std::numeric_limits<double>::epsilon();
+    struct Row {
+      Dot residual;
+      double scale;
+    };
+    std::vector<Row> rows(b.size());
+    Dot dual, stationarity, feasibility;
+    for (int i = 0; i < b.size(); ++i) {
+      rows[i].residual.sum = -b[i];
+      rows[i].scale = std::abs(b[i]);
+      dual.add(-b[i], z[i]);
     }
-    cost.add(q[j], x[j]);
-    for (double v : {gradient.sum, gradient.error}) {
-      cost.add(.5 * x[j], v);
-      dual.add(-.5 * x[j], v);
-    }
-    gradient.add(q[j], 1.);
-    for (M::InnerIterator a(A, j); a; ++a) {
-      const int i = a.row();
-      rows[i].residual.add(a.value(), x[j]);
-      rows[i].scale += std::abs(a.value() * x[j]);
-      gradient.add(a.value(), z[i]);
-      size += std::abs(a.value() * z[i]);
-    }
-    stationarity.add(gradient.value(), x[j]);
-    double limit = settings.tol_feas * std::max(1., size);
-    if (active) {
-      const double scale =
-          std::max({1., std::abs(px[j]), std::abs(q[j]), std::abs(atz[j])});
-      limit = std::min(settings.tol_feas, roundoff * scale);
-      if (!(std::abs(px[j] + q[j] + atz[j]) <= limit))
+    for (int j = 0; j < q.size(); ++j) {
+      Dot gradient;
+      double size = std::abs(q[j]);
+      for (M::InnerIterator p(P, j); p; ++p) {
+        const double v = x[p.row()];
+        gradient.add(p.value(), v);
+        size += std::abs(p.value() * v);
+      }
+      cost.add(q[j], x[j]);
+      auto quadratic = [&](double v) {
+        cost.add(.5 * x[j], v);
+        dual.add(-.5 * x[j], v);
+      };
+      quadratic(gradient.sum);
+      if (!margin)
+        quadratic(gradient.error);
+      gradient.add(q[j], 1.);
+      for (M::InnerIterator a(A, j); a; ++a) {
+        const int i = a.row();
+        rows[i].residual.add(a.value(), x[j]);
+        rows[i].scale += std::abs(a.value() * x[j]);
+        gradient.add(a.value(), z[i]);
+        size += std::abs(a.value() * z[i]);
+      }
+      stationarity.add(gradient.value(), x[j]);
+      if (margin)
+        weight += size * std::abs(x[j]);
+      double limit = (settings.tol_feas - margin) * std::max(1., size);
+      if (active) {
+        const double scale =
+            std::max({1., std::abs(px[j]), std::abs(q[j]), std::abs(atz[j])});
+        limit = std::min(settings.tol_feas, roundoff * scale);
+        if (!(std::abs(px[j] + q[j] + atz[j]) <= limit))
+          return false;
+      }
+      if (!(std::abs(gradient.value()) <= limit))
         return false;
     }
-    if (!(std::abs(gradient.value()) <= limit))
+    // The gap is x' (Px + q + A'z) - z' (Ax - b). Check each term
+    // separately so cancellation between the two cannot hide drift.
+    // Inequality products use b - Ax as well as the stored slack
+    // already checked by the caller.
+    double products = 0.;
+    for (int i = 0; i < b.size(); ++i) {
+      feasibility.add(rows[i].residual.value(), z[i]);
+      if (margin)
+        weight += rows[i].scale * std::abs(z[i]);
+      if (inequality[i])
+        products += std::abs(rows[i].residual.value() * z[i]);
+      rows[i].residual.add(1., s[i]);
+      const double limit =
+          active ? std::min(settings.tol_feas,
+                            roundoff * std::max(1., std::abs(b[i])))
+                 : (settings.tol_feas - margin) * std::max(1., rows[i].scale);
+      if (!(std::abs(rows[i].residual.value()) <= limit))
+        return false;
+    }
+    if (!std::isfinite(weight) || !std::isfinite(cost.value()) ||
+        !std::isfinite(dual.value()))
       return false;
-  }
-  const double scale =
-      std::max(1., std::min(std::abs(cost.value()), std::abs(dual.value())));
-  const double tol =
-      std::max(settings.tol_gap_abs, settings.tol_gap_rel * scale);
-  if (!(std::abs((cost.sum - dual.sum) + (cost.error - dual.error)) <= tol &&
-        std::abs((cost.sum - info.cost_primal) + cost.error) <= tol &&
-        std::abs((dual.sum - info.cost_dual) + dual.error) <= tol))
-    return false;
-  // The gap is x' (Px + q + A'z) - z' (Ax - b). Check each term
-  // separately so cancellation between the two cannot hide drift.
-  // Inequality products use b - Ax as well as the stored slack
-  // already checked by the caller.
-  double products = 0.;
-  for (int i = 0; i < b.size(); ++i) {
-    feasibility.add(rows[i].residual.value(), z[i]);
-    if (inequality[i])
-      products += std::abs(rows[i].residual.value() * z[i]);
-    rows[i].residual.add(1., s[i]);
-    const double limit = active
-                             ? std::min(settings.tol_feas,
-                                        roundoff * std::max(1., std::abs(b[i])))
-                             : settings.tol_feas * std::max(1., rows[i].scale);
-    if (!(std::abs(rows[i].residual.value()) <= limit))
+    const double budget = margin * weight;
+    const double scale = std::max(
+        1., std::min(std::abs(cost.value()), std::abs(dual.value())) - budget);
+    const double tol =
+        std::max(settings.tol_gap_abs, settings.tol_gap_rel * scale) - budget;
+    if (!(std::abs((cost.sum - dual.sum) + (cost.error - dual.error)) <= tol &&
+          std::abs((cost.sum - info.cost_primal) + cost.error) <= tol &&
+          std::abs((dual.sum - info.cost_dual) + dual.error) <= tol))
       return false;
-  }
-  return products <= tol && std::abs(stationarity.value()) <= tol &&
-         std::abs(feasibility.value()) <= tol;
+    return products <= tol && std::abs(stationarity.value()) <= tol &&
+           std::abs(feasibility.value()) <= tol;
+  };
+
+  // With ordinary sums the longest accumulation chain has at most
+  // n products for a Hessian column followed by 2n additions to the
+  // cost, or n + m products followed by n or m additions for a
+  // weighted residual. Allow 4 eps per dimension, including rounding
+  // the absolute sums themselves. Their weighted sum bounds the
+  // absolute terms in both costs, the gap and the residual products.
+  // Reserve that error in the acceptance tests. If the result is
+  // ambiguous, repeat with compensated products and the full tolerance.
+  const double margin =
+      4 * std::numeric_limits<double>::epsilon() * (8. + q.size() + b.size());
+  if (!active && margin < settings.tol_feas && verify(SimpleDot{}, margin))
+    return true;
+  return verify(detail::CompensatedDot{}, 0.);
 }
 
 template <>
