@@ -224,7 +224,10 @@ The homogeneous embedding and Mehrotra steps in src/solver.cpp adapt the
 [Clarabel.rs default solver](https://github.com/oxfordcontrol/Clarabel.rs/tree/b6aa0421ec818a31c7f26ada8f6cef2558c768bf/src/solver/implementations/default)
 to C++. Ruiz scaling is undone for termination and output. The QP path
 pre-normalizes large equality rows when their magnitudes exceed the
-combined row and column scaling range. Conic blocks use a common row
+combined row and column scaling range. For wide equality systems with
+a diagonal Hessian, the solver can reuse column maxima while all row
+infinity norms remain exactly one. It resumes the general Ruiz passes
+as soon as a row norm could change. Conic blocks use a common row
 scale to preserve cone membership. Large second-order and generalized
 power blocks use low-rank sparse expansions. Sparse PSD blocks support
 compact and separate linking equations and optional dual completion.
@@ -280,7 +283,11 @@ certificate.
 On sparse QPs with many variable bounds, the solver can move single-entry
 inequalities ahead of the other columns in the AMD ordering. A bound moves
 only if it already precedes its variable, preserving the factor's fill
-pattern. On quadratic problems with more inequalities than variables the
+pattern. For systems with more than three entries per column on average
+in the lower triangle, it must also precede every other neighbor of its
+variable except independent bounds. This preserves the order of the
+diagonal updates. The solver skips grouping above eight entries per column.
+On quadratic problems with more inequalities than variables the
 solver can also use the early predictor refinement rule after initialization.
 Recovery uses the original AMD order and full refinement checks.
 

@@ -220,6 +220,10 @@ def kkt_errors(problem, x, z):
     return dict(feasibility=np.max(violation / rows),
                 stationarity=np.max(abs(gradient) / cols),
                 complementarity=np.sum(abs(residual[e:] * z[e:])) / scale,
+                # The gap is x'gradient - z'residual. Both terms
+                # can be large even when their difference is zero.
+                weighted_stationarity=abs(x @ gradient) / scale,
+                weighted_feasibility=abs(z @ residual) / scale,
                 gap=abs(primal - dual) / scale)
 
 
@@ -244,7 +248,8 @@ def compare_reference(name, problem, lower, upper):
         metrics = {}
     else:
         metrics = kkt_errors(problem, np.asarray(r.x), np.asarray(r.z))
-    for key in ("feasibility", "stationarity", "complementarity", "gap"):
+    for key in ("feasibility", "stationarity", "complementarity", "gap",
+                "weighted_stationarity", "weighted_feasibility"):
         result["rust_" + key] = metrics.get(key)
     print(f"  Rust {status}, objective {r.obj_val:.12g}, scaled error {error(r.obj_val):.3g}",
           flush=True)

@@ -62,6 +62,7 @@ def audit(problem, result):
     valid = (status == "Solved" and math.isfinite(obj) and
              0 <= rp <= 1e-8 and 0 <= rd <= 1e-8)
     metrics = dict(feasibility=None, stationarity=None, complementarity=None,
+                   weighted_stationarity=None, weighted_feasibility=None,
                    gap=None, objective_error=None, min_multiplier=None,
                    slack_cone_error=None, slack_equation=None, slack_product=None)
     if status == "Solved" and all(np.isfinite(v).all() for v in (x, z, s)):

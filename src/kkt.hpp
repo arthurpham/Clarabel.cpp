@@ -228,8 +228,8 @@ class KKT {
   // A dual leaf with its only neighbor still active has no incoming
   // edges in L. Moving these leaves first groups one-entry columns
   // together in both triangular solves. Each update only changes its
-  // neighbor's diagonal, preserving AMD fill. The order of additions
-  // to a shared diagonal can change.
+  // neighbor's diagonal, preserving AMD fill. On denser systems
+  // retain the order of contributions to each diagonal as well.
   void groupLeaves(const M &lower, const std::vector<bool> &bounds) {
     // Use the diagonal scratch space for the only neighbor (plus one)
     // or -1 for a row with multiple neighbors. Primal slots start at
@@ -243,21 +243,42 @@ class KKT {
           mark[i] = mark[i] ? -1 : j + 1;
       }
     auto *order = perm.indices().data();
+    const bool preserve = lower.nonZeros() > 3 * int64_t(N);
+    if (preserve) {
+      // Stop at the first non-bound neighbor or the primal itself.
+      // No fill update can reach a primal before one such neighbor
+      // is eliminated. Borrow the reach offsets until partitioning.
+      auto *rank = reachPtr.data() + 1;
+      for (int j = 0; j < N; ++j)
+        rank[order[j]] = size_t(j);
+      for (int j = 0; j < n; ++j)
+        mark[j] = int(rank[j]);
+      for (int j = 0; j < n; ++j)
+        for (int p = col[j] + 1; p < col[j + 1]; ++p) {
+          const int i = row[p];
+          if (i < n)
+            mark[i] = std::min(mark[i], int(rank[j]));
+          if (i < n || mark[i] < 0 || !bounds[i - n])
+            mark[j] = std::min(mark[j], int(rank[i]));
+        }
+    }
     int leaves = 0;
     for (int j = 0; j < N; ++j) {
       const int i = order[j];
       if (i < n)
         mark[i] = -1;
       else if (mark[i] > 0) {
-        if (!bounds[i - n] || mark[mark[i] - 1])
+        const int stop = mark[mark[i] - 1];
+        if (!bounds[i - n] || (preserve ? j >= stop : stop != 0))
           mark[i] = -1;
         else
           ++leaves;
       }
     }
     // Only partition when singleton columns make up a substantial
-    // fraction of the sweeps. Keep each group's relative order.
-    if (leaves <= N / 3)
+    // fraction of the sweeps. Use a lower threshold for the initial
+    // subset of bounds and keep each group's relative order.
+    if (leaves <= N / (preserve ? 5 : 3))
       return;
     // The symbolic pass writes every reach offset except offset zero
     // before reading it. Borrow this space for the remaining columns.
@@ -466,9 +487,16 @@ class KKT {
     // Apply the three subtractions in their original column order.
     int j = 0;
     // Each leading bound has a single entry at offset j of L.
-    for (; j < leadingBounds; ++j)
-      for (int lane = 0; lane < Width; ++lane)
-        data[Width * r[j] + lane] -= l[j] * data[Width * j + lane];
+    for (; j < leadingBounds; ++j) {
+      if constexpr (Width == 2) {
+        auto *out = data + size_t(2) * r[j];
+        const auto v =
+            _mm_mul_pd(_mm_loadu_pd(data + size_t(2) * j), _mm_set1_pd(l[j]));
+        _mm_storeu_pd(out, _mm_sub_pd(_mm_loadu_pd(out), v));
+      } else {
+        data[r[j]] -= l[j] * data[j];
+      }
+    }
     for (size_t k = 0;; ++k) {
       const int stop = k < triples.size() ? triples[k] : N;
       for (; j < stop; ++j) {
@@ -549,10 +577,17 @@ class KKT {
     }
     // All parents have already been solved and the bound columns
     // are independent. There is one multiply and subtract per lane.
-    for (int j = 0; j < leadingBounds; ++j)
-      for (int lane = 0; lane < Width; ++lane)
-        data[Width * j + lane] = data[Width * j + lane] / pivot[j] -
-                                 l[j] * data[Width * r[j] + lane];
+    for (int j = 0; j < leadingBounds; ++j) {
+      if constexpr (Width == 2) {
+        auto *out = data + size_t(2) * j;
+        const auto v = _mm_mul_pd(_mm_loadu_pd(data + size_t(2) * r[j]),
+                                  _mm_set1_pd(l[j]));
+        const auto t = _mm_div_pd(_mm_loadu_pd(out), _mm_set1_pd(pivot[j]));
+        _mm_storeu_pd(out, _mm_sub_pd(t, v));
+      } else {
+        data[j] = data[j] / pivot[j] - l[j] * data[r[j]];
+      }
+    }
 #else
     Panel<Width> y(data, Width, N);
     for (int j = 0; j < N; ++j) {
@@ -735,7 +770,7 @@ public:
       order(lower, equalityOnly && P.nonZeros() && P.nonZeros() <= n);
       if (!equalityOnly && pattern.empty() && N >= 256 &&
           bounds.size() == size_t(N - n) && N - n > N / 3 &&
-          lower.nonZeros() <= 3 * int64_t(N))
+          lower.nonZeros() <= 8 * int64_t(N))
         groupLeaves(lower, bounds);
     }
     Eigen::PermutationMatrix<Eigen::Dynamic> inverse(perm.inverse());
@@ -1150,7 +1185,24 @@ private:
     double *const values = value.data(), *const dval = D.data();
     auto *const offsets = next.data();
     const auto *const diagIndex = diag.data();
-    for (int k = 0; k < N; ++k) {
+    // A leading bound pivot has no incoming updates. Apply the same
+    // capped shift, falling back to the full pivot checks at the
+    // first exceptional entry or when a local shift floor is needed.
+    int first = 0;
+    if (leadingBounds && !localFloor) {
+      const double threshold = opt.dynamic_regularization_enable
+                                   ? opt.dynamic_regularization_eps
+                                   : 0.;
+      for (; first < leadingBounds; ++first) {
+        const double input = a[diagIndex[first]];
+        const double d =
+            input - (limitShift ? std::min(reg, -.01 * input) : reg);
+        if (!(input < 0 && d <= -threshold && std::isfinite(d)))
+          break;
+        dval[first] = d;
+      }
+    }
+    for (int k = first; k < N; ++k) {
       const bool tail = primalStart && k >= primalStart && k < primalStart + n;
       // All leading triples have already contributed to each primal
       // column in formSchur. Skip that prefix of the symbolic reach.

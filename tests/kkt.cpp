@@ -315,6 +315,49 @@ void checkEquilibrationBounds() {
     throw std::runtime_error("incorrect equilibration limits or zero row");
 }
 
+// Compare the cached column norms with ordinary Ruiz passes. Omitting
+// the row flags disables the equality shortcut. Keep the right-hand
+// side small so neither path needs additional balancing.
+void checkUnitRowScaling() {
+  constexpr int m = 97, n = 3 * m;
+  for (int mode = 0; mode < 6; ++mode) {
+    M P(n, n), A(m, n);
+    V q = V::Zero(n), b = V::LinSpaced(m, -1., 1.);
+    for (int i = 0; i < m; ++i) {
+      A.insert(i, i) = i % 2 ? -1. : 1.;
+      A.insert(i, i + m) = .03125 * (i % 16);
+      A.insert(i, i + 2 * m) = i * .000125;
+      P.insert(i, i) = 1.;
+      if (i % 7)
+        P.insert(i + m, i + m) = i * .002;
+    }
+    if (mode == 1)
+      P.coeffRef(2, 2) = 4.; // The only unit entry in row 2 shrinks.
+    if (mode == 2)
+      A.coeffRef(3, 3) = .5;
+    if (mode == 3) {
+      P.coeffRef(1, 2) = .25;
+      P.coeffRef(2, 1) = .25;
+    }
+    if (mode == 4)
+      q[3 * m - 1] = 1e-250;
+    if (mode == 5)
+      q = V::LinSpaced(n, -2., 3.);
+    P.makeCompressed();
+    A.makeCompressed();
+    M H = P, B = A;
+    V g = q, f = b;
+    DefaultSettings<> opt;
+    Scaling ref(P, q, A, b, opt);
+    Scaling sc(H, g, B, f, opt, std::vector<bool>(m, false));
+    if (ref.d != sc.d || ref.e != sc.e || ref.cost != sc.cost || q != g ||
+        b != f ||
+        !std::equal(P.valuePtr(), P.valuePtr() + P.nonZeros(), H.valuePtr()) ||
+        !std::equal(A.valuePtr(), A.valuePtr() + A.nonZeros(), B.valuePtr()))
+      throw std::runtime_error("cached Ruiz pass changed the scaling");
+  }
+}
+
 // A contradictory sign rules out a nonnegative solution even for
 // tiny right-hand sides. Keep the certificate direction in this case.
 void checkStandardFormSigns() {
@@ -558,6 +601,63 @@ void checkBoundOrdering() {
   KKT fixed(P, A, settings, skipped, {}, false, flags);
   if (fixed.boundColumns())
     throw std::runtime_error("singleton equality moved as a bound");
+}
+
+// On denser problems the grouped prefix must not jump over another
+// contribution to the same diagonal. Compare with plain AMD before
+// refinement can correct a difference in the factorization.
+void checkOrderedBounds() {
+  constexpr int n = 96, m = 3 * n;
+  M P(n, n), A(m, n);
+  std::vector<bool> flags(m, true);
+  for (int j = 0; j < n; ++j) {
+    P.insert(j, j) = 2.;
+    if (j % 4) {
+      P.insert(j - 1, j) = .125;
+      P.insert(j, j - 1) = .125;
+    }
+    A.insert(3 * j, j) = -1.;
+    A.insert(3 * j + 2, j) = 1.;
+    flags[3 * j + 2] = j % 8 != 0;
+    for (int k = 0; k < 8; ++k)
+      A.insert(3 * j + 1, (j + k) % n) = (k - 3.5) / 8.;
+  }
+  P.makeCompressed();
+  A.makeCompressed();
+  DefaultSettings<> settings;
+  settings.static_regularization_enable = false;
+  settings.dynamic_regularization_enable = false;
+  settings.iterative_refinement_enable = false;
+  DefaultInfo<> info, reference;
+  KKT original(P, A, settings, reference);
+  KKT grouped(P, A, settings, info, {}, false, flags);
+  if (!grouped.boundColumns() ||
+      info.linsolver.nnzL != reference.linsolver.nnzL)
+    throw std::runtime_error("bound grouping or fill changed");
+  const V a = V::LinSpaced(n + m, -1., 3.), b = V::LinSpaced(n + m, 2., -3.);
+  auto compare = [&](const V &h) {
+    original.factor(h);
+    grouped.factor(h);
+    V u, v, x, y;
+    original.solvePair(a, u, b, v);
+    grouped.solvePair(a, x, b, y);
+    if (u != x || v != y || original.solve(a) != grouped.solve(a))
+      throw std::runtime_error("bound grouping changed the solve order");
+  };
+  for (double scale : {.125, 1., 4.})
+    compare(V::LinSpaced(m, scale, 3. * scale));
+
+  // Exercise capped shifts, exact zero diagonals, and small pivots
+  // which require the general dynamic regularization path. Leave
+  // refinement off to compare the shifted systems directly.
+  settings.static_regularization_enable = true;
+  settings.dynamic_regularization_enable = true;
+  for (double pivot : {1e-7, 0., 1e-20}) {
+    V h = V::LinSpaced(m, .5, 2.);
+    for (int j = 0; j < n; ++j)
+      h[3 * j] = pivot;
+    compare(h);
+  }
 }
 
 // Four consecutive active rows, one fixed zero-curvature variable,
@@ -905,6 +1005,7 @@ int main() {
   checkRayProjection();
   checkConicProjection();
   checkEquilibrationBounds();
+  checkUnitRowScaling();
   checkMixedScaling();
   checkStandardFormSigns();
   checkWideRowScaling();
@@ -919,6 +1020,7 @@ int main() {
   checkDiagonalColumns();
   checkEqualityOrdering();
   checkBoundOrdering();
+  checkOrderedBounds();
   for (int width : {2, 11, 12})
     checkPermutedRows(width);
   // Check each lane, misaligned starts, scalar tails and empty input.
