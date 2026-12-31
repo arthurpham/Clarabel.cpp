@@ -6,6 +6,78 @@ using namespace clarabel;
 using namespace clarabel::detail;
 
 namespace {
+// The first two right-hand sides agree after division by 3. Another
+// adjacent pair agree after multiplication by 3. Both pairs still
+// have exactly representable separating multipliers.
+void checkRoundedBounds() {
+  for (bool reverse : {false, true})
+    for (double sign : {1., -1.})
+      for (double scale : {.5, 1., 2.})
+        for (int step = 0; step < 32; ++step) {
+          M A(2, 1);
+          A.insert(reverse, 0) = 3.;
+          A.insert(!reverse, 0) = sign * scale * 3.;
+          const std::vector<bool> rows(2, sign < 0);
+          V b(2), z;
+          b[reverse] = 0x1.cp32 + step * 0x1p-20;
+          b[!reverse] = sign * scale * (b[reverse] + 0x1p-20);
+          if (!parallelRay(A, b, rows, 1e-8, z) || b.dot(z) != -1. ||
+              !(A.transpose() * z).isZero(0.) || (sign < 0 && z.minCoeff() < 0))
+            throw std::runtime_error("rounded comparison hid a bound conflict");
+          b[!reverse] = sign * scale * b[reverse];
+          if (parallelRay(A, b, rows, 1e-8, z))
+            throw std::runtime_error("touching bounds classified as empty");
+        }
+}
+
+void checkParallelRays() {
+  M A(2, 2);
+  A.insert(0, 0) = 1.;
+  A.insert(1, 0) = -3.;
+  A.insert(0, 1) = .3;
+  A.insert(1, 1) = -3. * .3;
+  // Dividing by the respective pivots gives identical doubles, and
+  // A' * [3, 1] rounds to zero. The actual rows are independent.
+  V b = Eigen::Vector2d(0., -1.), z = V::Ones(2);
+  if (parallelRay(A, b, {true, true}, 1e-8, z) || !z.isOnes(0.))
+    throw std::runtime_error("rounded ratio accepted as an exact dependency");
+
+  // A rejected pair must not hide a different contradiction.
+  M B = A;
+  B.conservativeResize(4, 2);
+  B.insert(2, 1) = 2.;
+  B.insert(3, 1) = -2.;
+  const V rhs = Eigen::Vector4d(0., -1., 0., -0x1p-38);
+  V other;
+  if (!parallelRay(B, rhs, {true, true, true, true}, 1e-8, other) ||
+      !other.head(2).isZero(0.) || rhs.dot(other) != -1.)
+    throw std::runtime_error("rejected pair masked an independent certificate");
+
+  // Neither a vanishing product nor an unrepresentable multiplier
+  // establishes an exact normalized certificate.
+  A.coeffRef(0, 1) = 0x1p-1020;
+  A.coeffRef(1, 1) = -3. * 0x1p-1020;
+  if (parallelRay(A, b, {true, true}, 1e-8, z))
+    throw std::runtime_error("tiny products in a parallel-row certificate");
+  A.coeffRef(0, 1) = .5;
+  A.coeffRef(1, 1) = -1.5;
+  b << 1. - 0x1p-38, -3.;
+  if (!parallelRay(A, b, {true, true}, 1e-8, z) || z.minCoeff() < 0 ||
+      !validQpRay(M(2, 2), V::Zero(2), A, b, true, z, V::Zero(2), 1e-8))
+    throw std::runtime_error("shared multiplier for a fractional ratio");
+  A.setZero();
+  b[0] = 0.;
+  b[1] = -std::numeric_limits<double>::denorm_min();
+  z.setOnes();
+  if (parallelRay(A, b, {true, true}, 1e-8, z) || !z.isOnes(0.))
+    throw std::runtime_error("nonfinite certificate on an empty row");
+  for (bool positive : {false, true}) {
+    b[1] = positive ? 0x1p-42 : -0x1p-42;
+    if (!parallelRay(A, b, {true, !positive}, 1e-8, z) || b.dot(z) != -1.)
+      throw std::runtime_error("contradictory empty row");
+  }
+}
+
 // Numerical rank alone cannot distinguish a recession direction from
 // a weak constraint or positive curvature in that same direction.
 void checkRayProjection() {
@@ -663,6 +735,8 @@ void checkPair(int n, unsigned refinements, bool expanded) {
 } // namespace
 
 int main() {
+  checkRoundedBounds();
+  checkParallelRays();
   checkRayProjection();
   checkConicProjection();
   checkEquilibrationBounds();

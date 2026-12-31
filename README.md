@@ -268,13 +268,17 @@ A final retry limits steps to 80% of the distance to the cone boundary.
 These attempts share the original iteration and time limits and are
 disabled for callbacks and verbose solves.
 
-For equality QPs, a single large coefficient can hide a contradiction in
-a normwise residual. Presolve checks for inconsistent zero rows, identical
-or opposite equations with incompatible right-hand sides, and linear cost
-on a variable absent from both matrices. Stored zeros are ignored. The
-solver checks the normalized certificate in original units. With callbacks
-or verbose output it defers this check until after the iteration trace.
-It also checks individual equality and stationarity residuals against the
+For QPs, an inconsistent interval can be narrower than the feasibility
+tolerance. Presolve looks for contradictory empty or proportional rows
+among equalities and inequalities. It ignores stored zeros. A row signature
+only identifies candidates. The solver checks signs, exact cancellation of
+the original coefficients and normalization of the returned certificate.
+With callbacks or verbose output it defers this check until after the
+iteration trace and respects callback termination.
+
+For equality QPs, presolve also checks for linear cost on a variable
+absent from both matrices. During the solve, the solver checks individual
+equality and stationarity residuals against the
 looser of the two feasibility tolerances plus roundoff during the interior-point
 solve, in addition to the normwise tests.
 
@@ -316,7 +320,7 @@ also checks the variables fixed by the perturbed equations at 1e-8.
 Run `python benchmarks/singular.py build/reference_driver` to repeat it.
 The reference builds also run [70,009 conic stress cases](benchmarks/README.md#conic-stress-tests),
 [23,280 equality stress cases](benchmarks/README.md#equality-stress-tests)
-and [102,056 mixed QPs](benchmarks/README.md#mixed-qp-stress-tests)
+and [104,104 mixed QPs](benchmarks/README.md#mixed-qp-stress-tests)
 with known optima or verifiable infeasibility certificates.
 The full 138-problem comparison is available through a manual workflow run.
 Windows and Linux jobs also publish repeated timing measurements against

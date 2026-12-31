@@ -2,6 +2,7 @@
 #include "compensated.hpp"
 #include "conic.hpp"
 #include <Eigen/LU>
+#include <cstring>
 
 namespace clarabel::detail {
 namespace {
@@ -18,7 +19,201 @@ bool accurate(const M &a, const V &ray, const V *slack, double tol) {
   }
   return residual.stableNorm() <= tol;
 }
+
+// Compare b/a and d/c without rounding the quotients. The pivots
+// are nonzero. A rounded product can tie too, even on adjacent inputs.
+bool boundLess(double a, double b, double c, double d) {
+  if (a < 0) {
+    a = -a;
+    b = -b;
+  }
+  if (c < 0) {
+    c = -c;
+    d = -d;
+  }
+  if (a == c || !b || !d)
+    return b < d;
+  const double left = b * c, right = d * a;
+  if (left != right)
+    return left < right;
+
+  // Keep the product errors representable, including for ties at
+  // zero or infinity. Each pair of mantissas has magnitude in [1/4, 1),
+  // so an exponent difference of two already determines the order.
+  int ae, be, ce, de;
+  a = std::frexp(a, &ae);
+  b = std::frexp(b, &be);
+  c = std::frexp(c, &ce);
+  d = std::frexp(d, &de);
+  b = std::ldexp(b, std::clamp(be + ce - de - ae, -2, 2));
+  const double x = b * c, y = d * a;
+  return x != y ? x < y : std::fma(b, c, -x) < std::fma(d, a, -y);
+}
+
+// Two nonzero multipliers must cancel the pivot and give b'z = -1.
+// Also check the rounded products a caller would get from a sparse dot.
+bool normalized(double b, double x, double d, double y, double tol) {
+  if (!std::isfinite(x) || !std::isfinite(y))
+    return false;
+  CompensatedDot norm;
+  norm.add(b, x);
+  norm.add(d, y);
+  return norm.value() < 0 && std::abs(1 + norm.value()) <= tol &&
+         std::abs(1 + (b * x + d * y)) <= tol;
+}
+
+bool multipliers(double a, double c, double b, double d, double tol, double &x,
+                 double &y) {
+  // Subtracting rounded quotients can erase a narrow gap. Scale the
+  // pivots by a common power of two and form the determinant directly.
+  int exponent;
+  std::frexp(std::max(std::abs(a), std::abs(c)), &exponent);
+  a = std::ldexp(a, -exponent);
+  c = std::ldexp(c, -exponent);
+  CompensatedDot gap;
+  gap.add(a, d);
+  gap.add(-c, b);
+  const double det = gap.value();
+  if (!std::isfinite(det) || det == 0)
+    return false;
+  auto accept = [&] {
+    CompensatedDot pivot;
+    pivot.add(a, x);
+    pivot.add(c, y);
+    return pivot.sum == 0 && pivot.error == 0 && normalized(b, x, d, y, tol);
+  };
+  x = c / det;
+  y = -a / det;
+  if (accept())
+    return true;
+
+  // Rounding x and y independently can spoil exact cancellation. Round
+  // a common multiplier instead, keeping as many bits as possible.
+  const double scale = std::frexp(1 / det, &exponent);
+  if (!std::isfinite(scale))
+    return false;
+  for (int p = std::numeric_limits<double>::digits; p > 0; --p) {
+    const double t = std::ldexp(std::round(std::ldexp(scale, p)), exponent - p);
+    x = c * t;
+    y = -a * t;
+    if (accept())
+      return true;
+  }
+  return false;
+}
+
+// Only two products can contribute per column. Check both rounded
+// products and their rounding errors for exact cancellation. Reject
+// tiny products whose residual may underflow in the FMA.
+bool cancelRows(const M &A, int i, int k, double x, double y) {
+  constexpr double floor = 4 * std::numeric_limits<double>::min() /
+                           std::numeric_limits<double>::epsilon();
+  for (int j = 0; j < A.cols(); ++j) {
+    CompensatedDot dot;
+    for (M::InnerIterator a(A, j); a; ++a) {
+      if ((a.row() == i || a.row() == k) && a.value()) {
+        const double value = a.row() == i ? x : y;
+        if (!(std::abs(a.value() * value) > floor))
+          return false;
+        dot.add(a.value(), value);
+      }
+    }
+    if (dot.sum != 0 || dot.error != 0)
+      return false;
+  }
+  return true;
+}
 } // namespace
+
+// Look for a separating ray supported on one or two parallel rows.
+// Work in CSC order. A signature only proposes candidates, never a
+// certificate. Verify cancellation against the original coefficients.
+bool parallelRay(const M &A, const V &b, const std::vector<bool> &inequality,
+                 double tol, V &z) {
+  const int m = A.rows();
+  bool feasibleOrigin = true;
+  for (int i = 0; i < m && feasibleOrigin; ++i)
+    feasibleOrigin = b[i] == 0 || (inequality[i] && b[i] > 0);
+  if (feasibleOrigin)
+    return false;
+
+  // Orient each row by dividing by its first nonzero. Positive
+  // coefficients give upper bounds, negative coefficients lower ones.
+  struct Row {
+    double pivot = 0;
+    uint64_t key = 0;
+    int lower = -1, upper = -1, next = -1, head = -1;
+  };
+  std::vector<Row> rows(m);
+  for (int j = 0; j < A.cols(); ++j)
+    for (M::InnerIterator a(A, j); a; ++a) {
+      if (!a.value())
+        continue;
+      auto &r = rows[a.row()];
+      if (r.pivot == 0) {
+        r.pivot = a.value();
+        r.key = j + 1;
+      } else {
+        const double ratio = a.value() / r.pivot;
+        uint64_t bits;
+        static_assert(sizeof(bits) == sizeof(ratio));
+        std::memcpy(&bits, &ratio, sizeof(bits));
+        // Mix signs and exponents into lower bits too. With a plain
+        // XOR, changing two signs can leave the signature unchanged.
+        r.key = (r.key * 1000003 + j) ^ bits ^ (bits >> 33);
+      }
+    }
+  auto less = [&](int i, int j) {
+    return boundLess(rows[i].pivot, b[i], rows[j].pivot, b[j]);
+  };
+  for (int i = 0; i < m; ++i) {
+    auto &r = rows[i];
+    if (!r.pivot) {
+      if (b[i] < 0 || (!inequality[i] && b[i] > 0)) {
+        const double scale = -1 / b[i];
+        if (normalized(b[i], scale, 0, 0, tol)) {
+          z.setZero(m);
+          z[i] = scale;
+          return true;
+        }
+      }
+      continue;
+    }
+    // Keep the bucket heads in the same allocation. Use the high
+    // product bits to map a 32-bit hash to [0, m) without division.
+    const uint32_t hash = uint32_t(r.key ^ (r.key >> 32)) * 2654435761u;
+    auto &first = rows[(uint64_t(hash) * m) >> 32].head;
+    int k = first;
+    while (k >= 0 && rows[k].key != r.key)
+      k = rows[k].next;
+    if (k < 0) {
+      r.next = first;
+      first = k = i;
+    }
+    auto &group = rows[k];
+    if ((!inequality[i] || r.pivot < 0) &&
+        (group.lower < 0 || less(group.lower, i)))
+      group.lower = i;
+    if ((!inequality[i] || r.pivot > 0) &&
+        (group.upper < 0 || less(i, group.upper)))
+      group.upper = i;
+    const int lo = group.lower, hi = group.upper;
+    if (lo < 0 || hi < 0 || lo == hi || (lo != i && hi != i) ||
+        !less(hi, lo))
+      continue;
+
+    double x, y;
+    if (!multipliers(rows[lo].pivot, rows[hi].pivot, b[lo], b[hi], tol, x, y) ||
+        (inequality[lo] && x < 0) || (inequality[hi] && y < 0) ||
+        !cancelRows(A, lo, hi, x, y))
+      continue;
+    z.setZero(m);
+    z[lo] = x;
+    z[hi] = y;
+    return true;
+  }
+  return false;
+}
 
 // Both ordinary products and compensated products must pass. A very
 // large slack can otherwise appear to cancel Ax exactly after rounding.
@@ -211,3 +406,47 @@ bool polishQpRay(const M &P, const V &q, const M &A, const V &b,
   return false;
 }
 } // namespace clarabel::detail
+
+namespace clarabel {
+// A relative feasibility test can miss an exact contradiction, or a
+// linear objective on a variable absent from both matrices.
+template <> bool DefaultSolver<double>::qp_certificate(bool equalities) {
+  if (detail::parallelRay(A, b, inequality, settings.tol_infeas_rel, z)) {
+    x.setZero();
+    s.setZero();
+    stats.status = SolverStatus::PrimalInfeasible;
+    stats.res_primal_inf = 0;
+    stats.cost_primal = stats.cost_dual = NAN;
+    return true;
+  }
+  if (!equalities)
+    return false;
+
+  auto empty = [](const M &matrix, int j) {
+    for (M::InnerIterator it(matrix, j); it; ++it)
+      if (it.value())
+        return false;
+    return true;
+  };
+  int unbounded = -1;
+  for (int j = A.cols() - 1; j >= 0; --j)
+    if (std::abs(q[j]) > settings.tol_infeas_abs &&
+        (unbounded < 0 || std::abs(q[j]) > std::abs(q[unbounded])) &&
+        empty(A, j) && empty(P, j))
+      unbounded = j;
+  if (unbounded < 0)
+    return false;
+  const double step = -1. / q[unbounded];
+  if (!std::isfinite(step) ||
+      !(std::abs(1. + q[unbounded] * step) <= settings.tol_infeas_rel))
+    return false;
+  s.setZero();
+  z.setZero();
+  x.setZero();
+  x[unbounded] = step;
+  stats.status = SolverStatus::DualInfeasible;
+  stats.res_dual_inf = 0;
+  stats.cost_primal = stats.cost_dual = NAN;
+  return true;
+}
+} // namespace clarabel

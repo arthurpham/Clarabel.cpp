@@ -150,9 +150,10 @@ void conflictingStandardRows() {
   DefaultSolver<> solver(P, V::Constant(n, .1), A, b,
                          {ZeroConeT<>(m), NonnegativeConeT<>(n)});
   solver.solve();
-  const auto status = solver.info().status;
-  check(status == Status::PrimalInfeasible ||
-            status == Status::AlmostPrimalInfeasible,
+  const auto r = solver.solution();
+  check(r.status == Status::PrimalInfeasible && !r.iterations &&
+            b.dot(r.z) == -1. && (A.transpose() * r.z).isZero(0.) &&
+            r.z.tail(n).minCoeff() >= 0.,
         "conflicting standard-form equations");
 }
 
@@ -260,7 +261,7 @@ void projectedIntervals() {
             std::abs(point.obj_val + .5) < 1e-12,
         "bounded interval with a flat projected objective");
 
-  // Inconsistent and unbounded intervals still need IPM certificates.
+  // Inconsistent and unbounded intervals still need certificates.
   P.coeffRef(0, 0) = 1;
   DefaultSolver<> empty(P, V::Zero(3), A, Eigen::Vector4d(0, 1, -2, 1e6),
                         {ZeroConeT<>(1), NonnegativeConeT<>(3)});
@@ -328,6 +329,58 @@ void contradictoryFixedRows() {
   }
 }
 
+void parallelBounds() {
+  // With y = x1 - 2*x2, the first two rows imply
+  // 3*y <= 3 - d and 7*y >= 7 - 2*d. Multipliers 7 and 3
+  // give a contradiction of d. The other bounds are redundant.
+  constexpr double d = 0x1p-38;
+  for (int equalities : {0, 1, 2, 4}) {
+    const double sign = equalities ? -1. : 1.;
+    M P(3, 3), A(4, 3);
+    P.setIdentity();
+    A.insert(0, 0) = -0.;
+    const V weights = Eigen::Vector4d(3 * sign, -7, 2, -4);
+    for (int i = 0; i < 4; ++i) {
+      A.insert(i, 1) = weights[i];
+      A.insert(i, 2) = -2 * weights[i];
+    }
+    V b = weights;
+    if (equalities < 4)
+      b.tail(2) << 6, 0;
+    const V feasible = b, target = Eigen::Vector3d(0, 1, 0);
+    b[0] -= sign * d;
+    b[1] += 2 * d;
+    DefaultSolver<> solver(
+        P, -target, A, b,
+        {ZeroConeT<>(equalities), NonnegativeConeT<>(4 - equalities)});
+    for (int pass = 0; pass < 2; ++pass) {
+      solver.solve();
+      const auto r = solver.solution();
+      check(r.status == Status::PrimalInfeasible && !r.iterations &&
+                r.z.allFinite() &&
+                (r.z.tail(4 - equalities).array() >= 0).all() &&
+                r.x.isZero(0.) && r.s.isZero(0.) && std::isnan(r.obj_val) &&
+                std::isnan(r.obj_val_dual) && b.dot(r.z) == -1. &&
+                (A.transpose() * r.z).isZero(0.),
+            "narrow conflicting bounds");
+      solver.update_b(feasible);
+      solver.solve();
+      check(solver.info().status == Status::Solved &&
+                std::abs(solver.solution().obj_val + .5) <= 1e-8,
+            "touching bounds after RHS update");
+      solver.update_b(b);
+    }
+    unsigned calls = 0;
+    solver.set_termination_callback([&](const DefaultInfo<> &) {
+      ++calls;
+      return true;
+    });
+    solver.solve();
+    check(calls == 1 && solver.info().status == Status::CallbackTerminated,
+          "parallel rows bypassed termination callback");
+  }
+}
+
 void certificates() {
   M P(1, 1), A(2, 1);
   A.insert(0, 0) = 1;
@@ -353,6 +406,7 @@ void certificates() {
 
   // Force the limit between the full and reduced ray thresholds.
   DefaultSettings<> opt;
+  opt.presolve_enable = false; // Exercise the IPM on the conflicting bounds.
   opt.max_iter = 5;
   opt.tol_ktratio = 1e-12;
   infeasible.update_settings(opt);
@@ -1534,6 +1588,7 @@ int main() {
   sparseCosts();
   projectedIntervals();
   contradictoryFixedRows();
+  parallelBounds();
   largeBoundUnits();
   certificates();
   certificateBudget();

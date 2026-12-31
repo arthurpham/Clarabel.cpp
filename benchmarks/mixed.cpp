@@ -51,19 +51,20 @@ struct Random {
   }
 };
 
-enum class Suite { Small, Sparse, LargeSparse };
+enum class Suite { Small, Sparse, LargeSparse, Parallel };
 
 bool run(unsigned seed, Status &status, Suite suite) {
-  const bool sparse = suite != Suite::Small;
+  const bool sparse = suite == Suite::Sparse || suite == Suite::LargeSparse;
+  const bool parallel = suite == Suite::Parallel;
   Random rng{std::mt19937(seed)};
-  const int kind = seed % 4;
+  const int kind = parallel ? (seed % 2 ? 1 : 2) : seed % 4;
   const int n = suite == Suite::LargeSparse ? 180 + rng.draw(81)
-                : sparse                   ? 96 + rng.draw(45)
-                                           : 3 + rng.draw(14);
+                : sparse                    ? 96 + rng.draw(45)
+                                            : 3 + rng.draw(14);
   const int e = sparse ? ((seed / 16) % 2 ? 0 : n / 8) : rng.draw(n);
   const int m = sparse ? e + n + n / 2 + n / 4 : e + 3 + rng.draw(n);
-  const int spread = (seed / 4) % 4 * 3;
-  const int rank = kind == 0 ? 0 : 1 + rng.draw(n);
+  const int spread = (seed / (parallel ? 32 : 4)) % 4 * 3;
+  const int rank = parallel ? n : (kind == 0 ? 0 : 1 + rng.draw(n));
   Matrix h, a;
   if (sparse) {
     h = Matrix::Zero(rank, n);
@@ -71,7 +72,7 @@ bool run(unsigned seed, Status &status, Suite suite) {
       h(i, (3 * i + 1) % n) = 1.;
     a = rng.banded(m, n, e);
   } else {
-    h = rng.rows(rank, n);
+    h = parallel ? Matrix::Identity(n, n).eval() : rng.rows(rank, n);
     a = rng.rows(m, n);
   }
   Vector x(n), z(m), slack = Vector::Zero(m);
@@ -87,7 +88,15 @@ bool run(unsigned seed, Status &status, Suite suite) {
     }
   }
 
-  if (kind == 2) {
+  if (parallel) {
+    // Alternate infeasible and feasible narrow intervals. All endpoints
+    // and witnesses are exact dyadic numbers, even after row scaling.
+    const double gap = std::ldexp(1., -8 - 2 * int((seed / 2) % 16));
+    a.row(m - 1) = -a.row(m - 2);
+    slack[m - 2] = 0.;
+    slack[m - 1] = kind == 2 ? -gap : gap;
+    z[m - 1] = 0.;
+  } else if (kind == 2) {
     // The final inequality contradicts a nonnegative combination of
     // earlier rows. Give it zero weight in the dual feasible point.
     a.row(m - 1) = -a.row(0) - 2 * a.row(m - 2);
@@ -105,7 +114,11 @@ bool run(unsigned seed, Status &status, Suite suite) {
   }
   Vector b = a * x + slack;
   for (int i = 0; i < m; ++i) {
-    const double factor = rng.scale(spread);
+    // An odd factor can make the two independently rounded ray
+    // multipliers fail to cancel. The last witness multiplier is zero.
+    const double factor =
+        rng.scale(spread) *
+        (parallel && i == m - 1 ? 1 + 2 * ((seed / 128) % 8) : 1);
     a.row(i) *= factor;
     b[i] *= factor;
     z[i] /= factor;
@@ -171,12 +184,15 @@ int main(int argc, char **argv) {
       suite = Suite::Sparse;
     if (option == "--large-sparse")
       suite = Suite::LargeSparse;
+    if (option == "--parallel-rows")
+      suite = Suite::Parallel;
     const std::string_view input(argv[argc - 1]);
     const auto end = input.data() + input.size();
     const auto parsed = std::from_chars(input.data(), end, count);
-    if (argc != 3 || suite == Suite::Small ||
-        parsed.ec != std::errc{} || parsed.ptr != end || !count) {
-      std::cerr << "Usage: mixed_stress [--sparse COUNT | --large-sparse COUNT]\n";
+    if (argc != 3 || suite == Suite::Small || parsed.ec != std::errc{} ||
+        parsed.ptr != end || !count) {
+      std::cerr << "Usage: mixed_stress [--sparse COUNT | --large-sparse COUNT "
+                   "| --parallel-rows COUNT]\n";
       return 2;
     }
   }
@@ -199,12 +215,14 @@ int main(int argc, char **argv) {
     for (unsigned seed : {27811u, 52578u, 62759u, 74543u, 198919u})
       if (seed >= count)
         test(seed, suite);
-  if (suite != Suite::Small)
+  if (suite == Suite::Sparse || suite == Suite::LargeSparse)
     for (unsigned seed : {1703u, 3019u, 10114u})
       if (suite != Suite::LargeSparse || seed >= count)
         test(seed, Suite::LargeSparse);
-  std::cout << "Checked " << checked
-            << (suite == Suite::Small ? " mixed" : " sparse")
-            << " QPs, failures " << failed << '\n';
+  const char *label = suite == Suite::Small      ? "mixed"
+                      : suite == Suite::Parallel ? "parallel-row"
+                                                 : "sparse";
+  std::cout << "Checked " << checked << ' ' << label << " QPs, failures "
+            << failed << '\n';
   return failed ? 1 : 0;
 }

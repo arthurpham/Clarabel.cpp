@@ -110,10 +110,11 @@ template <class T = double> class DefaultSolver {
   DefaultInfo<T> stats;
   std::vector<SupportedConeT<T>> cone_specs;
   bool conic = false;
+  void solve_impl(bool original);
   bool solve_chordal();
   bool solve_slacks(double alreadyElapsed);
   bool solve_reduced(double alreadyElapsed);
-  bool equality_certificate();
+  bool qp_certificate(bool equalities);
   bool recover_equalities();
   bool solve_small_equalities();
   bool solve_envelopes(double alreadyElapsed);
@@ -238,10 +239,11 @@ DefaultSolver<double>::DefaultSolver(
     const std::vector<SupportedConeT<double>> &, DefaultSettings<double>,
     double);
 template <> void DefaultSolver<double>::solve();
+template <> void DefaultSolver<double>::solve_impl(bool original);
 template <> bool DefaultSolver<double>::solve_chordal();
 template <> bool DefaultSolver<double>::solve_slacks(double);
 template <> bool DefaultSolver<double>::solve_reduced(double);
-template <> bool DefaultSolver<double>::equality_certificate();
+template <> bool DefaultSolver<double>::qp_certificate(bool equalities);
 template <> bool DefaultSolver<double>::recover_equalities();
 template <> bool DefaultSolver<double>::solve_small_equalities();
 template <> bool DefaultSolver<double>::solve_envelopes(double);

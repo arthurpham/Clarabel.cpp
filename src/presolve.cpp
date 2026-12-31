@@ -862,7 +862,10 @@ bool DefaultSolver<double>::run_reduced(DefaultSolver &sub, double elapsed) {
   sub.settings.time_limit = settings.time_limit - elapsed;
   if (sub.settings.time_limit <= 0)
     return false;
-  sub.solve();
+  // Substitutions can round two coincident bounds in opposite directions.
+  // Test exact contradictions only on the original rows. The caller also
+  // validates the reconstructed solution against those rows.
+  sub.solve_impl(false);
   stats.iterations += sub.stats.iterations;
   sub.stats.iterations = stats.iterations;
   return sub.stats.status == SolverStatus::Solved;

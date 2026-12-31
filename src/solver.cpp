@@ -121,7 +121,8 @@ void detail::validate_settings(const DefaultSettings<> &opt) {
 template <>
 DefaultSolver<double>::Retry
 DefaultSolver<double>::solve_ipm(IpmMode, double, const DefaultSettings<> &);
-template <> void DefaultSolver<double>::solve() {
+template <> void DefaultSolver<double>::solve() { solve_impl(true); }
+template <> void DefaultSolver<double>::solve_impl(bool original) {
   auto start = std::chrono::steady_clock::now();
   auto elapsed = [&] {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() -
@@ -172,7 +173,7 @@ template <> void DefaultSolver<double>::solve() {
       if (termination_callback)
         sub.termination_callback = std::ref(termination_callback);
       sub.output = output;
-      sub.solve();
+      sub.solve_impl(original);
       I = sub.stats;
       x = sub.x;
       for (int i = 0; i < m; ++i) {
@@ -208,13 +209,15 @@ template <> void DefaultSolver<double>::solve() {
   }
   // Check exact contradictions before a small relative residual can
   // mask them, including on the direct small equality path.
-  const bool checkEarly =
-      !conic && o.presolve_enable && !termination_callback && !o.verbose &&
-      o.max_iter && elapsed() < o.time_limit &&
+  const bool equalities =
+      !conic &&
       std::none_of(cone_specs.begin(), cone_specs.end(), [](const auto &c) {
         return c.dim && c.kind != ConeKind::Zero;
       });
-  if (checkEarly && equality_certificate()) {
+  const bool checkEarly = original && !conic && o.presolve_enable &&
+                          !termination_callback && !o.verbose && o.max_iter &&
+                          elapsed() < o.time_limit;
+  if (checkEarly && qp_certificate(equalities)) {
     I.linsolver.name = "presolve";
     I.solve_time = elapsed();
     return;
@@ -230,9 +233,7 @@ template <> void DefaultSolver<double>::solve() {
   }
   if (!conic && o.presolve_enable && m > 0 && m <= n && n <= 64 &&
       !termination_callback && !o.verbose && o.max_iter &&
-      elapsed() < o.time_limit &&
-      std::find(inequality.begin(), inequality.end(), true) == inequality.end() &&
-      solve_small_equalities()) {
+      elapsed() < o.time_limit && equalities && solve_small_equalities()) {
     I.solve_time = elapsed();
     return;
   }
@@ -383,11 +384,12 @@ template <> void DefaultSolver<double>::solve() {
   }
   // Observers see the ordinary iterates. If the early check was skipped,
   // still validate a proposed optimum, including at a zero iteration limit.
-  if (!checkEarly && !conic && I.status != Status::CallbackTerminated &&
+  if (original && !checkEarly && !conic &&
+      I.status != Status::CallbackTerminated &&
       (I.status == Status::Solved || I.status == Status::AlmostSolved ||
-       (o.presolve_enable && o.max_iter && elapsed() < o.time_limit)) &&
-      std::find(inequality.begin(), inequality.end(), true) == inequality.end())
-    equality_certificate();
+       (equalities && o.presolve_enable && o.max_iter &&
+        elapsed() < o.time_limit)))
+    qp_certificate(equalities);
   I.solve_time = elapsed();
 }
 
