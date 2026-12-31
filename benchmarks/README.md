@@ -185,8 +185,15 @@ described below. These retries never enter timing or default match counts.
   an upper bound. Since the Hessian is the identity, a dual lower bound
   is `-0.5 * ||q + Aᵀz||² - bᵀz` for any cone-feasible multiplier vector.
 
-These are floating-point checks. The script reports the objective and
-bounds for each problem. To rerun selected cases with the default Rust
+These are floating-point checks. In the stored binary64 data, QPILOTNO
+fixes five variables to zero and sets a linear combination of them to
+−2⁻⁵². QBORE3D sets a positive combination of four nonnegative variables
+to −2⁻⁵⁰. Both discrepancies are less than one binary64 epsilon after
+division by the row one-norm. The default tests assess feasibility to
+the stated numerical tolerances.
+
+The script reports the objective and bounds for each problem. To rerun
+selected cases with the default Rust
 settings and a larger time budget, use the following command.
 
 ```sh
@@ -429,7 +436,7 @@ satisfy its original equations.
 
 ## Mixed QP stress tests
 
-With `CLARABEL_REFERENCE_TESTS=ON`, run the same 104,104 problems as
+With `CLARABEL_REFERENCE_TESTS=ON`, run the same 106,152 problems as
 the reference CI jobs on any supported platform.
 
 ```sh
@@ -470,6 +477,13 @@ exceeds the upper by the same range of amounts. The last inequality
 also gets an odd scale factor from 1 through 15. This includes conflicts
 smaller than the default feasibility tolerance. Run
 `build/mixed_stress --parallel-rows 500000` for a longer sweep.
+
+Another 2,048 cases check a row against bounds on two or more variables.
+On even seeds the row excludes the entire box by 2⁻³⁸ to 2⁻⁸ before
+scaling. On odd seeds the witness satisfies every constraint. The suite
+includes equalities in both orientations and multiplies rows by powers
+of two and odd factors from 1 through 7. Run
+`build/mixed_stress --bound-combinations 500000` for a longer sweep.
 
 Each case requires the full expected status. For optima the test checks
 the returned slack and multiplier signs, residuals and individual scaled

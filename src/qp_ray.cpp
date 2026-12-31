@@ -2,7 +2,9 @@
 #include "compensated.hpp"
 #include "conic.hpp"
 #include <Eigen/LU>
+#include <cstdint>
 #include <cstring>
+#include <numeric>
 
 namespace clarabel::detail {
 namespace {
@@ -62,6 +64,23 @@ bool normalized(double b, double x, double d, double y, double tol) {
          std::abs(1 + (b * x + d * y)) <= tol;
 }
 
+// Reduce the precision of one common scale until the normalized
+// multipliers are representable without breaking cancellation.
+template <class Accept> bool commonScale(double factor, Accept accept) {
+  if (!std::isfinite(factor) || !factor)
+    return false;
+  int exponent;
+  const double scale = std::frexp(factor, &exponent);
+  double previous = 0.;
+  for (int p = std::numeric_limits<double>::digits; p > 0; --p) {
+    const double t = std::ldexp(std::round(std::ldexp(scale, p)), exponent - p);
+    if (t != previous && accept(t))
+      return true;
+    previous = t;
+  }
+  return false;
+}
+
 bool multipliers(double a, double c, double b, double d, double tol, double &x,
                  double &y) {
   // Subtracting rounded quotients can erase a narrow gap. Scale the
@@ -89,30 +108,24 @@ bool multipliers(double a, double c, double b, double d, double tol, double &x,
 
   // Rounding x and y independently can spoil exact cancellation. Round
   // a common multiplier instead, keeping as many bits as possible.
-  const double scale = std::frexp(1 / det, &exponent);
-  if (!std::isfinite(scale))
-    return false;
-  for (int p = std::numeric_limits<double>::digits; p > 0; --p) {
-    const double t = std::ldexp(std::round(std::ldexp(scale, p)), exponent - p);
+  return commonScale(1 / det, [&](double t) {
     x = c * t;
     y = -a * t;
-    if (accept())
-      return true;
-  }
-  return false;
+    return accept();
+  });
 }
 
 // Only two products can contribute per column. Check both rounded
 // products and their rounding errors for exact cancellation. Reject
 // tiny products whose residual may underflow in the FMA.
-bool cancelRows(const M &A, int i, int k, double x, double y) {
+template <class Weight> bool cancelRows(const M &A, Weight weight) {
   constexpr double floor = 4 * std::numeric_limits<double>::min() /
                            std::numeric_limits<double>::epsilon();
   for (int j = 0; j < A.cols(); ++j) {
     CompensatedDot dot;
     for (M::InnerIterator a(A, j); a; ++a) {
-      if ((a.row() == i || a.row() == k) && a.value()) {
-        const double value = a.row() == i ? x : y;
+      const double value = weight(a.row());
+      if (value && a.value()) {
         if (!(std::abs(a.value() * value) > floor))
           return false;
         dot.add(a.value(), value);
@@ -123,27 +136,213 @@ bool cancelRows(const M &A, int i, int k, double x, double y) {
   }
   return true;
 }
+
+struct Row {
+  double pivot = 0;
+  uint64_t key = 0;
+  int lower = -1, upper = -1, next = -1, head = -1;
+};
+
+// A bound multiplier must have ratio -a/c to the multiplier of the
+// conflicting row. Reduce the two binary64 significands to isolate
+// the odd denominator. Powers of two can be kept in the numerator.
+struct RayWeight {
+  int index;
+  double value;
+  uint64_t denominator;
+};
+
+RayWeight ratioWeight(int i, double a, double c) {
+  const double v = -a / c;
+  if (v && std::isfinite(v) && std::fma(v, c, a) == 0)
+    return {i, v, 1};
+  int ae, ce;
+  constexpr int bits = std::numeric_limits<double>::digits;
+  const auto left = uint64_t(std::ldexp(std::frexp(std::abs(a), &ae), bits));
+  const auto right = uint64_t(std::ldexp(std::frexp(std::abs(c), &ce), bits));
+  const auto common = std::gcd(left, right);
+  auto denominator = right / common;
+  while ((denominator & 1) == 0) {
+    denominator >>= 1;
+    ++ce;
+  }
+  return {i, std::copysign(std::ldexp(double(left / common), ae - ce), v),
+          denominator};
+}
+
+// Find a separating direction supported by one row and one simple
+// bound on each variable in that row. Each column still has at most
+// two contributions to its certificate equation.
+bool boxRay(const M &A, const V &b, const std::vector<bool> &inequality,
+            const std::vector<Row> &rows, const std::vector<int> &bounds,
+            double tol, double resolution, V &z) {
+  const int m = A.rows(), n = A.cols();
+  // Rounding in the division, product and sum can hide a narrow
+  // contradiction. Only rule out intervals well separated from the RHS.
+  struct Range {
+    double low = 0., high = 0., lowSize = 0., highSize = 0.;
+  };
+  std::vector<Range> range(m);
+  const double infinity = std::numeric_limits<double>::infinity();
+  for (int j = 0; j < n; ++j) {
+    double lo = -infinity, hi = infinity;
+    if (bounds[j] >= 0) {
+      const auto &r = rows[bounds[j]];
+      if (r.lower >= 0)
+        lo = b[r.lower] / rows[r.lower].pivot;
+      if (r.upper >= 0)
+        hi = b[r.upper] / rows[r.upper].pivot;
+    }
+    for (M::InnerIterator a(A, j); a; ++a) {
+      const double v = a.value();
+      if (!v)
+        continue;
+      const double x = v * lo, y = v * hi;
+      const double l = std::min(x, y), h = std::max(x, y);
+      auto &r = range[a.row()];
+      r.low += l;
+      r.high += h;
+      r.lowSize += std::abs(l);
+      r.highSize += std::abs(h);
+    }
+  }
+
+  // Build the row index lazily. Several nearly tight rows should not
+  // require a search of every column for every candidate.
+  M transpose;
+  auto certify = [&](int row, double sign) {
+    if (!transpose.cols())
+      transpose = A.transpose();
+    std::vector<RayWeight> active{{row, sign, 1}};
+    uint64_t common = 1;
+    CompensatedDot margin;
+    for (M::InnerIterator a(transpose, row); a; ++a) {
+      const int j = a.row();
+      const double coeff = sign * a.value();
+      if (!coeff)
+        continue;
+      margin.add(std::abs(coeff), resolution);
+      if (bounds[j] < 0)
+        return false;
+      const auto &r = rows[bounds[j]];
+      const int i = coeff > 0 ? r.lower : r.upper;
+      if (i < 0)
+        return false;
+      const auto w = ratioWeight(i, coeff, rows[i].pivot);
+      if (w.denominator > 1) {
+        const auto factor = w.denominator / std::gcd(common, w.denominator);
+        if (common >
+            (uint64_t(1) << std::numeric_limits<double>::digits) / factor)
+          return false;
+        common *= factor;
+      }
+      active.push_back(w);
+    }
+
+    // Clear the denominators before normalization. If the denominator
+    // of one entry is three, scaling just that entry would leave a
+    // nonzero residual on a sufficiently narrow interval.
+    CompensatedDot gap;
+    for (auto &w : active) {
+      w.value *= double(common / w.denominator);
+      gap.add(w.value, b[w.index]);
+    }
+    // A displacement of at most 'resolution' per variable may account
+    // for the difference. Compare in original units before rounding the
+    // common normalization factor, which can move a tie either way.
+    if (!(-gap.value() > double(common) * margin.value()))
+      return false;
+    V ray = V::Zero(m);
+    auto normalized = [&](double scale) {
+      CompensatedDot norm;
+      double sum = 0.;
+      bool exact = true;
+      for (const auto &w : active) {
+        const int i = w.index;
+        ray[i] = w.value * scale;
+        if (!std::isfinite(ray[i]) || (inequality[i] && ray[i] < 0) ||
+            std::fma(w.value, scale, -ray[i]) != 0)
+          return false;
+        norm.add(b[i], ray[i]);
+        exact = exact && norm.error == 0.;
+        sum += std::abs(norm.sum) + std::abs(b[i] * ray[i]);
+      }
+      constexpr double eps = std::numeric_limits<double>::epsilon();
+      // The correction accumulates errors of order eps times the sum
+      // of magnitudes. Account for rounding that correction as well.
+      const double uncertainty =
+          exact ? 0. : 8. * active.size() * eps * eps * sum;
+      return norm.value() < -uncertainty &&
+             std::abs((1 + norm.sum) + norm.error) + uncertainty <= tol &&
+             std::abs(1 + b.dot(ray)) <= tol;
+    };
+    if (!commonScale(-1 / gap.value(), normalized) ||
+        !cancelRows(A, [&](int i) { return ray[i]; }))
+      return false;
+    z.swap(ray);
+    return true;
+  };
+
+  const double error = (n + 3.) * std::numeric_limits<double>::epsilon();
+  auto candidate = [&](double delta, double size) {
+    return delta < 0. ||
+           (size > 0 && std::isfinite(size) && delta <= error * size);
+  };
+  for (int i = 0; i < m; ++i) {
+    if (rows[i].key <= uint64_t(n))
+      continue;
+    const auto &r = range[i];
+    if (candidate(b[i] - r.low, r.lowSize) && certify(i, 1.))
+      return true;
+    if (!inequality[i] && candidate(r.high - b[i], r.highSize) &&
+        certify(i, -1.))
+      return true;
+  }
+  return false;
+}
+
+// Distinct rightmost nonzeros give a triangular submatrix. The rows
+// are independent and every RHS is attainable, even as equalities.
+bool independentRows(const M &A) {
+  if (A.rows() > A.cols())
+    return false;
+  std::vector<unsigned char> used(A.rows());
+  int left = A.rows();
+  for (int j = A.cols(); j-- > 0 && left;) {
+    bool pivot = false;
+    for (M::InnerIterator a(A, j); a; ++a) {
+      if (!a.value() || used[a.row()])
+        continue;
+      if (pivot)
+        return false;
+      pivot = true;
+      used[a.row()] = 1;
+      --left;
+    }
+  }
+  return !left;
+}
+
 } // namespace
 
-// Look for a separating ray supported on one or two parallel rows.
+// Look for an empty row, conflicting parallel rows or a constraint
+// incompatible with bounds on its individual variables.
 // Work in CSC order. A signature only proposes candidates, never a
 // certificate. Verify cancellation against the original coefficients.
-bool parallelRay(const M &A, const V &b, const std::vector<bool> &inequality,
-                 double tol, V &z) {
+bool boundRay(const M &A, const V &b, const std::vector<bool> &inequality,
+              double tol, V &z, double resolution) {
   const int m = A.rows();
   bool feasibleOrigin = true;
   for (int i = 0; i < m && feasibleOrigin; ++i)
     feasibleOrigin = b[i] == 0 || (inequality[i] && b[i] > 0);
-  if (feasibleOrigin)
+  if (feasibleOrigin || independentRows(A))
     return false;
 
   // Orient each row by dividing by its first nonzero. Positive
   // coefficients give upper bounds, negative coefficients lower ones.
-  struct Row {
-    double pivot = 0;
-    uint64_t key = 0;
-    int lower = -1, upper = -1, next = -1, head = -1;
-  };
+  std::vector<int> bounds;
+  int simple = 0;
+  bool compound = false;
   std::vector<Row> rows(m);
   for (int j = 0; j < A.cols(); ++j)
     for (M::InnerIterator a(A, j); a; ++a) {
@@ -160,7 +359,8 @@ bool parallelRay(const M &A, const V &b, const std::vector<bool> &inequality,
         std::memcpy(&bits, &ratio, sizeof(bits));
         // Mix signs and exponents into lower bits too. With a plain
         // XOR, changing two signs can leave the signature unchanged.
-        r.key = (r.key * 1000003 + j) ^ bits ^ (bits >> 33);
+        r.key =
+            ((r.key * 1000003 + j) ^ bits ^ (bits >> 33)) | (uint64_t(1) << 63);
       }
     }
   auto less = [&](int i, int j) {
@@ -179,16 +379,29 @@ bool parallelRay(const M &A, const V &b, const std::vector<bool> &inequality,
       }
       continue;
     }
-    // Keep the bucket heads in the same allocation. Use the high
-    // product bits to map a 32-bit hash to [0, m) without division.
-    const uint32_t hash = uint32_t(r.key ^ (r.key >> 32)) * 2654435761u;
-    auto &first = rows[(uint64_t(hash) * m) >> 32].head;
-    int k = first;
-    while (k >= 0 && rows[k].key != r.key)
-      k = rows[k].next;
-    if (k < 0) {
-      r.next = first;
-      first = k = i;
+    int k;
+    if (r.key <= uint64_t(A.cols())) {
+      if (bounds.empty())
+        bounds.resize(A.cols(), -1);
+      auto &index = bounds[r.key - 1];
+      if (index < 0) {
+        index = i;
+        ++simple;
+      }
+      k = index;
+    } else {
+      compound = true;
+      // Keep bucket heads in the same allocation. Use high product
+      // bits to map a 32-bit hash to [0, m) without division.
+      const uint32_t hash = uint32_t(r.key ^ (r.key >> 32)) * 2654435761u;
+      auto &first = rows[(uint64_t(hash) * m) >> 32].head;
+      k = first;
+      while (k >= 0 && rows[k].key != r.key)
+        k = rows[k].next;
+      if (k < 0) {
+        r.next = first;
+        first = k = i;
+      }
     }
     auto &group = rows[k];
     if ((!inequality[i] || r.pivot < 0) &&
@@ -198,21 +411,23 @@ bool parallelRay(const M &A, const V &b, const std::vector<bool> &inequality,
         (group.upper < 0 || less(i, group.upper)))
       group.upper = i;
     const int lo = group.lower, hi = group.upper;
-    if (lo < 0 || hi < 0 || lo == hi || (lo != i && hi != i) ||
-        !less(hi, lo))
+    if (lo < 0 || hi < 0 || lo == hi || (lo != i && hi != i) || !less(hi, lo))
       continue;
 
     double x, y;
     if (!multipliers(rows[lo].pivot, rows[hi].pivot, b[lo], b[hi], tol, x, y) ||
         (inequality[lo] && x < 0) || (inequality[hi] && y < 0) ||
-        !cancelRows(A, lo, hi, x, y))
+        !cancelRows(A, [&](int r) { return r == lo   ? x
+                                           : r == hi ? y
+                                                     : 0.; }))
       continue;
     z.setZero(m);
     z[lo] = x;
     z[hi] = y;
     return true;
   }
-  return false;
+  return compound && simple >= 2 &&
+         boxRay(A, b, inequality, rows, bounds, tol, resolution, z);
 }
 
 // Both ordinary products and compensated products must pass. A very
@@ -411,7 +626,11 @@ namespace clarabel {
 // A relative feasibility test can miss an exact contradiction, or a
 // linear objective on a variable absent from both matrices.
 template <> bool DefaultSolver<double>::qp_certificate(bool equalities) {
-  if (detail::parallelRay(A, b, inequality, settings.tol_infeas_rel, z)) {
+  const double resolution =
+      std::min({std::numeric_limits<double>::epsilon(), settings.tol_feas,
+                settings.tol_infeas_abs});
+  if (detail::boundRay(A, b, inequality, settings.tol_infeas_rel, z,
+                       resolution)) {
     x.setZero();
     s.setZero();
     stats.status = SolverStatus::PrimalInfeasible;

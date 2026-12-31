@@ -381,6 +381,48 @@ void parallelBounds() {
   }
 }
 
+void combinedBounds() {
+  // x >= 0 and y <= 0 imply x - 2y >= 0. Test the same separation
+  // with the compound row reversed and with the variables fixed.
+  for (int equalities : {0, 1, 3}) {
+    const double sign = equalities ? -1. : 1.;
+    M P(2, 2), A(3, 2);
+    P.setIdentity();
+    A.insert(0, 0) = sign;
+    A.insert(0, 1) = -2. * sign;
+    A.insert(1, 0) = -3.;
+    A.insert(2, 1) = 7.;
+    const std::vector<SupportedConeT<>> cones{
+        ZeroConeT<>(equalities), NonnegativeConeT<>(3 - equalities)};
+    for (int mode = 0; mode < 4; ++mode) {
+      DefaultSettings<> opt;
+      const double gap = mode < 2 ? 0x1p-52 : 0x1p-38;
+      const V b = Eigen::Vector3d(-sign * gap, 0., 0.);
+      if (mode == 1)
+        opt.tol_infeas_abs = 0.;
+      if (mode == 3)
+        opt.presolve_enable = false;
+      DefaultSolver<> solver(P, V::Zero(2), A, b, cones, opt);
+      solver.solve();
+      const auto r = solver.solution();
+      if (!mode) {
+        // A displacement of less than one epsilon per variable can
+        // account for this difference. Keep the requested tolerance.
+        check(r.status == Status::Solved && r.r_prim <= opt.tol_feas &&
+                  r.r_dual <= opt.tol_feas && std::abs(r.obj_val) < 1e-8,
+              "roundoff-sized gap overrode numerical feasibility");
+      } else {
+        check(r.status == Status::PrimalInfeasible &&
+                  (!opt.presolve_enable || !r.iterations) &&
+                  (r.z.tail(3 - equalities).array() >= 0.).all() &&
+                  std::abs(1. + b.dot(r.z)) <= opt.tol_infeas_rel &&
+                  (A.transpose() * r.z).isZero(0.) && std::isnan(r.obj_val),
+              "contradiction implied by several bounds");
+      }
+    }
+  }
+}
+
 void certificates() {
   M P(1, 1), A(2, 1);
   A.insert(0, 0) = 1;
@@ -1589,6 +1631,7 @@ int main() {
   projectedIntervals();
   contradictoryFixedRows();
   parallelBounds();
+  combinedBounds();
   largeBoundUnits();
   certificates();
   certificateBudget();
