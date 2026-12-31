@@ -15,7 +15,10 @@ from maros import SMOKE, encode, load, parse_result
 
 
 def problems(data, runs):
-    for name in SMOKE + ["CONT-050", "CVXQP2_M", "LISWET3", "Q25FV47", "QPCBOEI1"]:
+    # QETAMACR and QPILOTNO exercise nearly coincident bounds after
+    # elimination. Repeating the check on shifted rows can force a retry.
+    for name in SMOKE + ["CONT-050", "CVXQP2_M", "LISWET3", "Q25FV47",
+                         "QPCBOEI1", "QETAMACR", "QPILOTNO"]:
         yield "qp", name, encode(*load(data / f"{name}.mat")), None
     for case, timed in conic.problems(runs):
         if not timed:

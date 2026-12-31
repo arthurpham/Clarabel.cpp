@@ -321,7 +321,7 @@ with `CLARABEL_REFERENCE_TESTS=ON` and build `benchmark_driver` and
 python benchmarks/compare_builds.py ../baseline/build build ../maros-data/data
 ```
 
-The comparison uses 19 public QPs and all 78 timed cone problems.
+The comparison uses 21 public QPs and all 78 timed cone problems.
 Persistent processes construct fresh solvers each time. Two warmup pairs
 are discarded. The next 12 pairs alternate execution order. Every candidate must
 return Solved. The base must also return Solved to enter the timing
@@ -429,7 +429,7 @@ satisfy its original equations.
 
 ## Mixed QP stress tests
 
-With `CLARABEL_REFERENCE_TESTS=ON`, run the same 102,056 problems as
+With `CLARABEL_REFERENCE_TESTS=ON`, run the same 104,104 problems as
 the reference CI jobs on any supported platform.
 
 ```sh
@@ -462,6 +462,14 @@ For longer sweeps, run `build/mixed_stress --sparse 200000` or
 seeds starting at zero. The sparse suite also includes seeds 27,811,
 52,578, 62,759, 74,543 and 198,919 if outside the selected range. Both
 suites include large seeds 1,703, 3,019 and 10,114 exactly once.
+
+The parallel-row suite adds 2,048 problems with a positive diagonal
+Hessian. Before scaling, two inequalities define an interval with a
+width from 2⁻³⁸ to 2⁻⁸ on odd seeds. On even seeds the lower bound
+exceeds the upper by the same range of amounts. The last inequality
+also gets an odd scale factor from 1 through 15. This includes conflicts
+smaller than the default feasibility tolerance. Run
+`build/mixed_stress --parallel-rows 500000` for a longer sweep.
 
 Each case requires the full expected status. For optima the test checks
 the returned slack and multiplier signs, residuals and individual scaled
