@@ -9,7 +9,7 @@ import scipy.sparse as sp
 
 import conic
 import native32
-from native_qp import adaptive_repeats, audit, measure
+from native_qp import absolute_errors, adaptive_repeats, audit, measure
 
 
 class AuditTest(unittest.TestCase):
@@ -25,6 +25,37 @@ class AuditTest(unittest.TestCase):
 
     def test_exact_solution(self):
         self.assertEqual(self.check_solution()["checked"], 1)
+        errors = absolute_errors(self.problem, np.array([1., 2.]),
+                                 np.array([0., 1., 0.]), np.array([0., 0., 1.]))
+        self.assertEqual(max(errors.values()), 0.)
+
+    def test_exact_cancellation(self):
+        # A left-to-right binary64 sum loses the middle term.
+        t = 2.**80
+        p = sp.csc_matrix((3, 3))
+        a = sp.csc_matrix(np.ones((3, 3)))
+        problem = (p, np.zeros(3), a, np.array([1., 3., 1.]), 1)
+        x = np.array([t, 1., -t])
+        z = np.array([t, 2., -t])
+        s = np.array([0., 2., 0.])
+        errors = absolute_errors(problem, x, z, s)
+        self.assertEqual(errors, dict(absolute_feasibility=0.,
+                                      absolute_stationarity=2.,
+                                      absolute_slack_equation=0.))
+        x[1] += .5
+        s[2] += 1.
+        errors = absolute_errors(problem, x, z, s)
+        self.assertEqual(errors["absolute_feasibility"], .5)
+        self.assertEqual(errors["absolute_slack_equation"], 1.5)
+
+    def test_exact_product_error(self):
+        # (1+d)(1-d) rounds to 1 in binary64.
+        d = 2.**-30
+        problem = (sp.csc_matrix([[1.+d]]), np.array([-1.]),
+                   sp.csc_matrix([[1.+d]]), np.ones(1), 1)
+        errors = absolute_errors(problem, np.array([1.-d]),
+                                 np.zeros(1), np.zeros(1))
+        self.assertEqual(set(errors.values()), {d*d})
 
     def test_unchanged_reported_residuals(self):
         for change in (dict(x=(1., 1.5)), dict(z=(0., .5, 0.)),
@@ -86,6 +117,10 @@ class AuditTest(unittest.TestCase):
                 self.assertEqual(row["cpp_samples_seconds"], "0.1 0.3 0.7 0.5")
                 self.assertEqual(row["rust_samples_seconds"], "0.2 0.4 0.6 0.8")
                 self.assertAlmostEqual(row["cpp_over_rust"], .8)
+                for solver in ("cpp", "rust"):
+                    self.assertEqual(row[solver + "_absolute_checked"], 1)
+                    for metric in ("feasibility", "stationarity", "slack_equation"):
+                        self.assertEqual(row[solver + "_absolute_" + metric], 0.)
 
     def test_inconsistent_repeat(self):
         x, z = np.array([1., 2.]), np.array([0., 1., 0.])

@@ -1179,6 +1179,27 @@ void slopeBounds() {
               (r.x - 2 * expected + A.transpose() * r.z).norm() < 1e-6,
           "bounds implied by monotone first differences");
   }
+  // The affine fit is tight at every second difference and at the
+  // first lower slope bound. Row scaling amplifies small errors in
+  // the multipliers by three orders of magnitude.
+  A *= 1000.;
+  b *= 24.;
+  P *= .001;
+  V point = V::LinSpaced(n, 0., -.024 * (n - 1));
+  point.array() -= 5300.;
+  V dual = V::Zero(m);
+  dual[n - 1] = 4096.;
+  for (int j = 0; j < n - 2; ++j)
+    dual[2 * n - 2 + j] = 4096. * (n - j - 1.) / n;
+  const V q = -.001 * point - A.transpose() * dual;
+  DefaultSolver<> solver(P, q, A, b, {NonnegativeConeT<>(m)});
+  solved(solver);
+  const auto r = solver.solution();
+  check((r.x - point).lpNorm<Eigen::Infinity>() < 1e-5 && r.z.minCoeff() >= 0 &&
+            (A * r.x + r.s - b).lpNorm<Eigen::Infinity>() <= 1e-8 &&
+            (P * r.x + q + A.transpose() * r.z).lpNorm<Eigen::Infinity>() <=
+                1e-8,
+        "stationarity with scaled slope constraints");
 }
 
 // Eliminate the third member of each independent box-constrained triple.
@@ -1631,6 +1652,68 @@ void boundStationarity() {
   }
 }
 
+void originalUnits() {
+  // Keep the IPM in use on these small systems. The same strongly
+  // convex objective can have an independent bound or two coupled
+  // active inequalities at the known solution (1, 2).
+  DefaultSettings<> opt;
+  opt.presolve_enable = false;
+  M P(2, 2);
+  P.setIdentity();
+  const V point = Eigen::Vector2d(1., 2.);
+  for (bool coupled : {false, true}) {
+    M A = -P;
+    V z = Eigen::Vector2d(8192., 0.);
+    if (coupled) {
+      A.insert(0, 1) = A.insert(1, 0) = .5;
+      z << 1024., 2048.;
+    }
+    const V q = -point - A.transpose() * z;
+    V b = A * point;
+    if (!coupled)
+      b[1] = 0.;
+    DefaultSolver<> solver(P, q, A, b, {NonnegativeConeT<>(2)}, opt);
+    solved(solver);
+    const auto r = solver.solution();
+    const V primal = A * r.x + r.s - b;
+    const V dual = r.x + q + A.transpose() * r.z;
+    check((r.x - point).lpNorm<Eigen::Infinity>() < 1e-6 &&
+              r.z.minCoeff() >= 0. && r.s.minCoeff() >= 0. &&
+              primal.lpNorm<Eigen::Infinity>() <= 1e-8 &&
+              dual.lpNorm<Eigen::Infinity>() <= 1e-8,
+          "unscaled inequality equations");
+    const double rp =
+        primal.norm() / (b.lpNorm<Eigen::Infinity>() + r.x.norm() + r.s.norm());
+    const double rd =
+        dual.norm() / (q.lpNorm<Eigen::Infinity>() + r.x.norm() + r.z.norm());
+    check(std::abs(r.r_prim - rp) < 1e-15 && std::abs(r.r_dual - rd) < 1e-15,
+          "refinement reports residuals of the returned vectors");
+  }
+  // Subtract the known solution before adding the terms, so that a
+  // residual smaller than one ulp of b is visible on MSVC too.
+  for (int n : {2, 4}) {
+    M H(n, n), A(n + 1, n);
+    H.setIdentity();
+    const V expected = V::LinSpaced(n, 1., n);
+    V b = V::Zero(n + 1);
+    for (int j = 0; j < n; ++j) {
+      const double scale = std::ldexp(1., 29 - 3 * j);
+      A.insert(0, j) = scale;
+      A.insert(j + 1, j) = -1.;
+      b[0] += scale * expected[j];
+    }
+    DefaultSolver<> solver(H, -expected, A, b,
+                           {ZeroConeT<>(1), NonnegativeConeT<>(n)}, opt);
+    solved(solver);
+    const auto r = solver.solution();
+    check(
+        std::abs((A * (r.x - expected))[0]) <= 1e-8 &&
+            (r.x - expected + A.transpose() * r.z).lpNorm<Eigen::Infinity>() <=
+                1e-8,
+        "unscaled large equality");
+  }
+}
+
 void componentwiseResiduals() {
   // A large inactive row can mask errors in the returned slack.
   {
@@ -1711,6 +1794,7 @@ void largeForcingRow() {
 int main() {
   largeForcingRow();
   componentwiseResiduals();
+  originalUnits();
   boundStationarity();
   weightedInitialBounds();
   largeInitialShifts();

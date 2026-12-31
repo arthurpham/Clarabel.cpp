@@ -34,6 +34,20 @@ triangle of P. The tolerance for scaled errors and reported residuals
 is 1e-8. Each C++ result must pass all checks. The `rust_checked` column
 records how the reference fares under the same independent checks.
 
+For the last measured solution, the audit also evaluates three maxima in
+the original units of the input. It measures the largest equality error
+or inequality violation (`absolute_feasibility`), the largest entry in
+absolute value of `Px + q + A'z` (`absolute_stationarity`) and of
+`Ax + s - b` (`absolute_slack_equation`). It converts binary64 inputs and
+outputs to integers over a common power of two, accumulates products and
+sums exactly, then rounds the maxima to binary64 for reporting. This
+avoids dependence on the host's `long double` precision when large terms
+cancel. The calculation runs after all timing pairs for that problem.
+The `cpp_absolute_checked` and `rust_absolute_checked` columns require the
+scaled checks and all three absolute maxima at or below 1e-8. The audit
+requires C++ to pass both sets of checks on the pinned QPs. These
+columns are separate from the criteria for comparing timings.
+
 A timing ratio requires a verified C++ result, a Solved Rust result with
 both reported residuals at most 1e-8, and objectives within 1e-6 times
 the larger of one and the absolute Rust objective. The summary also gives

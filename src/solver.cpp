@@ -798,6 +798,21 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
              ConeSystem::verify(
                  cone_specs, s, z, b - A * x, o.tol_feas,
                  std::max(o.tol_gap_abs, o.tol_gap_rel * objectiveScale)))) {
+          // Keep the verified iterate if a correction fails. A rounded
+          // product can hide a large absolute error, so allow a few ulps
+          // before skipping the compensated residual calculation.
+          if (mixed && !fixedTau && I.iterations > first &&
+              o.iterative_refinement_enable &&
+              o.iterative_refinement_max_iter && !o.verbose &&
+              !termination_callback &&
+              (std::max({normb, normq, npx, natz}) *
+                       (8 * std::numeric_limits<double>::epsilon()) >
+                   o.tol_feas ||
+               (std::max(primal, dual) > o.tol_feas &&
+                ((ax - b).lpNorm<Eigen::Infinity>() > o.tol_feas ||
+                 (px + q + atz).lpNorm<Eigen::Infinity>() > o.tol_feas))) &&
+              elapsed() < o.time_limit)
+            refine_qp(kkt, sc, o, tau, kappa, degree, o.time_limit - elapsed());
           I.status = Status::Solved;
           break;
         }
