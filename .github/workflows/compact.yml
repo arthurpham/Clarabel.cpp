@@ -1,4 +1,4 @@
-name: Measure precomputed factor-column updates on Windows
+name: Verify compact symbolic factors on Windows
 on:
   push:
     branches: [perf/compact-factor]
@@ -11,9 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         tool: [MSVC32, Clang64]
-        variant: [mark, early, triple, word]
-        exclude:
-          - {tool: Clang64, variant: word}
+        variant: [simple, dispatch, compact]
     runs-on: windows-2022
     timeout-minutes: 18
     defaults:
@@ -73,6 +71,12 @@ jobs:
           pattern: drivers-${{ matrix.tool }}-*
       - uses: actions/download-artifact@v4
         with:
+          github-token: ${{ github.token }}
+          run-id: 52917849504
+          name: drivers-${{ matrix.tool }}-triple
+          path: triple
+      - uses: actions/download-artifact@v4
+        with:
           pattern: drivers-${{ matrix.tool }}-*
       - uses: actions/download-artifact@v4
         with:
@@ -90,8 +94,8 @@ jobs:
           for dir in drivers-${{ matrix.tool }}-*; do mv "$dir" "${dir#drivers-${{ matrix.tool }}-}"; done
           mv bin/data data
           case ${{ matrix.tool }} in
-            MSVC32) python -u benchmarks/time_variants.py 36 base pack mark early triple word ;;
-            Clang64) python -u benchmarks/time_variants.py 36 base old both mark early triple ;;
+            MSVC32) python -u benchmarks/time_variants.py 36 base pack triple simple dispatch compact ;;
+            Clang64) python -u benchmarks/time_variants.py 36 base old triple simple dispatch compact ;;
           esac
       - uses: actions/upload-artifact@v4
         if: always()

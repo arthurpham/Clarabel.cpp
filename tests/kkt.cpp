@@ -474,22 +474,21 @@ void checkFactorColumns() {
 }
 
 // Distinguish the dimension from the number of entries in L. The band
-// needs more than 65536 slots even when all column indices fit 16 bits.
+// needs more than 65536 slots even when all column indices fit 15 bits.
 // A dense corner also exercises the grouped column updates.
 void checkWideFactorIndices() {
   DefaultSettings<> settings;
   settings.iterative_refinement_enable = false;
   settings.static_regularization_enable = false;
-  for (int n : {65536, 65537, 65539}) {
+  for (int n : {32768, 32769, 65539}) {
     M P(n, n), A(0, n);
     P.reserve(5 * n + 48 * 48);
     for (int j = 0; j < n; ++j) {
       P.startVec(j);
-      const int width = j < 48 ? 47 : 2;
-      for (int i = std::max(0, j - width); i < std::min(n, j + width + 1); ++i) {
-        if (std::abs(i - j) <= 2 || (i < 48 && j < 48))
-          P.insertBack(i, j) = i == j ? 4. : ((i + j) % 7 - 3.5) / 64;
-      }
+      const int first = j < 48 ? 0 : j - 2;
+      const int end = j < 48 ? std::max(48, j + 3) : std::min(n, j + 3);
+      for (int i = first; i < end; ++i)
+        P.insertBack(i, j) = i == j ? 4. : ((i + j) % 7 - 3.5) / 64;
     }
     P.finalize();
     DefaultInfo<> info;
