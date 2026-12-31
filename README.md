@@ -221,7 +221,10 @@ the solver can also factor a tentative active set. The dense system has
 at most 128 rows. It first tries one correction with row pivoting.
 If needed, it uses complete pivoting for further corrections. At a
 singular solution it can move the free coordinates toward a basic
-solution, backing off if a bound or roundoff prevents acceptance.
+solution. For LPs it bisects the segment toward the basic solution
+while the slack and multiplier signs permit it. This can reduce
+rounding errors on large rows. If a sign fails, the next trial moves
+back toward the interior point.
 Optional regularization selects another candidate on the same face.
 On an LP with accurate equations and a gap near the tolerance, the
 candidate must also reduce the gap. All checks use the unregularized
