@@ -56,6 +56,7 @@ class KKT {
   std::vector<int> auxSign;
   bool hasDenseBlocks = false;
   bool narrow = false;
+  int leadingBounds = 0;
   bool retried = false, cancelledBorder = false, perturbed = false;
   bool hasLongColumns = false;
   double diagNorm = 0;
@@ -220,6 +221,55 @@ class KKT {
           neighbor[j] |= neighbor[v];
         }
     }
+  }
+
+  // A dual leaf with its only neighbor still active has no incoming
+  // edges in L. Moving these leaves first groups one-entry columns
+  // together in both triangular solves. Each update only changes its
+  // neighbor's diagonal, preserving AMD fill. The order of additions
+  // to a shared diagonal can change.
+  void groupLeaves(const M &lower, const std::vector<bool> &bounds) {
+    // Use the diagonal scratch space for the only neighbor (plus one)
+    // or -1 for a row with multiple neighbors. Primal slots start at
+    // zero and become negative when visited in the AMD order.
+    auto *mark = diag.data();
+    const auto *col = lower.outerIndexPtr(), *row = lower.innerIndexPtr();
+    for (int j = 0; j < n; ++j)
+      for (int p = col[j] + 1; p < col[j + 1]; ++p) {
+        const int i = row[p];
+        if (i >= n)
+          mark[i] = mark[i] ? -1 : j + 1;
+      }
+    auto *order = perm.indices().data();
+    int leaves = 0;
+    for (int j = 0; j < N; ++j) {
+      const int i = order[j];
+      if (i < n)
+        mark[i] = -1;
+      else if (mark[i] > 0) {
+        if (!bounds[i - n] || mark[mark[i] - 1])
+          mark[i] = -1;
+        else
+          ++leaves;
+      }
+    }
+    // Only partition when singleton columns make up a substantial
+    // fraction of the sweeps. Keep each group's relative order.
+    if (leaves <= N / 3)
+      return;
+    // The symbolic pass writes every reach offset except offset zero
+    // before reading it. Borrow this space for the remaining columns.
+    size_t *rest = reachPtr.data() + 1;
+    int count = 0;
+    for (int j = 0; j < N; ++j) {
+      const int i = order[j];
+      if (mark[i] > 0)
+        order[leadingBounds++] = i;
+      else
+        rest[count++] = size_t(i);
+    }
+    for (int j = 0; j < count; ++j)
+      order[leadingBounds + j] = int(rest[j]);
   }
 
   // For low-degree KKT graphs insert each edge into both permuted
@@ -413,6 +463,10 @@ class KKT {
     // the leading 3x3 block first, then visit the common rows once.
     // Apply the three subtractions in their original column order.
     int j = 0;
+    // Each leading bound has a single entry at offset j of L.
+    for (; j < leadingBounds; ++j)
+      for (int lane = 0; lane < Width; ++lane)
+        data[Width * r[j] + lane] -= l[j] * data[Width * j + lane];
     for (size_t k = 0;; ++k) {
       const int stop = k < triples.size() ? triples[k] : N;
       for (; j < stop; ++j) {
@@ -474,7 +528,7 @@ class KKT {
     // Keep each dot product in registers. Divide by the diagonal on
     // entry to the backward sweep and store only the final result.
     if constexpr (Width == 2) {
-      for (int j = N - 1; j >= 0; --j) {
+      for (int j = N - 1; j >= leadingBounds; --j) {
         auto v = _mm_div_pd(_mm_loadu_pd(data + 2 * j), _mm_set1_pd(pivot[j]));
         const size_t end = col[j + 1];
         for (size_t p = col[j]; p < end; ++p)
@@ -483,7 +537,7 @@ class KKT {
         _mm_storeu_pd(data + 2 * j, v);
       }
     } else {
-      for (int j = N - 1; j >= 0; --j) {
+      for (int j = N - 1; j >= leadingBounds; --j) {
         auto v = data[j] / pivot[j];
         const size_t end = col[j + 1];
         for (size_t p = col[j]; p < end; ++p)
@@ -491,6 +545,12 @@ class KKT {
         data[j] = v;
       }
     }
+    // All parents have already been solved and the bound columns
+    // are independent. There is one multiply and subtract per lane.
+    for (int j = 0; j < leadingBounds; ++j)
+      for (int lane = 0; lane < Width; ++lane)
+        data[Width * j + lane] = data[Width * j + lane] / pivot[j] -
+                                 l[j] * data[Width * r[j] + lane];
 #else
     Panel<Width> y(data, Width, N);
     for (int j = 0; j < N; ++j) {
@@ -591,11 +651,13 @@ class KKT {
   }
 
 public:
+  int boundColumns() const { return leadingBounds; }
   bool narrowEqualities() const { return narrow; }
   bool denseTriples() const { return primalStart != 0; }
   static constexpr double retryShift = 1e-8;
   KKT(const M &P, const M &A, const DefaultSettings<> &cfg, DefaultInfo<> &info,
-      const std::vector<KKTBlock> &blocks = {}, bool equalityOnly = false)
+      const std::vector<KKTBlock> &blocks = {}, bool equalityOnly = false,
+      const std::vector<bool> &bounds = {})
       : opt(cfg), n(P.cols()), original(n + A.rows()),
         N(extendedSize(original, blocks)), pattern(blocks), K(N, N), perm(N),
         diag(N), reachPtr(size_t(N) + 1), colPtr(size_t(N) + 1), D(N),
@@ -669,6 +731,10 @@ public:
         perm.indices()[i] = i;
     } else {
       order(lower, equalityOnly && P.nonZeros() && P.nonZeros() <= n);
+      if (!equalityOnly && pattern.empty() && N >= 256 &&
+          bounds.size() == size_t(N - n) && N - n > N / 3 &&
+          lower.nonZeros() <= 3 * int64_t(N))
+        groupLeaves(lower, bounds);
     }
     Eigen::PermutationMatrix<Eigen::Dynamic> inverse(perm.inverse());
     if (lower.nonZeros() > 4 * int64_t(N) ||

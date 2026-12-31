@@ -318,12 +318,16 @@ template <> void DefaultSolver<double>::solve() {
     // otherwise approach the boundary before the ray is accurate.
     if (qpRay && pass)
       retry.max_step_fraction = std::min(o.max_step_fraction, dampedStep);
-    // When the gap stalls with a small but persistent primal residual,
-    // nearly dependent equations can cause cancellation in the Newton
-    // step. Use the signed retry shift from the first recovery factor.
-    if (!pass && !conic && previous.iterations >= stallThreshold &&
-        previous.res_primal <= o.tol_feas &&
-        previous.res_dual < previous.res_primal &&
+    // A small persistent primal residual, or a stalled embedding with
+    // kappa > tau, can signal cancellation in the Newton step. Start
+    // recovery with the signed retry shift. Refinement still uses the
+    // unshifted system and the ray must pass the original checks.
+    const bool weakPrimal = !pass && previous.res_primal <= o.tol_feas &&
+                            previous.res_dual < previous.res_primal;
+    const bool stalledRay =
+        !termination_callback && !o.verbose && previous.ktratio > 1.;
+    if (!conic && previous.iterations >= stallThreshold &&
+        (weakPrimal || stalledRay) &&
         o.static_regularization_enable && o.dynamic_regularization_enable)
       retry.static_regularization_constant =
           std::max(o.static_regularization_constant, KKT::retryShift);
@@ -444,19 +448,34 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
     }
     row += count;
   }
+  const bool mixed = !conic && !ranges.empty();
+  // Reserve a full stall window for each pass. Observers keep the
+  // ordinary iteration trace and custom limits keep their budget.
+  const bool qpRecovery = mixed && !termination_callback && !o.verbose &&
+                          o.max_iter - first >= 2 * stallThreshold;
+  // Keep the ordinary ordering and refinement on retries and when
+  // the user has disabled the numerical safeguards.
+  const bool fastQp = mode == IpmMode::Automatic && qpRecovery &&
+                      o.equilibrate_enable && o.equilibrate_max_iter &&
+                      o.static_regularization_enable &&
+                      o.dynamic_regularization_enable &&
+                      o.iterative_refinement_enable &&
+                      o.iterative_refinement_max_iter;
   KKT kkt(H, B, o, I, cones.pattern,
-          mode == IpmMode::Automatic && !conic && ranges.empty());
+          mode == IpmMode::Automatic && !conic && ranges.empty(),
+          fastQp ? inequality : noFlags);
   const bool denseAsymmetric =
       kkt.denseTriples() && (cones.onlyPower || cones.onlyExponential);
   // On large dense certificate retries keep equilibration enabled.
   // Geometric steps can help when the homogeneous scale tends to zero.
   const bool refineCorrector =
       denseAsymmetric && (!restart || !o.equilibrate_enable);
-  const bool mixed = !conic && !ranges.empty();
-  // Only mix the matrix and RHS scales for systems containing both
-  // equalities and inequalities. On recovery use the stricter RHS
-  // criterion. The outer original-coordinate checks always apply.
-  bool normwise = mixed && !restart && degree <= m;
+  // Keep the mixed equality/inequality initialization unchanged.
+  // Overdetermined inequality QPs can also use the normwise test for
+  // early predictors after initialization. This does not change the
+  // outer checks on the original equations.
+  const bool mixedInit = mixed && !restart && degree <= m;
+  bool normwise = mixedInit || (fastQp && m > n && H.nonZeros());
   // Small conic systems can also stall near a face or a separating ray.
   // Leave observed iterations and short custom budgets uninterrupted.
   const bool smallConic = conic && !termination_callback && !o.verbose &&
@@ -464,10 +483,6 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
                           n <= 128 && m <= 128 - n;
   const bool canRestart = !restart && (mixed || denseAsymmetric || smallConic) &&
                           o.equilibrate_enable && o.equilibrate_max_iter;
-  // Reserve a full stall window for each pass. Observers keep the
-  // ordinary iteration trace and custom limits keep their budget.
-  const bool qpRecovery = mixed && !termination_callback && !o.verbose &&
-                          o.max_iter - first >= 2 * stallThreshold;
   const bool retryRows = qpRecovery && mode == IpmMode::Recovery;
   double best = std::numeric_limits<double>::infinity();
   unsigned lastProgress = 0;
@@ -524,13 +539,13 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
       // the same scale. Penalize bound residuals more heavily in this
       // first system. The subsequent Newton systems use the actual s/z.
       double initialRatio = 1;
-      if (normwise && o.equilibrate_enable && o.equilibrate_max_iter &&
+      if (mixedInit && o.equilibrate_enable && o.equilibrate_max_iter &&
           H.nonZeros() && H.nonZeros() < n && g.isZero(0) && f.minCoeff() >= 0 &&
           f.maxCoeff() > std::sqrt(o.equilibrate_max_scaling)) {
         initialRatio = std::max(o.equilibrate_min_scaling, 1 / f.maxCoeff());
         h *= initialRatio;
       }
-      kkt.factor(h, {}, rowOnly, normwise);
+      kkt.factor(h, {}, rowOnly, mixedInit);
       V init = kkt.solve(constant);
       X = init.head(n);
       Z = init.tail(m);
@@ -547,7 +562,7 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
       // and when the equality multipliers dominate the dual scale.
       const double limit = o.equilibrate_max_scaling;
       const bool clip =
-          normwise && o.equilibrate_enable && o.equilibrate_max_iter &&
+          mixedInit && o.equilibrate_enable && o.equilibrate_max_iter &&
           std::min(shiftS, shiftZ) > limit &&
           (sc.balanced || Z.lpNorm<Eigen::Infinity>() >
                               std::sqrt(limit) * std::max(shiftS, shiftZ));
@@ -654,7 +669,7 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
       // cause repeated centering steps with little decrease in the gap.
       // Aim for a smaller fraction of the current complementarity in
       // this case. Keep the usual centering on recovery.
-      if (I.iterations == first && normwise && sc.balanced &&
+      if (I.iterations == first && mixedInit && sc.balanced &&
           I.mu > std::sqrt(o.equilibrate_max_scaling))
         reduceCentering = g.lpNorm<Eigen::Infinity>() < 1;
       I.solve_time = elapsed();

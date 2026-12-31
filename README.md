@@ -230,7 +230,16 @@ damp the cost, keeping large forcing equations visible. All attempts
 share the configured iteration and time limits. Callbacks and verbose
 solves skip the extra pass. If the gap stalls with a small persistent
 primal residual above the dual residual, recovery can start with the
-stronger signed shift used by the KKT retry.
+stronger signed shift used by the KKT retry. The same shift can stabilize
+a stalled embedding with κ greater than τ as it approaches an infeasibility
+certificate.
+
+On sparse QPs with many variable bounds, the solver can move single-entry
+inequalities ahead of the other columns in the AMD ordering. A bound moves
+only if it already precedes its variable, preserving the factor's fill
+pattern. On quadratic problems with more inequalities than variables the
+solver can also use the early predictor refinement rule after initialization.
+Recovery uses the original AMD order and full refinement checks.
 
 When a QP certificate meets the reduced tolerances, progress is measured
 by the normalized ray residual. If progress stalls, the same scaling
@@ -304,13 +313,13 @@ also checks the variables fixed by the perturbed equations at 1e-8.
 Run `python benchmarks/singular.py build/reference_driver` to repeat it.
 The reference builds also run [70,009 conic stress cases](benchmarks/README.md#conic-stress-tests),
 [23,280 equality stress cases](benchmarks/README.md#equality-stress-tests)
-and [102,050 mixed QPs](benchmarks/README.md#mixed-qp-stress-tests)
+and [102,056 mixed QPs](benchmarks/README.md#mixed-qp-stress-tests)
 with known optima or verifiable infeasibility certificates.
 The full 138-problem comparison is available through a manual workflow run.
 Windows and Linux jobs also publish repeated timing measurements against
 single-threaded Rust QDLDL. Both 32-bit and 64-bit C++ programs run as
 separate processes alongside the official 64-bit Python wheel.
-The 32-bit jobs also [compare 62 problems with a 32-bit build of the
+The 32-bit jobs also [compare 64 problems with a 32-bit build of the
 official Rust crate](benchmarks/README.md#comparing-two-32-bit-solvers).
 The [Native QP audit](benchmarks/README.md#native-qp-audit) checks all 138
 problems against matching 32-bit and 64-bit Rust executables on Linux and
