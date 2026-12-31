@@ -122,8 +122,8 @@ class AuditTest(unittest.TestCase):
             self.check_solution(s=(0., 0.))
 
     def test_weighted_residual_cancellation(self):
-        # Both cost estimates round to zero. A tiny error in the
-        # equality and a tiny gradient each shift the gap by about one.
+        # Direct binary64 costs round to zero. The exact gap is 1/t^2,
+        # while each of the two weighted residuals is about one.
         t = 2.**20
         problem = (sp.csc_matrix([[2.]]), np.array([-t]),
                    sp.csc_matrix([[1.]]), np.array([t + 1./t]), 1)
@@ -131,10 +131,66 @@ class AuditTest(unittest.TestCase):
         row = audit(problem, (stats, np.array([t]), np.array([-t + 1./t]), np.zeros(1)))
         self.assertLessEqual(row["stationarity"], 1e-8)
         self.assertLessEqual(row["slack_equation"], 1e-8)
-        self.assertEqual(row["gap"], 0.)
+        self.assertEqual(row["gap"], 1. / (t * t))
         self.assertGreater(row["weighted_stationarity"], .99)
         self.assertGreater(row["weighted_feasibility"], .99)
         self.assertFalse(row["checked"])
+
+    def test_scaled_equations(self):
+        # Gradient (4, 3), row residuals (0, 1, 0), costs -9 and -21.
+        result = (self.stats, np.array([1., 3.]), np.array([2., 1., 1.]),
+                  np.array([0., 0., .5]))
+        row = audit(self.problem, result, include_absolute=True)
+        for key, value in dict(feasibility=1/5, stationarity=4/12,
+                               complementarity=1/9, weighted_stationarity=13/9,
+                               weighted_feasibility=1/9, gap=12/9, objective_error=0.,
+                               slack_equation=1/5, slack_product=.5/9,
+                               absolute_feasibility=1., absolute_stationarity=4.,
+                               absolute_slack_equation=1., small_row_violation=0.).items():
+            self.assertEqual(row[key], value, key)
+        self.assertFalse(row["checked"])
+
+    def test_singular_objective(self):
+        # The cost is (x[0]+x[1])² / 2 - (x[0]+x[1]). The two terms
+        # of order t² in an upper triangle evaluation can erase 1/2.
+        t = 2.**40
+        problem = (sp.csc_matrix([[1., 1.], [0., 1.]]), -np.ones(2),
+                   sp.csc_matrix((0, 2)), np.empty(0), 0)
+        x = np.array([t, 1. - t])
+        for cost in (-.5, 0.):
+            stats = ("Solved", cost, 0., 0., 1, .001)
+            row = audit(problem, (stats, x, np.empty(0), np.empty(0)))
+            self.assertEqual(row["checked"], int(cost == -.5))
+            self.assertEqual(row["objective_error"], abs(cost + .5))
+            self.assertEqual(row["gap"], 0.)
+
+    def test_hidden_constraint_error(self):
+        # Rounding the middle term away would make the equality, gap
+        # and reported zero objective all appear correct.
+        t = 2.**80
+        problem = (sp.csc_matrix((3, 3)), -np.ones(3),
+                   sp.csc_matrix(np.ones((1, 3))), np.zeros(1), 1)
+        stats = ("Solved", 0., 0., 0., 1, .001)
+        row = audit(problem, (stats, np.array([t, 1., -t]),
+                              np.ones(1), np.zeros(1)), include_absolute=True)
+        for key in ("absolute_feasibility", "absolute_slack_equation",
+                    "gap", "objective_error", "weighted_feasibility"):
+            self.assertEqual(row[key], 1.)
+        self.assertEqual(row["stationarity"], 0.)
+        self.assertFalse(row["checked"])
+
+    def test_large_intermediate_products(self):
+        # The exact cost and gradient are zero. Forming P*x or x'P*x
+        # as binary64 products before cancellation would overflow.
+        t = 2.**600
+        problem = (sp.csc_matrix([[t, t], [0., t]]), np.zeros(2),
+                   sp.csc_matrix((0, 2)), np.empty(0), 0)
+        stats = ("Solved", 0., 0., 0., 1, .001)
+        row = audit(problem, (stats, np.array([t, -t]),
+                              np.empty(0), np.empty(0)), include_absolute=True)
+        self.assertEqual(row["absolute_stationarity"], 0.)
+        self.assertEqual(row["objective_error"], 0.)
+        self.assertTrue(row["checked"])
 
     def test_auto_counts(self):
         for seconds in (.0001, .001, .015, .1, .5, 1., 120.):
@@ -184,6 +240,21 @@ class AuditTest(unittest.TestCase):
                 patch("native_qp.solve_rust", return_value=exact):
             with self.assertRaisesRegex(RuntimeError, "Inconsistent repeated cpp solve"):
                 measure(child, child, self.problem, False, 2)
+
+    def test_different_exact_points(self):
+        # Two optimal points can have identical reported statistics
+        # and residuals. The repeated vectors still have to agree.
+        problem = (sp.csc_matrix((1, 1)), np.zeros(1),
+                   sp.csc_matrix((1, 1)), np.zeros(1), 1)
+        stats = ("Solved", 0., 0., 0., 1, .001)
+        first = stats, np.zeros(1), np.zeros(1), np.zeros(1)
+        second = stats, np.ones(1), np.zeros(1), np.zeros(1)
+        child = SimpleNamespace(stdin=StringIO())
+        with patch("native_qp.send_problem"), \
+                patch("native_qp.solve_cpp", side_effect=[first, second]), \
+                patch("native_qp.solve_rust", return_value=first):
+            with self.assertRaisesRegex(RuntimeError, "Inconsistent repeated cpp solve"):
+                measure(child, child, problem, False, 2)
 
 
 class ConicAuditTest(unittest.TestCase):
