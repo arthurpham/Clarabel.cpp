@@ -15,7 +15,7 @@ from maros import SMOKE, encode, load, parse_result
 
 
 def problems(data, runs):
-    for name in SMOKE + ["CONT-050", "CVXQP2_M", "LISWET3"]:
+    for name in SMOKE + ["CONT-050", "CVXQP2_M", "LISWET3", "Q25FV47", "QPCBOEI1"]:
         yield "qp", name, encode(*load(data / f"{name}.mat")), None
     for case, timed in conic.problems(runs):
         if not timed:

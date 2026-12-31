@@ -81,11 +81,13 @@ class KKT {
   Eigen::PermutationMatrix<Eigen::Dynamic> perm;
   std::vector<int> diag, blockIndex;
   std::vector<size_t> reachPtr, colPtr, next;
-  // One word per dependency. The top bit marks a three-column update.
-  // When all indices fit in 15 bits, cache the position within the
-  // column as well. Absolute offsets can still be larger than 65535.
+  // One word per dependency. The top bit marks a grouped update.
+  // Packed words use 15 bits for the index and bit 15 for a dense run.
+  // The upper 15 payload bits hold the position within a column or the
+  // run length. Absolute offsets can still be larger than 65535.
   static constexpr int packedLimit = 1 << 15;
-  static constexpr uint32_t tripleFlag = uint32_t(1) << 31;
+  static constexpr uint32_t denseFlag = uint32_t(1) << 15;
+  static constexpr uint32_t groupFlag = uint32_t(1) << 31;
   std::vector<uint32_t> reach;
   std::vector<int> row;
 #ifdef EIGEN_VECTORIZE_SSE2
@@ -807,6 +809,11 @@ public:
     // Reuse the marks as per-column counts. Every earlier row of
     // column i is already in place when processing row k.
     std::fill(seen.begin(), seen.end(), 0);
+#ifdef EIGEN_VECTORIZE_SSE2
+    // Mark only the first entry of each group. A preceding triple
+    // can span the start of a dense run.
+    size_t groupEnd = 0;
+#endif
     for (int k = 0; k < N; ++k)
       for (size_t p = reachPtr[k]; p < reachPtr[k + 1]; ++p) {
         const int i = int(reach[p]);
@@ -820,12 +827,29 @@ public:
         // the first row in its column. The parent's active rows thus
         // include the tail of i. Matching counts prove identical tails
         // for three consecutive ancestors. Mark the first update once.
-        if (!primalStart && length > 16 && row[start] == i + 1 &&
-            row[start + 1] == i + 2 && p + 2 < reachPtr[k + 1] &&
-            reach[p + 1] == uint32_t(i + 1) &&
+        if (!primalStart && length > 16 && p >= groupEnd &&
+            row[start] == i + 1 && row[start + 1] == i + 2 &&
+            p + 2 < reachPtr[k + 1] && reach[p + 1] == uint32_t(i + 1) &&
             reach[p + 2] == uint32_t(i + 2) && seen[i + 1] == length - 1 &&
-            seen[i + 2] == length - 2)
-          reach[p] |= tripleFlag;
+            seen[i + 2] == length - 2) {
+          // A full prefix covers every row from i+1 through k-1.
+          // Its ancestors therefore have full prefixes too. Stop at
+          // the next intervening dependency to preserve update order.
+          const size_t last = reachPtr[k + 1];
+          if (N <= packedLimit && length == k - i - 1 && p + 3 < last &&
+              reach[p + 3] == uint32_t(i + 3)) {
+            size_t count = 4;
+            while (p + count < last && reach[p + count] == uint32_t(i) + count)
+              ++count;
+            count -= count % 4;
+            reach[p] =
+                uint32_t(i) | groupFlag | denseFlag | (uint32_t(count) << 16);
+            groupEnd = p + count;
+          } else {
+            reach[p] |= groupFlag;
+            groupEnd = p + 3;
+          }
+        }
 #endif
       }
     if (primalStart)
@@ -990,6 +1014,59 @@ private:
   }
 
 #ifdef EIGEN_VECTORIZE_SSE2
+  // Eliminate four consecutive columns at a time in a dense prefix.
+  // L stores only the rows strictly below the diagonal. Divisions are
+  // independent, but each row and diagonal must retain subtraction order.
+  static double denseRun(double *y, int k, int i, int last, double d,
+                         const size_t *col, double *a, const double *pivot) {
+    for (; i < last; i += 4) {
+      double *l0 = a + col[i], *l1 = a + col[i + 1];
+      double *l2 = a + col[i + 2], *l3 = a + col[i + 3];
+      const double v0 = y[i];
+      const double v1 = y[i + 1] - l0[0] * v0;
+      const double v2 = y[i + 2] - l0[1] * v0 - l1[0] * v1;
+      const double v3 = y[i + 3] - l0[2] * v0 - l1[1] * v1 - l2[0] * v2;
+      y[i] = y[i + 1] = y[i + 2] = y[i + 3] = 0;
+      const int count = k - i - 4;
+      auto storePair = [&](double *lo, double *hi, double x, double z, int j) {
+        const auto v = _mm_set_pd(z, x);
+        const auto l = _mm_div_pd(v, _mm_loadu_pd(pivot + j));
+        _mm_storel_pd(lo, l);
+        _mm_storeh_pd(hi, l);
+        const auto product = _mm_mul_pd(v, l);
+        d -= _mm_cvtsd_f64(product);
+        d -= _mm_cvtsd_f64(_mm_unpackhi_pd(product, product));
+      };
+      // Skip the 4x4 triangular block. The next count entries
+      // occupy the same rows, followed by the new entry at row k.
+      l0 += 3;
+      l1 += 2;
+      ++l2;
+      storePair(l0 + count, l1 + count, v0, v1, i);
+      storePair(l2 + count, l3 + count, v2, v3, i + 2);
+      auto *out = y + i + 4;
+      const auto z0 = _mm_set1_pd(v0), z1 = _mm_set1_pd(v1);
+      const auto z2 = _mm_set1_pd(v2), z3 = _mm_set1_pd(v3);
+      auto update = [&](int j) {
+        auto x = _mm_loadu_pd(out + j);
+        x = _mm_sub_pd(x, _mm_mul_pd(_mm_loadu_pd(l0 + j), z0));
+        x = _mm_sub_pd(x, _mm_mul_pd(_mm_loadu_pd(l1 + j), z1));
+        x = _mm_sub_pd(x, _mm_mul_pd(_mm_loadu_pd(l2 + j), z2));
+        x = _mm_sub_pd(x, _mm_mul_pd(_mm_loadu_pd(l3 + j), z3));
+        _mm_storeu_pd(out + j, x);
+      };
+      int j = 0;
+      for (; j + 7 < count; j += 8)
+        for (int q = 0; q < 8; q += 2)
+          update(j + q);
+      for (; j + 1 < count; j += 2)
+        update(j);
+      if (j < count)
+        out[j] = out[j] - v0 * l0[j] - v1 * l1[j] - v2 * l2[j] - v3 * l3[j];
+    }
+    return d;
+  }
+
   // Apply three columns of L with the same row pattern. Each target is
   // read once, and all three subtractions retain their original order.
   static void updateTriple(double *y, const int *rows, size_t count,
@@ -1115,21 +1192,26 @@ private:
       }
       for (size_t p = rp[k] + (tail ? primalStart : 0); p < rp[k + 1]; ++p) {
         const uint32_t entry = dep[p];
-        const int i = int(entry & (Packed ? 0xffffu : ~tripleFlag));
+        const int i = int(entry & (Packed ? denseFlag - 1 : ~groupFlag));
         double v = y[i];
         // The column update below is independent of this division.
         const double l = v / dval[i];
-        y[i] = 0;
         const size_t start = col[i];
         const size_t end =
-            Packed ? start + ((entry & ~tripleFlag) >> 16) : offsets[i];
+            Packed ? start + ((entry & ~groupFlag) >> 16) : offsets[i];
         size_t t = start;
 #ifdef EIGEN_VECTORIZE_SSE2
         const size_t length = end - start;
-        if (GroupColumns && (entry & tripleFlag)) {
+        if (GroupColumns && (entry & groupFlag)) {
+          if (Packed && (entry & denseFlag)) {
+            const int count = int(length);
+            d = denseRun(y, k, i, i + count, d, col, values, dval);
+            p += count - 1;
+            continue;
+          }
           const double w = y[i + 1] - values[start] * v;
           const double u = w / dval[i + 1];
-          y[i + 1] = 0;
+          y[i] = y[i + 1] = 0;
           const double q =
               y[i + 2] - values[start + 1] * v - values[col[i + 1]] * w;
           const double e = q / dval[i + 2];
@@ -1163,6 +1245,7 @@ private:
 #endif
         for (; t < end; ++t)
           y[r[t]] -= values[t] * v;
+        y[i] = 0;
         d -= v * l;
         values[end] = l;
         if constexpr (!Packed)
