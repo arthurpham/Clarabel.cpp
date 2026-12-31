@@ -1,5 +1,6 @@
 #include "clarabel.hpp"
 #include "compensated.hpp"
+#include "conic.hpp"
 #include <Eigen/LU>
 #include <Eigen/QR>
 #include <algorithm>
@@ -1474,7 +1475,7 @@ bool DefaultSolver<double>::check_qp_solution(const V &px, const V &ax,
 // check the equations on the original rows. Direct active-set solutions
 // also have to pass the tighter roundoff tests before bypassing the IPM.
 template <>
-bool DefaultSolver<double>::verify_qp_result(const DefaultInfo<> &info,
+bool DefaultSolver<double>::verify_equations(const DefaultInfo<> &info,
                                              const V &px, const V &atz,
                                              bool active) const {
   auto verify = [&](auto cost, double margin) {
@@ -1561,8 +1562,14 @@ bool DefaultSolver<double>::verify_qp_result(const DefaultInfo<> &info,
           std::abs((cost.sum - info.cost_primal) + cost.error) <= tol &&
           std::abs((dual.sum - info.cost_dual) + dual.error) <= tol))
       return false;
-    return products <= tol && std::abs(stationarity.value()) <= tol &&
-           std::abs(feasibility.value()) <= tol;
+    // At a nonlinear cone face the stored and implied slack can differ
+    // in the direction of z. Check the gap decomposition with each
+    // slack, without cancellation against the stationarity error.
+    const double station = std::abs(stationarity.value());
+    const double rowsError = std::abs(feasibility.value());
+    if (conic)
+      return station + std::max(rowsError, std::abs(s.dot(z))) <= tol;
+    return products <= tol && std::max(station, rowsError) <= tol;
   };
 
   // With ordinary sums the longest accumulation chain has at most
@@ -1613,13 +1620,29 @@ bool DefaultSolver<double>::accept_reduced(const DefaultInfo<> &info,
       std::max(result.gap_abs, complementarity) >
           std::max(settings.tol_gap_abs, settings.tol_gap_rel * scale))
     return false;
-  if (!conic && std::max(primal, dual) > tol &&
-      !check_qp_solution(px, ax + s, atz, 0, 1))
+  if (std::max(primal, dual) > tol && !check_qp_solution(px, ax + s, atz, 0, 1))
     return false;
-  if (!conic &&
-      (active || std::find(inequality.begin(), inequality.end(), true) !=
-                     inequality.end()) &&
-      !verify_qp_result(result, px, atz, active))
+  if (conic) {
+    // Check the lifted vectors too. Restoring a compressed tail or
+    // splitting multipliers can change the cone inner products.
+    // A zero residual alone does not guarantee exact agreement
+    // after subtracting Ax. Compare directly before reusing the slack.
+    V scratch;
+    const bool same = primal == 0. && s == b - ax;
+    if (!same)
+      scratch = b - ax;
+    const V &implied = same ? s : scratch;
+    const double gap =
+        std::max(settings.tol_gap_abs, settings.tol_gap_rel * scale);
+    const double effect =
+        same ? std::abs(complementarity)
+             : std::max(std::abs(z.dot(implied)), std::abs(complementarity));
+    if (!(std::abs(x.dot(px + q + atz)) + effect <= gap) ||
+        !detail::ConeSystem::verify(cone_specs, s, z, implied, tol, gap))
+      return false;
+  } else if ((active || std::find(inequality.begin(), inequality.end(), true) !=
+                            inequality.end()) &&
+             !verify_equations(result, px, atz, active))
     return false;
   stats = result;
   return true;

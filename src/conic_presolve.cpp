@@ -3,6 +3,7 @@
 #include <Eigen/QR>
 #include <chrono>
 #include <map>
+#include <numeric>
 
 namespace clarabel {
 // For shared affine v,w the constraints (u_i,v,w) in K_exp are
@@ -41,10 +42,11 @@ template <> bool DefaultSolver<double>::solve_envelopes(double alreadyElapsed) {
   std::map<int, int, decltype(less)> groups(less);
   std::vector<int> owners, index, representatives;
   owners.reserve(count);
+  index.reserve(count);
   int row = 0;
   for (const auto &c : cone_specs) {
     if (c.kind == ConeKind::Exponential) {
-      auto entry = groups.emplace(row, int(groups.size()));
+      auto entry = groups.try_emplace(row, int(groups.size()));
       if (entry.second)
         representatives.push_back(row);
       owners.push_back(entry.first->second);
@@ -154,6 +156,211 @@ template <> bool DefaultSolver<double>::solve_envelopes(double alreadyElapsed) {
     row += int(c.dim);
   }
   return accept_reduced(sub.stats, P * x, A * x);
+}
+
+// When only the head of a norm cone varies, the block is equivalent
+// to one linear inequality. This also applies to a geometric mean
+// of identical affine expressions and to an exponential epigraph
+// with fixed arguments. Use this path only if every nonlinear block
+// admits a linear representation.
+template <>
+bool DefaultSolver<double>::solve_linear_slices(double alreadyElapsed) {
+  const auto start = std::chrono::steady_clock::now();
+  const int m = b.size(), n = q.size();
+  if (A.innerVector(0).nonZeros() == m)
+    return false;
+  // Reject variable exponential arguments before allocating any
+  // row maps. Large groups with a shared epigraph are common.
+  if (cone_specs.front().kind == ConeKind::Exponential) {
+    for (int k = 0; k < n; ++k)
+      if (A.outerIndexPtr()[k] < A.outerIndexPtr()[k + 1] &&
+          A.innerIndexPtr()[A.outerIndexPtr()[k]] < 2)
+        return false;
+  }
+  int count = 0;
+  for (const auto &cone : cone_specs) {
+    if (cone.kind == ConeKind::PSDTriangle)
+      return false;
+    count += cone.kind == ConeKind::Zero || cone.kind == ConeKind::Nonnegative
+                 ? int(cone.dim)
+                 : int(cone.dim != 0);
+  }
+  if (count == m)
+    return false;
+
+  // Every retained row produces one scalar bound. A nonzero in
+  // any omitted row must be an exact copy of the preceding head.
+  std::vector<int> source(count), width(count, 1);
+  V rhs(count);
+  std::vector<SupportedConeT<>> cones;
+  struct Slice {
+    double radius, slope, intercept;
+  };
+  std::vector<Slice> slices;
+  int row = 0, j = 0;
+  auto copy = [&](int i, double shift) {
+    source[j] = i;
+    rhs[j++] = b[i] - shift;
+  };
+  for (const auto &cone : cone_specs) {
+    if (!cone.dim)
+      continue;
+    const int end = row + int(cone.dim);
+    if (cone.kind == ConeKind::Zero || cone.kind == ConeKind::Nonnegative) {
+      cones.push_back(cone);
+      for (; row < end; ++row)
+        copy(row, 0.);
+      continue;
+    }
+    Slice block{};
+    if (cone.kind == ConeKind::Exponential) {
+      const double u = b[row], v = b[row + 1];
+      if (v > 0) {
+        const double t = u / v;
+        block.slope = std::exp(t);
+        block.intercept = (1 - t) * block.slope;
+        block.radius = v * block.slope;
+        if (!std::isnormal(block.slope) || !std::isnormal(block.radius) ||
+            !std::isfinite(block.intercept))
+          return false;
+      } else if (v < 0 || u > 0)
+        return false;
+      copy(row + 2, block.radius);
+    } else {
+      const int head =
+          cone.kind == ConeKind::SecondOrder ? 1 : int(cone.alpha.size());
+      const int tail = row + head;
+      width[j] = head;
+      for (int i = row + 1; i < tail; ++i)
+        if (b[i] != b[row])
+          return false;
+      if (!cone.alpha.empty() &&
+          std::accumulate(cone.alpha.begin(), cone.alpha.end(), 0.) != 1.)
+        return false;
+      const auto fixed = b.segment(tail, end - tail);
+      const double squared = fixed.squaredNorm();
+      // Scale the norm explicitly if the sum of squares is out of range.
+      if (tail < end)
+        block.radius =
+            std::isnormal(squared) ? std::sqrt(squared) : fixed.stableNorm();
+      if (block.radius && !std::isnormal(block.radius))
+        return false;
+      copy(row, block.radius);
+    }
+    if (!std::isfinite(rhs[j - 1]))
+      return false;
+    cones.emplace_back(NonnegativeConeT<>(1));
+    slices.push_back(block);
+    row = end;
+  }
+  // Store only the retained row numbers, in order. A long constant
+  // tail adds no entries to the map. Adjacent nonzeros can use the
+  // next entry directly. Reject missing or extra head coefficients.
+  M compact(count, n);
+  compact.reserve(A.nonZeros());
+  for (int k = 0; k < n; ++k) {
+    compact.startVec(k);
+    int dest = 0;
+    for (M::InnerIterator a(A, k); a; ++dest) {
+      const int i = a.row();
+      if (dest >= count)
+        return false;
+      if (source[dest] != i) {
+        const auto pos =
+            std::lower_bound(source.begin() + dest, source.end(), i);
+        if (pos == source.end() || *pos != i)
+          return false;
+        dest = int(pos - source.begin());
+      }
+      const double v = a.value();
+      compact.insertBack(dest, k) = v;
+      ++a;
+      for (int r = 1; r < width[dest]; ++r) {
+        if (!a || a.row() != i + r || a.value() != v)
+          return false;
+        ++a;
+      }
+    }
+  }
+  compact.finalize();
+  DefaultSolver<> sub(P, q, compact, rhs, cones, settings, infinity_limit);
+  auto elapsed = [&] {
+    return alreadyElapsed + std::chrono::duration<double>(
+                                std::chrono::steady_clock::now() - start)
+                                .count();
+  };
+  if (elapsed() >= settings.time_limit)
+    return false;
+  const bool direct = (P.nonZeros() || n == 1) && sub.solve_small_active();
+  if (!direct) {
+    // The full duality gap and the cone boundary tests can be more
+    // sensitive than the single inequality after projection.
+    sub.settings.tol_feas *= .1;
+    sub.settings.tol_gap_abs *= .1;
+    sub.settings.tol_gap_rel *= .1;
+    if (!run_reduced(sub, elapsed()))
+      return false;
+  }
+
+  x = sub.x;
+  const V px = P * x;
+  // The direct solve already checked weighted residuals. Otherwise
+  // check them now, before expanding the constant rows.
+  if (!direct &&
+      !sub.verify_equations(sub.stats, px, sub.A.transpose() * sub.z, false))
+    return false;
+
+  row = j = 0;
+  int which = 0;
+  for (const auto &cone : cone_specs) {
+    if (!cone.dim)
+      continue;
+    const int end = row + int(cone.dim);
+    if (cone.kind == ConeKind::Zero || cone.kind == ConeKind::Nonnegative) {
+      s.segment(row, cone.dim) = sub.s.segment(j, cone.dim);
+      z.segment(row, cone.dim) = sub.z.segment(j, cone.dim);
+      j += int(cone.dim);
+      row = end;
+      continue;
+    }
+    const auto &block = slices[which++];
+    const double r = block.radius, lambda = sub.z[j], value = sub.s[j] + r;
+    if (lambda < 0 || sub.s[j] < 0)
+      return false;
+    if (cone.kind == ConeKind::Exponential) {
+      s.segment<3>(row) << b[row], b[row + 1], value;
+      // Negative gradient of the perspective at the fixed arguments.
+      z.segment<3>(row) << -lambda * block.slope, -lambda * block.intercept,
+          lambda;
+      if (lambda && block.slope && !std::isnormal(z[row]))
+        return false;
+    } else {
+      const int head =
+          cone.kind == ConeKind::SecondOrder ? 1 : int(cone.alpha.size());
+      const int tail = row + head;
+      s.segment(row, head).setConstant(value);
+      for (int i = 0; i < head; ++i) {
+        z[row + i] =
+            lambda * (cone.kind == ConeKind::SecondOrder ? 1. : cone.alpha[i]);
+        if (lambda && !std::isnormal(z[row + i]))
+          return false;
+      }
+      // The opposite unit tail supports the norm at the fixed point.
+      // At zero radius the zero subgradient is valid.
+      s.segment(tail, end - tail) = b.segment(tail, end - tail);
+      auto normal = z.segment(tail, end - tail);
+      const auto fixed = b.segment(tail, end - tail);
+      if (!r || !lambda)
+        normal.setZero();
+      else if (const double ratio = -lambda / r; std::isnormal(ratio))
+        normal = ratio * fixed;
+      else
+        normal = (-lambda) * (fixed / r);
+    }
+    row = end;
+    ++j;
+  }
+  return accept_reduced(sub.stats, px, A * x);
 }
 
 // In a second-order or generalized power cone both primal and dual

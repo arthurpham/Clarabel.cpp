@@ -10,13 +10,15 @@ import clarabel as cb
 import numpy as np
 from scipy.sparse import csc_matrix
 
-from conic import check_cones, driver_payload, gen, solve_reference
+from conic import audit, check_cones, driver_payload, gen, solve_reference
 
 
 FAMILIES = ("soc", "exp", "power", "mixed", "genpower", "psd", "combined")
-# Cases from a longer sweep that need normalization checks or a damped retry.
-REGRESSIONS = {"psd": (21170, 24188),
-               "combined": (12912, 14829, 16824, 20184, 23640, 33570, 38409)}
+# Longer sweeps exposed ray normalization, objective and recovery failures.
+REGRESSIONS = {"soc": (14229,),
+               "mixed": (67626,),
+               "psd": (21170, 24188),
+               "combined": (12912, 14829, 16824, 20184, 23640, 33570, 38409, 55983, 56346)}
 STATUSES = ("Solved", "PrimalInfeasible", "DualInfeasible")
 
 
@@ -130,15 +132,19 @@ def check(data, status, value, dual_value, rp, rd, x, z, s, reference=False):
     if expected == "Solved":
         if not (0 <= rp <= 1e-8 and 0 <= rd <= 1e-8):
             return "reported residual"
-        primal = norm(a @ x + s - b) / max(1., norm(b, np.inf) + norm(x) + norm(s))
-        dual = norm(p @ x + q + a.T @ z) / max(1., norm(q, np.inf) + norm(x) + norm(z))
-        if not (primal <= 1e-8 and dual <= 1e-8):
-            return "equations"
+        case = ("witness", cones, p, q, a, b, optimum)
+        checks = audit(case, x, z, s, value, dual_value)
+        if not checks["cone_ok"]:
+            return "membership"
+        for key, error in checks.items():
+            if key not in ("checked", "cone_ok") and not 0 <= error <= 1e-8:
+                return key
+        # A small reported gap can coexist with a shift of both
+        # objectives away from the value certified by the witness.
         costs = [value, dual_value, x @ (.5 * p @ x + q), -.5 * x @ p @ x - b @ z]
-        if not all(abs(v - optimum) <= 1e-6 * max(1., abs(optimum)) for v in costs):
+        if not all(abs(v - optimum) <= 1e-8 * max(1., abs(optimum)) for v in costs):
             return "objective"
-        if not abs(s @ z) <= 1e-6 * max(1., abs(optimum)):
-            return "complementarity"
+        return "pass"
     elif expected == "PrimalInfeasible":
         # Rust returns a ray up to scale. C++ promises unit normalization.
         if reference and b @ z < 0:

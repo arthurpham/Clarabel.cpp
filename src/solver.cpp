@@ -202,8 +202,10 @@ template <> void DefaultSolver<double>::solve_impl(bool original) {
                  (c.kind == ConeKind::GenPower &&
                   c.dim - c.alpha.size() >= 17);
         });
-    if (largeTail ? solve_reduced_tails(elapsed())
-                  : cone_specs.size() >= 16 && solve_envelopes(elapsed())) {
+    if ((o.max_iter >= 8 && o.min_terminate_step_length < o.max_step_fraction &&
+         solve_linear_slices(elapsed())) ||
+        (largeTail ? solve_reduced_tails(elapsed())
+                   : cone_specs.size() >= 16 && solve_envelopes(elapsed()))) {
       I.solve_time = elapsed();
       return;
     }
@@ -365,20 +367,26 @@ template <> void DefaultSolver<double>::solve_impl(bool original) {
           std::max(o.static_regularization_constant, KKT::retryShift);
     }
     // When multiple cone faces are active, even moderate differences
-    // in the equilibration factors can magnify cancellation. Retry in
-    // original units while retaining the same termination tolerances.
+    // in the equilibration factors can magnify cancellation. Start
+    // recovery in original units with unchanged tolerances.
     if (conic && (small || !conservative)) {
       retry.equilibrate_enable = false;
       // On small sparse systems first change only the scaling. A shorter
       // step can stall unnecessarily on a mixed cone boundary.
       if (!small || pass) {
         retry.max_step_fraction = std::min(o.max_step_fraction, dampedStep);
-        // Near an optimum the diagonal shift can dominate a nearly
-        // active direction. On the final small-system retry reduce the
-        // shift, keeping the usual pivot safeguards and refinement.
+        // A nearly singular face can magnify cancellation in the
+        // Schur complement. Retry with scaling, a stronger signed
+        // shift and a shorter step. Refine against the unshifted KKT.
         if (small && pass && previous.status == Status::AlmostSolved &&
-            o.static_regularization_enable && o.dynamic_regularization_enable)
-          retry.static_regularization_constant *= .01;
+            o.static_regularization_enable && o.dynamic_regularization_enable &&
+            o.iterative_refinement_enable && o.iterative_refinement_max_iter) {
+          retry.equilibrate_enable = true;
+          retry.max_step_fraction = std::min(o.max_step_fraction, .7);
+          retry.static_regularization_constant =
+              std::max(o.static_regularization_constant,
+                       8 * std::sqrt(std::numeric_limits<double>::epsilon()));
+        }
       } else if (o.max_step_fraction > dampedStep &&
                  o.max_iter - I.iterations >= 2 * stallThreshold) {
         // An unscaled iterate may keep making tiny improvements without
@@ -498,6 +506,10 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
   KKT kkt(H, B, o, I, cones.pattern,
           mode == IpmMode::Automatic && !conic && ranges.empty(),
           fastQp ? inequality : noFlags);
+  // A tail rotation preserves the objective and inner products.
+  // An envelope adds auxiliary rows whose errors need not appear
+  // in the original problem. Check that reduction after lifting.
+  const bool checkCones = conic && (original || !cones.onlyExponential);
   const bool denseAsymmetric =
       kkt.denseTriples() && (cones.onlyPower || cones.onlyExponential);
   // On large dense certificate retries keep equilibration enabled.
@@ -768,7 +780,12 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
              check_qp_solution(px, ax, atz, tau, sc.cost)) &&
             // Reduced QPs can have a shifted objective and tighter
             // internal tolerances. Check the restored problem instead.
-            (!mixed || !original || verify_qp_result(I, px, atz, false))) {
+            (!(checkCones || (original && mixed)) ||
+             verify_equations(I, px, atz, false)) &&
+            (!checkCones ||
+             ConeSystem::verify(
+                 cone_specs, s, z, b - A * x, o.tol_feas,
+                 std::max(o.tol_gap_abs, o.tol_gap_rel * objectiveScale)))) {
           I.status = Status::Solved;
           break;
         }

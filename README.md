@@ -183,6 +183,18 @@ the multipliers. It also checks the two residual contributions to the
 duality gap separately. Large multipliers or variables can amplify
 small equation errors that cancel in the reported gap.
 
+## Conic presolve
+
+When every nonlinear block reduces to one linear inequality, presolve
+can solve the resulting LP or QP directly. A second-order cone with a
+constant tail bounds its head below by the tail norm. The same holds
+for power and generalized power cones with a constant tail and identical
+affine head coordinates. An exponential cone with fixed first and second
+coordinates gives a lower bound on its third coordinate. The solver
+restores the original slack and dual blocks, including the normal to
+each active cone face. This shortcut requires at least eight allowed
+iterations and is disabled for callbacks and verbose solves.
+
 For large second-order and generalized power cones, presolve can rotate
 constant tail coordinates onto one axis. Their Euclidean norm gives the
 new coordinate. The solver preserves the head and all variable tail rows,
@@ -195,9 +207,16 @@ of `(u_i, v, w)` with one exponential cone `(t, v, w)` and the linear
 bounds `t >= u_i`. This is exact because decreasing the first coordinate
 preserves membership. Bound multipliers determine how to split each
 group's dual vector. If the reduced solve stalls at `AlmostSolved` with
-equilibration, it can retry once in the original units. Both conic
-reductions check the original system
-before returning a solution and share the solve budget with the fallback.
+equilibration, it can retry once in the original units.
+
+The solver checks the restored equations in the original coordinates.
+It tests cone membership and the sum of absolute cone inner products
+using both the returned slack and `b - Ax`. Each nonnegative component
+counts separately. When PSD blocks are decomposed, the checks run again
+after recombining shared entries. Disabling dual completion leaves a
+partial PSD multiplier, so the full dual matrix test is omitted in that
+mode. If a reduction fails its checks, the original problem can use the
+remaining time and iterations.
 
 ## Implementation
 
@@ -286,6 +305,10 @@ block of the projected ray must lie strictly inside the dual cone.
 The solver checks both types of certificate again after normalization.
 When a restart is possible, the first retry uses the original units.
 A final retry limits steps to 80% of the distance to the cone boundary.
+For an `AlmostSolved` iterate with both pivot safeguards and iterative
+refinement enabled, it restores equilibration, uses a stronger signed
+diagonal shift and limits steps to 70%. Refinement still uses the
+unshifted equations and the stopping tolerances stay the same.
 These attempts share the original iteration and time limits and are
 disabled for callbacks and verbose solves.
 
@@ -361,7 +384,7 @@ For the nearly dependent systems, it also checks the variables fixed by
 the perturbed equations at 1e-8. Another [428 LPs and QPs](benchmarks/README.md#singular-qp-tests)
 use exact rational checks on the returned floating-point vectors.
 Run `python benchmarks/singular.py build/reference_driver` to repeat it.
-The reference builds also run [70,009 conic stress cases](benchmarks/README.md#conic-stress-tests),
+The reference builds also run [70,013 conic stress cases](benchmarks/README.md#conic-stress-tests),
 [23,280 equality stress cases](benchmarks/README.md#equality-stress-tests)
 and [108,200 mixed QPs](benchmarks/README.md#mixed-qp-stress-tests)
 with known optima or verifiable infeasibility certificates.

@@ -16,10 +16,8 @@ struct Barrier {
                ? std::log(ratio)
                : std::log(a) - std::log(b);
   }
-  static bool exponentialInterior(const Eigen::Vector3d &p, bool dual) {
+  static bool exponentialLowerBound(const Eigen::Vector3d &p, bool dual) {
     const double y = dual ? -p[0] : p[1], w = p[2];
-    if (!(y > 0 && w > 0))
-      return false;
     // From log(w/y) >= 1 - y/w, certify strict membership well
     // inside either cone without a division or logarithm. Retain the
     // original test near the bound and at extreme scales.
@@ -29,6 +27,14 @@ struct Barrier {
       if (lhs < 1e150 && lhs > 0 && lhs * w > y * y)
         return true;
     }
+    return false;
+  }
+  static bool exponentialInterior(const Eigen::Vector3d &p, bool dual) {
+    const double y = dual ? -p[0] : p[1], w = p[2];
+    if (!(y > 0 && w > 0))
+      return false;
+    if (exponentialLowerBound(p, dual))
+      return true;
     return dual ? p[1] - p[0] + p[0] * logRatio(y, w) > 0
                 : y * logRatio(w, y) > p[0];
   }

@@ -37,6 +37,138 @@ V check(const char *name, const D &P, const V &q, const D &A, const V &b,
   }
   return r.x;
 }
+
+void closedConeChecks() {
+  // Verify closed faces, including zero and singular slacks. Also
+  // perturb only the implied slack or only the dual vector.
+  auto test = [](const Cones &cones, const V &s, const V &z, const V &implied,
+                 bool expected, double tol = 1e-8) {
+    if (detail::ConeSystem::verify(cones, s, z, implied, tol, 1e-8) !=
+        expected) {
+      ++failures;
+      std::cerr << "Unexpected cone check for " << s.transpose() << "\n";
+    }
+  };
+  using V3 = Eigen::Vector3d;
+  const V3 zero = V3::Zero(), edge(0., 0., 1.);
+  const Cones exponential{ExponentialConeT<>()};
+  test(exponential, edge, V3(0., 1., 0.), edge, true);
+  test(exponential, edge, zero, V3(.01, 0., 1.), false);
+  test(exponential, edge, V3(1., 0., 0.), edge, false);
+  test(exponential, zero, zero, V3(1., 1e-300, 1.), false);
+
+  const Cones power{PowerConeT<>(.25)};
+  test(power, V3::Ones(), V3(.25, .75, -1.), V3::Ones(), true);
+  test(power, zero, V3(.25, .75, -1.1), zero, false);
+  const Cones general{GenPowerConeT<>({.5, .5}, 2)};
+  const Eigen::Vector4d s(5., 5., 3., 4.), z(2.5, 2.5, -3., -4.);
+  test(general, s, z, s, true);
+  test(general, s, z, Eigen::Vector4d(5., 5., 4., 4.), false);
+
+  const Cones psd{PSDTriangleConeT<>(2)};
+  test(psd, edge, V3(1., 0., 0.), edge, true, 0.);
+  test(psd, zero, zero, V3(1., 2., 1.), false);
+  const Cones partial{PSDTriangleConeT<>(2), SecondOrderConeT<>(2)};
+  const V zeros = V::Zero(5);
+  V zPartial(5);
+  zPartial << 1., 2., 1., 1., 0.;
+  test(partial, zeros, zPartial, zeros, false);
+  if (!detail::ConeSystem::verify(partial, zeros, zPartial, zeros, 1e-8, 1e-8,
+                                  false))
+    ++failures;
+  zPartial[4] = 2.;
+  if (detail::ConeSystem::verify(partial, zeros, zPartial, zeros, 1e-8, 1e-8,
+                                 false))
+    ++failures;
+
+  // Opposite errors cancel in the full dot product. Their absolute
+  // sum across the two cone blocks must still exceed the gap tolerance.
+  const Cones pair{SecondOrderConeT<>(2), SecondOrderConeT<>(2)};
+  const Eigen::Vector4d edgePair(1., 1., 1., 1.), dual(1., -1., 1., -1.);
+  const Eigen::Vector4d perturbed(1. + 8e-9, 1., 1. - 8e-9, 1.);
+  test(pair, edgePair, dual, edgePair, true);
+  test(pair, perturbed, dual, edgePair, false);
+  test(pair, edgePair, dual, perturbed, false);
+
+  // Only share the check when the entire slack agrees. A change at
+  // the far end of a long tail can break membership or complementarity.
+  const Cones large{SecondOrderConeT<>(129)};
+  V point = V::Zero(129), normal = V::Zero(129);
+  point[0] = point[128] = normal[0] = 1.;
+  normal[128] = -1.;
+  V implied = point;
+  test(large, point, normal, point, true);
+  test(large, point, normal, implied, true);
+  implied[128] += 1e-6;
+  test(large, point, normal, implied, false);
+  implied[128] -= 2e-6;
+  test(large, point, normal, implied, false);
+}
+
+void linearSlices() {
+  // Four independent cone bounds, one fixed and one bounded variable.
+  // The gradients at the known optimum determine all the multipliers.
+  D A = D::Zero(16, 6), P = D::Identity(6, 6);
+  V b = V::Zero(16), q = V::Ones(6);
+  A(0, 0) = A(3, 1) = A(4, 1) = A(6, 2) = A(7, 2) = A(8, 2) = -1.;
+  A(13, 3) = A(14, 4) = A(15, 5) = -1.;
+  b << 0., 3., -4., 0., 0., -2., 0., 0., 0., 3., 4., 0., 1., 0., 1., -.5;
+  const Cones cones{SecondOrderConeT<>(3),
+                    PowerConeT<>(.25),
+                    GenPowerConeT<>({.125, .375, .5}, 2),
+                    ExponentialConeT<>(),
+                    ZeroConeT<>(1),
+                    NonnegativeConeT<>(1)};
+  V point(6), dual(16);
+  point << 5., 2., 5., 1., -1., .5;
+  dual << 6., -3.6, 4.8, .75, 2.25, 3., .75, 2.25, 3., -3.6, -4.8, -2., -2., 2.,
+      0., 1.5;
+  DefaultSolver<> solver(P.sparseView(), q, A.sparseView(), b, cones);
+  solver.solve();
+  auto r = solver.solution();
+  if (r.status != Status::Solved || r.iterations ||
+      !r.x.isApprox(point, 1e-12) || !r.z.isApprox(dual, 1e-12) ||
+      !r.s.isApprox(b - A * point, 1e-12) ||
+      std::abs(r.obj_val - r.obj_val_dual) > 1e-10) {
+    std::cerr << "Incorrect solution on fixed cone slices\n";
+    ++failures;
+  }
+  solver.set_termination_callback([](const DefaultInfo<> &) { return true; });
+  solver.solve();
+  if (solver.info().status != Status::CallbackTerminated)
+    ++failures;
+  solver.unset_termination_callback();
+  DefaultSettings<> opt;
+  opt.max_iter = 1;
+  solver.update_settings(opt);
+  solver.solve();
+  if (solver.info().iterations != 1 ||
+      solver.info().status != Status::MaxIterations)
+    ++failures;
+  opt.max_iter = 200;
+  opt.time_limit = 0.;
+  solver.update_settings(opt);
+  solver.solve();
+  if (solver.info().status != Status::MaxTime)
+    ++failures;
+
+  using V3 = Eigen::Vector3d;
+  auto bound = [&](SupportedConeT<> cone, const V3 &a, const V3 &rhs,
+                   double expected) {
+    check("scalar cone bound", D::Zero(1, 1), V::Ones(1), a, rhs, {cone},
+          Status::Solved, expected, 1e-7);
+  };
+  bound(ExponentialConeT<>(), V3(0., 0., -1.), V3(-1., 0., 0.), 0.);
+  bound(SecondOrderConeT<>(3), V3(-1., 0., 0.), V3::Zero(), 0.);
+  // A missing entry, a distinct coefficient or constant, a variable
+  // tail or an affine exponential argument prevents the reduction.
+  bound(PowerConeT<>(.5), V3(-1., 0., 0.), V3(0., 1., 2.), 4.);
+  bound(PowerConeT<>(.5), V3(-1., -4., 0.), V3(0., 0., 2.), 1.);
+  bound(PowerConeT<>(.5), V3(-1., -1., 0.), V3(0., 3., 2.), 1.);
+  bound(SecondOrderConeT<>(3), V3(-1., -.5, 0.), V3(0., 1., 0.), 2.);
+  bound(ExponentialConeT<>(), V3(1., 0., -1.), V3(1., 1., 0.), 1.);
+}
+
 // Equal blocks can share a scaling even when their directions differ.
 // Compare with independent barriers before and after the points diverge.
 void repeatedBlocks() {
@@ -475,6 +607,8 @@ void powerInterior() {
 }
 } // namespace
 int main() {
+  closedConeChecks();
+  linearSlices();
   repeatedBlocks();
   exponentialEnvelopes();
   exponentialScaling();
