@@ -105,6 +105,129 @@ void closedConeChecks() {
   test(large, point, normal, implied, false);
 }
 
+void spectralBounds() {
+  // The constant matrix has eigenvalues -1 and 4. At x=(1,0) both
+  // bounds are active and their multipliers are one and two. The
+  // common supporting projector is [1,2][1,2]' / 5 in packed form.
+  const double root2 = std::sqrt(2.);
+  D A = D::Zero(6, 2), P = D::Identity(2, 2);
+  V b(6), q(2), expected(6);
+  A << -1., -2., 0., 0., -1., -2., -1., 1., 0., 0., -1., 1.;
+  b << 3., -2. * root2, 0., 3., -2. * root2, 0.;
+  q << 2., 0.;
+  expected << .2, .4 * root2, .8, .4, .8 * root2, 1.6;
+  const Cones pair{PSDTriangleConeT<>(2), PSDTriangleConeT<>(2)};
+  DefaultSolver<> solver(P.sparseView(), q, A.sparseView(), b, pair);
+  solver.solve();
+  auto r = solver.solution();
+  if (r.status != Status::Solved || r.iterations ||
+      !r.x.isApprox(Eigen::Vector2d(1., 0.), 1e-12) ||
+      !r.s.isApprox(b - A * r.x, 1e-12) || !r.z.isApprox(expected, 1e-12) ||
+      (P * r.x + q + A.transpose() * r.z).norm() > 1e-12)
+    ++failures;
+
+  // Missing or unequal diagonal coefficients and a variable
+  // off-diagonal entry all change the scalar lower bound.
+  auto scalar = [&](Eigen::Vector3d column, double d, double optimum) {
+    check("general PSD pencil", D::Zero(1, 1), V::Ones(1), column,
+          Eigen::Vector3d(0., root2, d), {PSDTriangleConeT<>(2)},
+          Status::Solved, optimum, 1e-7);
+  };
+  scalar({-1., 0., 0.}, 2., .5);
+  scalar({-1., 0., -2.}, 0., 1. / root2);
+  scalar({-1., .5 * root2, -1.}, 0., 2. / 3.);
+
+  // A general block and three scalar identity shifts. At x=1/4
+  // every slack is a positive multiple of ||v||² I - vv'. The two
+  // opposite scalar bounds fix the point even if the first matrix
+  // has a missing diagonal coefficient.
+  A.setZero(151, 1);
+  b.resize(151);
+  Cones blocks;
+  int row = 0;
+  for (int order : {6, 7, 8, 11}) {
+    blocks.emplace_back(PSDTriangleConeT<>(order));
+    const double scale = order == 6 ? 8. : order == 8 ? .125 : 4.;
+    const double a = order == 6   ? -.75
+                     : order == 7 ? .5
+                     : order == 8 ? -.25
+                                  : -.5;
+    V v = V::LinSpaced(order, 0., order - 1.);
+    v[0] = 1.;
+    for (int j = 0; j < order; ++j)
+      for (int i = 0; i <= j; ++i, ++row) {
+        if (i == j && !(order == 6 && j == 5))
+          A(row, 0) = a;
+        const double value = (i == j ? v.squaredNorm() : 0.) - v[i] * v[j];
+        b[row] = (i == j ? 1. : root2) * scale * value + .25 * A(row, 0);
+      }
+  }
+  const double linear = 11.885323660714286;
+  check("mixed PSD bounds", D::Constant(1, 1, .3125), V::Constant(1, linear), A,
+        b, blocks, Status::Solved, .25 * (linear + .125 * .3125), 1e-8);
+}
+
+// Each block has a known kernel vector v at the solution. A positive
+// multiple of vv' is a complementary dual. The active normals have a
+// positive dependence, so the same point also admits arbitrarily large
+// multipliers with severe cancellation in the dual objective.
+void dependentMatrices() {
+  struct Block {
+    std::vector<double> v;
+    double scale, multiplier;
+  };
+  auto test = [&](const D &P, const V &point, const D &directions,
+                  const std::vector<Block> &blocks, bool offDiagonal) {
+    Cones cones;
+    int rows = 0;
+    for (const auto &block : blocks) {
+      cones.emplace_back(PSDTriangleConeT<>(block.v.size()));
+      rows += int(cones.back().dim);
+    }
+    D A = D::Zero(rows, point.size());
+    V slack(rows), dual(rows);
+    int i = 0, k = 0;
+    for (const auto &block : blocks) {
+      Eigen::Map<const V> v(block.v.data(), block.v.size());
+      const double norm = v.squaredNorm();
+      for (int j = 0; j < v.size(); ++j)
+        for (int l = 0; l <= j; ++l, ++i) {
+          if (l == j)
+            A.row(i) = directions.row(k);
+          const double h = (j == l ? 1. : std::sqrt(2.)) * v[j] * v[l];
+          slack[i] = block.scale * ((j == l ? norm : 0.) - h);
+          dual[i] = block.multiplier * h / norm;
+        }
+      ++k;
+    }
+    if (offDiagonal)
+      A(1, 0) = .25;
+    const V q = -P * point - A.transpose() * dual;
+    const double optimum = point.dot(.5 * (P * point) + q);
+    const V x = check("dependent matrix normals", P, q, A, A * point + slack,
+                      cones, Status::Solved, optimum, 1e-8);
+    if (!x.isApprox(point, 1e-7))
+      ++failures;
+  };
+  D P(3, 3), directions(4, 3);
+  P << .9375, .5625, .125, .5625, 1.9375, .75, .125, .75, 1.125;
+  directions << .25, -1.25, 1.25, .25, 0., -.25, -.5, .25, .25, -1., .25, -1.25;
+  test(P, Eigen::Vector3d(1.75, -1., -.25), directions,
+       {{{1, 1, 1, 1, 1, -1, -1}, .25, .0625},
+        {{1, 1, -1, -1, 1, 1, -1, -1}, .5, 4.},
+        {{1, -1, -1, 1, 1, 1, -1, -1, 1, -1, -1}, 8., .5},
+        {{1, -1}, 2., 2.}},
+       false);
+  P.setZero(2, 2);
+  P.diagonal() << .5, .8125;
+  directions.resize(3, 2);
+  directions << -.75, -1., -.75, .75, 1., 0.;
+  test(
+      P, Eigen::Vector2d(1.5, -1.25), directions,
+      {{{1, 1, 2, 3, 4, 5, 6, 7, 8}, 8., 8.}, {{1}, 1., 2.}, {{1, 1}, 8., .25}},
+      true);
+}
+
 void linearSlices() {
   // Four independent cone bounds, one fixed and one bounded variable.
   // The gradients at the known optimum determine all the multipliers.
@@ -167,6 +290,31 @@ void linearSlices() {
   bound(PowerConeT<>(.5), V3(-1., -1., 0.), V3(0., 3., 2.), 1.);
   bound(SecondOrderConeT<>(3), V3(-1., -.5, 0.), V3(0., 1., 0.), 2.);
   bound(ExponentialConeT<>(), V3(1., 0., -1.), V3(1., 1., 0.), 1.);
+
+  // Two coincident lower bounds and an upper bound give [2, 4].
+  // Reverse the linear objective, then make the interval empty.
+  const Cones interval{SecondOrderConeT<>(3), PowerConeT<>(.5),
+                       NonnegativeConeT<>(1)};
+  A.resize(7, 1);
+  b.resize(7);
+  A << -2., 0., 0., -1., -1., 0., 2.;
+  b << 1., 3., 4., 1., 1., 3., 8.;
+  for (double c : {3., -2.}) {
+    DefaultSolver<> lp(D::Zero(1, 1).sparseView(), V::Constant(1, c),
+                       A.sparseView(), b, interval);
+    lp.solve();
+    auto answer = lp.solution();
+    if (answer.status != Status::Solved || answer.iterations ||
+        answer.x[0] != (c > 0 ? 2. : 4.) || !(answer.s == b - A * answer.x) ||
+        std::abs(c + A.col(0).dot(answer.z)) > 1e-12 ||
+        std::abs(answer.s.dot(answer.z)) > 1e-12)
+      ++failures;
+  }
+  b[6] = 2.;
+  check("empty cone interval", D::Zero(1, 1), V::Ones(1), A, b, interval,
+        Status::PrimalInfeasible);
+  check("unbounded scalar cone", D::Zero(1, 1), -V::Ones(1), V3(-1., 0., 0.),
+        V3(1., 3., 4.), {SecondOrderConeT<>(3)}, Status::DualInfeasible);
 }
 
 // Equal blocks can share a scaling even when their directions differ.
@@ -609,6 +757,8 @@ void powerInterior() {
 int main() {
   closedConeChecks();
   linearSlices();
+  spectralBounds();
+  dependentMatrices();
   repeatedBlocks();
   exponentialEnvelopes();
   exponentialScaling();
@@ -728,9 +878,13 @@ int main() {
         b[k + m] = (i == j ? 1. : std::sqrt(2.)) / order;
         b[k] = -b[k + m];
       }
-    check("PSD boundary", D::Zero(1, 1), V::Ones(1), A, b,
-          {PSDTriangleConeT<>(order), PSDTriangleConeT<>(order)},
-          Status::Solved, 1.);
+    for (bool presolve : {true, false}) {
+      DefaultSettings<> opt;
+      opt.presolve_enable = presolve;
+      check("PSD boundary", D::Zero(1, 1), V::Ones(1), A, b,
+            {PSDTriangleConeT<>(order), PSDTriangleConeT<>(order)},
+            Status::Solved, 1., 1e-6, opt);
+    }
   }
   // xI + (11' - I) has eigenvalues x+5 and x-1 (multiplicity 5).
   // The optimal slack is rank one. Near the boundary the Hessian can
@@ -745,8 +899,12 @@ int main() {
       A(diagonal, 0) = -1;
       b[diagonal] = 0;
     }
-    check("PSD repeated eigenvalues", D::Zero(1, 1), V::Ones(1), A, b,
-          {PSDTriangleConeT<>(6)}, Status::Solved, off / root2, 1e-8);
+    for (bool presolve : {true, false}) {
+      DefaultSettings<> opt;
+      opt.presolve_enable = presolve;
+      check("PSD repeated eigenvalues", D::Zero(1, 1), V::Ones(1), A, b,
+            {PSDTriangleConeT<>(6)}, Status::Solved, off / root2, 1e-8, opt);
+    }
   }
   A.resize(15, 3);
   A << I, I, I, I, I;
