@@ -42,10 +42,11 @@ template <> bool DefaultSolver<double>::solve_envelopes(double alreadyElapsed) {
   std::map<int, int, decltype(less)> groups(less);
   std::vector<int> owners, index, representatives;
   owners.reserve(count);
+  index.reserve(count);
   int row = 0;
   for (const auto &c : cone_specs) {
     if (c.kind == ConeKind::Exponential) {
-      auto entry = groups.emplace(row, int(groups.size()));
+      auto entry = groups.try_emplace(row, int(groups.size()));
       if (entry.second)
         representatives.push_back(row);
       owners.push_back(entry.first->second);
@@ -189,7 +190,7 @@ bool DefaultSolver<double>::solve_linear_slices(double alreadyElapsed) {
 
   // Every retained row produces one scalar bound. A nonzero in
   // any omitted row must be an exact copy of the preceding head.
-  std::vector<int> index(m, -1), width(count, 1);
+  std::vector<int> source(count), width(count, 1);
   V rhs(count);
   std::vector<SupportedConeT<>> cones;
   struct Slice {
@@ -198,7 +199,7 @@ bool DefaultSolver<double>::solve_linear_slices(double alreadyElapsed) {
   std::vector<Slice> slices;
   int row = 0, j = 0;
   auto copy = [&](int i, double shift) {
-    index[i] = j;
+    source[j] = i;
     rhs[j++] = b[i] - shift;
   };
   for (const auto &cone : cone_specs) {
@@ -236,7 +237,12 @@ bool DefaultSolver<double>::solve_linear_slices(double alreadyElapsed) {
       if (!cone.alpha.empty() &&
           std::accumulate(cone.alpha.begin(), cone.alpha.end(), 0.) != 1.)
         return false;
-      block.radius = tail < end ? b.segment(tail, end - tail).stableNorm() : 0.;
+      const auto fixed = b.segment(tail, end - tail);
+      const double squared = fixed.squaredNorm();
+      // Scale the norm explicitly if the sum of squares is out of range.
+      if (tail < end)
+        block.radius =
+            std::isnormal(squared) ? std::sqrt(squared) : fixed.stableNorm();
       if (block.radius && !std::isnormal(block.radius))
         return false;
       copy(row, block.radius);
@@ -247,16 +253,25 @@ bool DefaultSolver<double>::solve_linear_slices(double alreadyElapsed) {
     slices.push_back(block);
     row = end;
   }
-  // Walk the CSC columns directly, checking all repeated head
-  // coefficients. Missing or extra entries disqualify the reduction.
+  // Store only the retained row numbers, in order. A long constant
+  // tail adds no entries to the map. Adjacent nonzeros can use the
+  // next entry directly. Reject missing or extra head coefficients.
   M compact(count, n);
   compact.reserve(A.nonZeros());
   for (int k = 0; k < n; ++k) {
     compact.startVec(k);
-    for (M::InnerIterator a(A, k); a;) {
-      const int i = a.row(), dest = index[i];
-      if (dest < 0)
+    int dest = 0;
+    for (M::InnerIterator a(A, k); a; ++dest) {
+      const int i = a.row();
+      if (dest >= count)
         return false;
+      if (source[dest] != i) {
+        const auto pos =
+            std::lower_bound(source.begin() + dest, source.end(), i);
+        if (pos == source.end() || *pos != i)
+          return false;
+        dest = int(pos - source.begin());
+      }
       const double v = a.value();
       compact.insertBack(dest, k) = v;
       ++a;
@@ -333,11 +348,14 @@ bool DefaultSolver<double>::solve_linear_slices(double alreadyElapsed) {
       // The opposite unit tail supports the norm at the fixed point.
       // At zero radius the zero subgradient is valid.
       s.segment(tail, end - tail) = b.segment(tail, end - tail);
-      if (r)
-        z.segment(tail, end - tail) =
-            (-lambda) * (b.segment(tail, end - tail) / r);
+      auto normal = z.segment(tail, end - tail);
+      const auto fixed = b.segment(tail, end - tail);
+      if (!r || !lambda)
+        normal.setZero();
+      else if (const double ratio = -lambda / r; std::isnormal(ratio))
+        normal = ratio * fixed;
       else
-        z.segment(tail, end - tail).setZero();
+        normal = (-lambda) * (fixed / r);
     }
     row = end;
     ++j;

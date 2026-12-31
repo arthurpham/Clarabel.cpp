@@ -89,6 +89,20 @@ void closedConeChecks() {
   test(pair, edgePair, dual, edgePair, true);
   test(pair, perturbed, dual, edgePair, false);
   test(pair, edgePair, dual, perturbed, false);
+
+  // Only share the check when the entire slack agrees. A change at
+  // the far end of a long tail can break membership or complementarity.
+  const Cones large{SecondOrderConeT<>(129)};
+  V point = V::Zero(129), normal = V::Zero(129);
+  point[0] = point[128] = normal[0] = 1.;
+  normal[128] = -1.;
+  V implied = point;
+  test(large, point, normal, point, true);
+  test(large, point, normal, implied, true);
+  implied[128] += 1e-6;
+  test(large, point, normal, implied, false);
+  implied[128] -= 2e-6;
+  test(large, point, normal, implied, false);
 }
 
 void linearSlices() {

@@ -29,12 +29,21 @@ double lorentzProduct(Eigen::Ref<const V> x, Eigen::Ref<const V> y) {
 // strictly interior while b - Ax is on or outside the boundary.
 bool member(const SupportedConeT<> &spec, Eigen::Ref<const V> v, double tol,
             bool dual) {
-  const double eps = tol * std::max(1., v.norm());
-  if (!std::isfinite(eps))
+  // Reuse the tail norm for the relative tolerance and the cone test.
+  int head = 0;
+  if (spec.kind == ConeKind::SecondOrder)
+    head = 1;
+  else if (spec.kind == ConeKind::Power || spec.kind == ConeKind::GenPower)
+    head = int(spec.alpha.size());
+  const double tailSq = head ? v.tail(v.size() - head).squaredNorm() : 0.;
+  const double norm =
+      head ? std::sqrt(v.head(head).squaredNorm() + tailSq) : v.norm();
+  const double eps = tol * std::max(1., norm);
+  if (!std::isfinite(norm) || !std::isfinite(eps))
     return false;
   switch (spec.kind) {
   case ConeKind::SecondOrder:
-    return v[0] + eps >= v.tail(v.size() - 1).norm();
+    return v[0] + eps >= std::sqrt(tailSq);
   case ConeKind::Exponential: {
     // Map the dual to (-v, -u, e*w) and compare in log space.
     const double x = dual ? -v[1] : v[0];
@@ -42,6 +51,8 @@ bool member(const SupportedConeT<> &spec, Eigen::Ref<const V> v, double tol,
     const double z = dual ? std::exp(1.) * v[2] : v[2];
     if (y <= 0)
       return y >= -eps && z >= -eps && x <= eps;
+    if (Barrier::exponentialLowerBound(v.head<3>(), dual))
+      return true;
     return z + eps > 0 && x <= y * Barrier::logRatio(z + eps, y);
   }
   case ConeKind::Power:
@@ -57,7 +68,7 @@ bool member(const SupportedConeT<> &spec, Eigen::Ref<const V> v, double tol,
       else
         logProduct += a * (dual ? Barrier::logRatio(h, a) : std::log(h));
     }
-    const double radius = v.tail(v.size() - k).norm();
+    const double radius = std::sqrt(tailSq);
     return radius <= eps || logProduct >= std::log(radius - eps);
   }
   case ConeKind::PSDTriangle: {
@@ -105,12 +116,15 @@ bool ConeSystem::verify(const std::vector<SupportedConeT<>> &cones, const V &s,
           returned += std::abs(a[k] * b[k]);
         }
       } else {
-        products += std::abs(c.dot(b));
-        returned += std::abs(a.dot(b));
+        const bool same = &s == &implied || (n >= 64 && a == c);
+        const double inner = std::abs(a.dot(b));
+        products += same ? inner : std::abs(c.dot(b));
+        returned += inner;
         // An explicitly incomplete PSD multiplier is only specified
         // on clique entries. The primal and other dual blocks are full.
         const bool partial = spec.kind == ConeKind::PSDTriangle && !completePSD;
-        if (!member(spec, c, tol, false) || !member(spec, a, tol, false) ||
+        if ((!same && !member(spec, c, tol, false)) ||
+            !member(spec, a, tol, false) ||
             (!partial && !member(spec, b, tol, true)))
           return false;
       }

@@ -1625,11 +1625,18 @@ bool DefaultSolver<double>::accept_reduced(const DefaultInfo<> &info,
   if (conic) {
     // Check the lifted vectors too. Restoring a compressed tail or
     // splitting multipliers can change the cone inner products.
-    const V implied = b - ax;
+    // A zero residual alone does not guarantee exact agreement
+    // after subtracting Ax. Compare directly before reusing the slack.
+    V scratch;
+    const bool same = primal == 0. && s == b - ax;
+    if (!same)
+      scratch = b - ax;
+    const V &implied = same ? s : scratch;
     const double gap =
         std::max(settings.tol_gap_abs, settings.tol_gap_rel * scale);
     const double effect =
-        std::max(std::abs(z.dot(implied)), std::abs(complementarity));
+        same ? std::abs(complementarity)
+             : std::max(std::abs(z.dot(implied)), std::abs(complementarity));
     if (!(std::abs(x.dot(px + q + atz)) + effect <= gap) ||
         !detail::ConeSystem::verify(cone_specs, s, z, implied, tol, gap))
       return false;
