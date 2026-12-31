@@ -51,26 +51,65 @@ struct Random {
   }
 };
 
-enum class Suite { Small, Sparse, LargeSparse, Parallel };
+enum class Suite { Small, Sparse, LargeSparse, Parallel, Bounds };
+
+// A caller may fuse a multiply-add or combine several partial sums.
+// Check both choices explicitly on every architecture.
+bool fusedCertificate(const Matrix &a, const Vector &b, const Vector &z,
+                      double tol) {
+  Vector residual = Vector::Zero(a.cols());
+  for (int j = 0; j < a.cols(); ++j)
+    for (int i = 0; i < a.rows(); ++i)
+      residual[j] = std::fma(a(i, j), z[i], residual[j]);
+  if (!(residual.norm() <= tol))
+    return false;
+  for (int width : {1, 2, 4, 8}) {
+    double partial[8]{};
+    for (int i = 0; i < b.size(); ++i)
+      partial[i % width] = std::fma(b[i], z[i], partial[i % width]);
+    double total = 0.;
+    for (double value : partial)
+      total += value;
+    if (!(std::abs(1. + total) <= tol))
+      return false;
+  }
+  return true;
+}
 
 bool run(unsigned seed, Status &status, Suite suite) {
   const bool sparse = suite == Suite::Sparse || suite == Suite::LargeSparse;
   const bool parallel = suite == Suite::Parallel;
+  const bool bounds = suite == Suite::Bounds;
+  const bool narrow = parallel || bounds;
   Random rng{std::mt19937(seed)};
-  const int kind = parallel ? (seed % 2 ? 1 : 2) : seed % 4;
+  const int kind = narrow ? (seed % 2 ? 1 : 2) : seed % 4;
   const int n = suite == Suite::LargeSparse ? 180 + rng.draw(81)
                 : sparse                    ? 96 + rng.draw(45)
                                             : 3 + rng.draw(14);
-  const int e = sparse ? ((seed / 16) % 2 ? 0 : n / 8) : rng.draw(n);
-  const int m = sparse ? e + n + n / 2 + n / 4 : e + 3 + rng.draw(n);
-  const int spread = (seed / (parallel ? 32 : 4)) % 4 * 3;
-  const int rank = parallel ? n : (kind == 0 ? 0 : 1 + rng.draw(n));
+  const int e = bounds   ? ((seed / 128) % 3 == 0 ? 0 : 1 + rng.draw(n))
+                : sparse ? ((seed / 16) % 2 ? 0 : n / 8)
+                         : rng.draw(n);
+  const int m = bounds   ? 2 * n + 1
+                : sparse ? e + n + n / 2 + n / 4
+                         : e + 3 + rng.draw(n);
+  const int spread = (seed / (narrow ? 32 : 4)) % 4 * 3;
+  const int rank = narrow ? n : (kind == 0 ? 0 : 1 + rng.draw(n));
   Matrix h, a;
   if (sparse) {
     h = Matrix::Zero(rank, n);
     for (int i = 0; i < rank; ++i)
       h(i, (3 * i + 1) % n) = 1.;
     a = rng.banded(m, n, e);
+  } else if (bounds) {
+    h = Matrix::Identity(n, n);
+    a = Matrix::Zero(m, n);
+    a.row(0) = rng.rows(1, n);
+    a(0, 0) = 1.;
+    a(0, 1) = -2.;
+    for (int j = 0; j < n; ++j) {
+      a(1 + j, j) = a(0, j) < 0 ? 1. : -1.;
+      a(1 + n + j, j) = -a(1 + j, j);
+    }
   } else {
     h = parallel ? Matrix::Identity(n, n).eval() : rng.rows(rank, n);
     a = rng.rows(m, n);
@@ -88,10 +127,21 @@ bool run(unsigned seed, Status &status, Suite suite) {
     }
   }
 
-  if (parallel) {
+  const double gap = std::ldexp(1., -8 - 2 * int((seed / 2) % 16));
+  if (bounds) {
+    // The first n bounds force row zero to attain its minimum at x.
+    // Reversing an equality tests the other endpoint as well.
+    z.setZero();
+    slack.setZero();
+    slack.tail(n).setOnes();
+    slack[0] = kind == 2 ? -gap : (e ? 0. : gap);
+    if (e && (seed / 64) % 2) {
+      a.row(0) *= -1.;
+      slack[0] *= -1.;
+    }
+  } else if (parallel) {
     // Alternate infeasible and feasible narrow intervals. All endpoints
     // and witnesses are exact dyadic numbers, even after row scaling.
-    const double gap = std::ldexp(1., -8 - 2 * int((seed / 2) % 16));
     a.row(m - 1) = -a.row(m - 2);
     slack[m - 2] = 0.;
     slack[m - 1] = kind == 2 ? -gap : gap;
@@ -114,11 +164,13 @@ bool run(unsigned seed, Status &status, Suite suite) {
   }
   Vector b = a * x + slack;
   for (int i = 0; i < m; ++i) {
-    // An odd factor can make the two independently rounded ray
-    // multipliers fail to cancel. The last witness multiplier is zero.
-    const double factor =
-        rng.scale(spread) *
-        (parallel && i == m - 1 ? 1 + 2 * ((seed / 128) % 8) : 1);
+    // Apply odd factors to rows with zero witness multipliers. Rounding
+    // the certificate multipliers separately can break cancellation.
+    double factor = rng.scale(spread);
+    if (bounds)
+      factor *= 1 + 2 * ((i + seed / 2) % 4);
+    else if (parallel && i == m - 1)
+      factor *= 1 + 2 * ((seed / 128) % 8);
     a.row(i) *= factor;
     b[i] *= factor;
     z[i] /= factor;
@@ -147,7 +199,8 @@ bool run(unsigned seed, Status &status, Suite suite) {
     if (kind == 2)
       return status == Status::PrimalInfeasible && sol.x.isZero(0.) &&
              sol.s.isZero(0.) && std::abs(1. + b.dot(sol.z)) <= tol &&
-             atz.norm() <= tol;
+             atz.norm() <= tol &&
+             (!narrow || fusedCertificate(a, b, sol.z, tol));
     return status == Status::DualInfeasible && sol.z.isZero(0.) &&
            std::abs(1. + q.dot(sol.x)) <= tol && px.norm() <= tol &&
            (ax + sol.s).norm() <= tol;
@@ -186,13 +239,15 @@ int main(int argc, char **argv) {
       suite = Suite::LargeSparse;
     if (option == "--parallel-rows")
       suite = Suite::Parallel;
+    if (option == "--bound-combinations")
+      suite = Suite::Bounds;
     const std::string_view input(argv[argc - 1]);
     const auto end = input.data() + input.size();
     const auto parsed = std::from_chars(input.data(), end, count);
     if (argc != 3 || suite == Suite::Small || parsed.ec != std::errc{} ||
         parsed.ptr != end || !count) {
       std::cerr << "Usage: mixed_stress [--sparse COUNT | --large-sparse COUNT "
-                   "| --parallel-rows COUNT]\n";
+                   "| --parallel-rows COUNT | --bound-combinations COUNT]\n";
       return 2;
     }
   }
@@ -221,6 +276,7 @@ int main(int argc, char **argv) {
         test(seed, Suite::LargeSparse);
   const char *label = suite == Suite::Small      ? "mixed"
                       : suite == Suite::Parallel ? "parallel-row"
+                      : suite == Suite::Bounds   ? "combined-bound"
                                                  : "sparse";
   std::cout << "Checked " << checked << ' ' << label << " QPs, failures "
             << failed << '\n';

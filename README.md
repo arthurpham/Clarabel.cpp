@@ -270,11 +270,21 @@ disabled for callbacks and verbose solves.
 
 For QPs, an inconsistent interval can be narrower than the feasibility
 tolerance. Presolve looks for contradictory empty or proportional rows
-among equalities and inequalities. It ignores stored zeros. A row signature
-only identifies candidates. The solver checks signs, exact cancellation of
-the original coefficients and normalization of the returned certificate.
+among equalities and inequalities. It also checks each row against the
+tightest simple bounds on its variables. For example, `x >= 0` and
+`y <= 0` imply `x - 2y >= 0`. It ignores stored zeros. Row signatures and
+rounded interval endpoints only identify candidates. The solver checks
+multiplier signs, exact cancellation of the original coefficients and
+normalization of the returned certificate.
 With callbacks or verbose output it defers this check until after the
 iteration trace and respects callback termination.
+
+For a conflict implied by several variable bounds, the check leaves
+roundoff-sized differences to the usual numerical tolerances. It requires
+the gap divided by the row one-norm to exceed the minimum of binary64
+epsilon, `tol_feas` and `tol_infeas_abs`. Setting `tol_infeas_abs = 0`
+removes this margin. If an exactly cancelling, normalized certificate
+cannot be represented, the ordinary solver still runs.
 
 For equality QPs, presolve also checks for linear cost on a variable
 absent from both matrices. During the solve, the solver checks individual
@@ -320,7 +330,7 @@ also checks the variables fixed by the perturbed equations at 1e-8.
 Run `python benchmarks/singular.py build/reference_driver` to repeat it.
 The reference builds also run [70,009 conic stress cases](benchmarks/README.md#conic-stress-tests),
 [23,280 equality stress cases](benchmarks/README.md#equality-stress-tests)
-and [104,104 mixed QPs](benchmarks/README.md#mixed-qp-stress-tests)
+and [106,152 mixed QPs](benchmarks/README.md#mixed-qp-stress-tests)
 with known optima or verifiable infeasibility certificates.
 The full 138-problem comparison is available through a manual workflow run.
 Windows and Linux jobs also publish repeated timing measurements against

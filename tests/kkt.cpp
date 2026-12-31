@@ -21,11 +21,11 @@ void checkRoundedBounds() {
           V b(2), z;
           b[reverse] = 0x1.cp32 + step * 0x1p-20;
           b[!reverse] = sign * scale * (b[reverse] + 0x1p-20);
-          if (!parallelRay(A, b, rows, 1e-8, z) || b.dot(z) != -1. ||
+          if (!boundRay(A, b, rows, 1e-8, z) || b.dot(z) != -1. ||
               !(A.transpose() * z).isZero(0.) || (sign < 0 && z.minCoeff() < 0))
             throw std::runtime_error("rounded comparison hid a bound conflict");
           b[!reverse] = sign * scale * b[reverse];
-          if (parallelRay(A, b, rows, 1e-8, z))
+          if (boundRay(A, b, rows, 1e-8, z))
             throw std::runtime_error("touching bounds classified as empty");
         }
 }
@@ -39,7 +39,7 @@ void checkParallelRays() {
   // Dividing by the respective pivots gives identical doubles, and
   // A' * [3, 1] rounds to zero. The actual rows are independent.
   V b = Eigen::Vector2d(0., -1.), z = V::Ones(2);
-  if (parallelRay(A, b, {true, true}, 1e-8, z) || !z.isOnes(0.))
+  if (boundRay(A, b, {true, true}, 1e-8, z) || !z.isOnes(0.))
     throw std::runtime_error("rounded ratio accepted as an exact dependency");
 
   // A rejected pair must not hide a different contradiction.
@@ -49,7 +49,7 @@ void checkParallelRays() {
   B.insert(3, 1) = -2.;
   const V rhs = Eigen::Vector4d(0., -1., 0., -0x1p-38);
   V other;
-  if (!parallelRay(B, rhs, {true, true, true, true}, 1e-8, other) ||
+  if (!boundRay(B, rhs, {true, true, true, true}, 1e-8, other) ||
       !other.head(2).isZero(0.) || rhs.dot(other) != -1.)
     throw std::runtime_error("rejected pair masked an independent certificate");
 
@@ -57,25 +57,104 @@ void checkParallelRays() {
   // establishes an exact normalized certificate.
   A.coeffRef(0, 1) = 0x1p-1020;
   A.coeffRef(1, 1) = -3. * 0x1p-1020;
-  if (parallelRay(A, b, {true, true}, 1e-8, z))
+  if (boundRay(A, b, {true, true}, 1e-8, z))
     throw std::runtime_error("tiny products in a parallel-row certificate");
   A.coeffRef(0, 1) = .5;
   A.coeffRef(1, 1) = -1.5;
   b << 1. - 0x1p-38, -3.;
-  if (!parallelRay(A, b, {true, true}, 1e-8, z) || z.minCoeff() < 0 ||
+  if (!boundRay(A, b, {true, true}, 1e-8, z) || z.minCoeff() < 0 ||
       !validQpRay(M(2, 2), V::Zero(2), A, b, true, z, V::Zero(2), 1e-8))
     throw std::runtime_error("shared multiplier for a fractional ratio");
   A.setZero();
   b[0] = 0.;
   b[1] = -std::numeric_limits<double>::denorm_min();
   z.setOnes();
-  if (parallelRay(A, b, {true, true}, 1e-8, z) || !z.isOnes(0.))
+  if (boundRay(A, b, {true, true}, 1e-8, z) || !z.isOnes(0.))
     throw std::runtime_error("nonfinite certificate on an empty row");
   for (bool positive : {false, true}) {
     b[1] = positive ? 0x1p-42 : -0x1p-42;
-    if (!parallelRay(A, b, {true, !positive}, 1e-8, z) || b.dot(z) != -1.)
+    if (!boundRay(A, b, {true, !positive}, 1e-8, z) || b.dot(z) != -1.)
       throw std::runtime_error("contradictory empty row");
   }
+  // The multipliers can cancel exactly with two rounded products but
+  // expose a large residual with one fused product. Check both orders.
+  M C(2, 1);
+  C.insert(0, 0) = 14.;
+  C.insert(1, 0) = -10.;
+  b << 10.5 - 0x1p-34, -7.5;
+  if (!boundRay(C, b, {true, true}, 1e-8, z) ||
+      std::fma(14., z[0], -10. * z[1]) != 0. ||
+      std::fma(-10., z[1], 14. * z[0]) != 0. ||
+      std::abs(1. + std::fma(b[0], z[0], b[1] * z[1])) > 1e-8 ||
+      std::abs(1. + std::fma(b[1], z[1], b[0] * z[0])) > 1e-8)
+    throw std::runtime_error("unstable fused dot product on parallel rows");
+}
+
+void checkCombinedBounds() {
+  M A(4, 3);
+  A.insert(0, 0) = 3.;
+  A.insert(0, 1) = -2.;
+  A.insert(1, 0) = -1.;
+  A.insert(2, 1) = 1.;
+  A.insert(3, 2) = -1.;
+  A.insert(0, 2) = 0.;
+  const std::vector<bool> rows(4, true);
+  const V b = Eigen::Vector4d(-0x1p-32, 0., 0., 0.);
+  V z;
+  if (!boundRay(A, b, rows, 1e-8, z) || z.minCoeff() < 0 || b.dot(z) != -1. ||
+      !(A.transpose() * z).isZero(0.))
+    throw std::runtime_error("stored zero obscured a bound certificate");
+  // A tiny coefficient of the opposite sign makes the variable
+  // unbounded in the required direction and restores feasibility.
+  A.coeffRef(0, 2) = -0x1p-64;
+  if (boundRay(A, b, rows, 1e-8, z))
+    throw std::runtime_error("unbounded coordinate used to infer a conflict");
+  // The earlier single-variable constraint now couples two variables.
+  A.coeffRef(0, 2) = 0.;
+  A.coeffRef(1, 2) = -0x1p-64;
+  if (boundRay(A, b, rows, 1e-8, z))
+    throw std::runtime_error("weakly coupled constraint treated as a bound");
+
+  // x >= 2^53 and y >= 1 contradict x + y <= 2^53. The rounded
+  // endpoint equals the RHS, but all certificate products are exact.
+  M B(3, 2);
+  B.insert(0, 0) = 1.;
+  B.insert(0, 1) = 1.;
+  B.insert(1, 0) = -1.;
+  B.insert(2, 1) = -1.;
+  V rhs = Eigen::Vector3d(0x1p53, -0x1p53, -1.);
+  if (!boundRay(B, rhs, {true, true, true}, 0., z) || rhs.dot(z) != -1. ||
+      !(B.transpose() * z).isZero(0.))
+    throw std::runtime_error("rounded sum obscured a bound certificate");
+  rhs[2] = 0.;
+  if (boundRay(B, rhs, {true, true, true}, 1e-8, z))
+    throw std::runtime_error("touching variable bounds rejected");
+
+  // Extra columns of stored zeros cannot establish independence.
+  B.conservativeResize(3, 5);
+  for (int i = 0; i < 3; ++i)
+    B.insert(i, i + 2) = 0.;
+  rhs[2] = -1.;
+  if (!boundRay(B, rhs, {true, true, true}, 1e-8, z))
+    throw std::runtime_error("stored zero used as a pivot");
+  B.coeffRef(2, 4) = 0x1p-70;
+  if (boundRay(B, rhs, {true, true, true}, 1e-8, z))
+    throw std::runtime_error("triangular equations declared inconsistent");
+  B.coeffRef(2, 4) = B.coeffRef(2, 1) = 0.;
+  if (!boundRay(B, rhs, {true, true, true}, 1e-8, z) || z[2] != 1.)
+    throw std::runtime_error("empty row omitted from independence check");
+
+  // With two unit coefficients the cutoff is exactly twice the
+  // requested resolution. Rounding the normalized multiplier for -3y
+  // must not change the result at the cutoff.
+  constexpr double eps = std::numeric_limits<double>::epsilon();
+  B.coeffRef(2, 1) = -3.;
+  rhs << -2. * eps, 0., 0.;
+  if (boundRay(B, rhs, {true, true, true}, 1e-8, z, eps))
+    throw std::runtime_error("rounded factor changed the bound cutoff");
+  rhs[0] = std::nextafter(rhs[0], -1.);
+  if (!boundRay(B, rhs, {true, true, true}, 1e-8, z, eps))
+    throw std::runtime_error("separation above the bound cutoff missed");
 }
 
 // Numerical rank alone cannot distinguish a recession direction from
@@ -737,6 +816,7 @@ void checkPair(int n, unsigned refinements, bool expanded) {
 int main() {
   checkRoundedBounds();
   checkParallelRays();
+  checkCombinedBounds();
   checkRayProjection();
   checkConicProjection();
   checkEquilibrationBounds();
