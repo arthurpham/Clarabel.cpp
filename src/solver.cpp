@@ -924,8 +924,13 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
             x.swap(point);
             s.swap(slack);
             z.swap(dual);
+            // Refining the equations alone cannot fix an excessive
+            // complementarity gap. Project the endpoint first in that case.
+            const bool project =
+                s.dot(z) >
+                std::max(o.tol_gap_abs, o.tol_gap_rel * objectiveScale);
             if (refine_qp(kkt, sc, o, tau, kappa, degree,
-                          o.time_limit - elapsed())) {
+                          o.time_limit - elapsed(), project)) {
               I.status = Status::Solved;
               break;
             }

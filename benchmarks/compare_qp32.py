@@ -58,7 +58,8 @@ def main():
         parser.add_argument(key, type=Path)
     parser.add_argument(
         "--cases", nargs="+", default=maros.SMOKE + maros.SMALL_MIXED +
-        ["QFORPLAN", "GOULDQP3", "QSHIP04S", "QSHARE2B"])
+        ["QFORPLAN", "GOULDQP3", "QSHIP04S", "QSHARE2B",
+         "PRIMAL2", "PRIMAL3", "PRIMAL4"])
     parser.add_argument("--repeats", type=int, default=30)
     parser.add_argument("--output", type=Path, default="qp32.csv")
     args = parser.parse_args()
