@@ -225,10 +225,17 @@ ratios. All native checks still apply, and other exceptions fail the job.
 ## Conic stress tests
 
 Run `python benchmarks/cone_stress.py build/reference_driver` to check
-10,000 cases each for second-order, exponential, power and mixed cones.
-Use `--count` to vary the number per family. Each problem has its own
-seed, so a larger run retains all earlier cases. The CSV records each
-solver's status, iteration count and the first check that failed.
+10,000 cases each for second-order, exponential, power, generalized power,
+PSD and two mixed families. The first mixed family includes second-order,
+exponential and power blocks. The other combines generalized power and
+PSD blocks with one of those three cones. Nine additional regression
+cases check normalization and recovery near singular faces.
+
+Use `--count` to vary the number of seeds per family. A larger run retains
+all earlier cases. The regression seeds run once even when they fall
+within the requested range. The CSV records each solver's status,
+iteration count and first failed check. The same generalized power
+assertion described above is recorded as `ReferencePanic` here too.
 
 The generator uses small binary fractions to construct exact witnesses.
 One third of the cases have complementary primal and dual points with a

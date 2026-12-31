@@ -25,6 +25,65 @@ double lorentzProduct(Eigen::Ref<const V> x, Eigen::Ref<const V> y) {
   return dot.value();
 }
 } // namespace
+// For a primal certificate only the nonnegative rows need sign constraints
+// in the projection. Reject a correction that leaves any other dual cone.
+bool ConeSystem::nonlinearDualInterior(
+    const std::vector<SupportedConeT<>> &cones, const V &z) {
+  // Keep the projection strictly inside the nonlinear dual blocks.
+  // A rounded norm or weighted product can put an exterior ray a few
+  // ulps inside, even with exact homogeneous equations.
+  constexpr double guard = 1e-12;
+  Barrier barrier;
+  int row = 0;
+  for (const auto &cone : cones) {
+    const int n = static_cast<int>(cone.dim);
+    if (!n)
+      continue;
+    const auto v = z.segment(row, n);
+    row += n;
+    switch (cone.kind) {
+    case Kind::Zero:
+    case Kind::Nonnegative:
+      break;
+    case Kind::SecondOrder:
+      if (!(v[0] > (1 + guard) * v.tail(n - 1).stableNorm()))
+        return false;
+      break;
+    case Kind::Exponential:
+    case Kind::Power: {
+      Eigen::Vector3d point = v;
+      if (cone.kind == Kind::Exponential)
+        point[1] -= guard * std::max(std::abs(v[0]), std::abs(v[1]));
+      else
+        point[2] *= 1 + guard;
+      if (!barrier.interior(cone, point, true))
+        return false;
+      break;
+    }
+    case Kind::GenPower: {
+      V point = v;
+      point.tail(n - int(cone.alpha.size())) *= 1 + guard;
+      if (!barrier.power_interior(cone, point, true))
+        return false;
+      break;
+    }
+    case Kind::PSDTriangle: {
+      // A positive definite factor after a relative diagonal shift
+      // certifies a margin even if the ray has a very large norm.
+      const double largest = v.lpNorm<Eigen::Infinity>();
+      if (!(largest > 0) || !v.allFinite())
+        return false;
+      auto matrix = psd::unpack<psd::D>(v / largest, int(cone.order));
+      matrix.diagonal().array() -= guard;
+      if (Eigen::LLT<psd::D>(matrix).info() != Eigen::Success)
+        return false;
+      break;
+    }
+    }
+  }
+  return true;
+}
+
 bool ConeSystem::Block::symmetric() const {
   return cone.kind == Kind::SecondOrder || cone.kind == Kind::PSDTriangle;
 }

@@ -73,6 +73,13 @@ void checkConicProjection() {
   check(ExponentialConeT<>(), {-1., -1., 1.}, false);
   check(PowerConeT<>(.5), {.5, .5, .5}, true);
   check(PowerConeT<>(.5), {.5, .5, 1.}, false);
+  check(GenPowerConeT<>({.5, .5}, 1), {.5, .5, .5}, true);
+  check(GenPowerConeT<>({.5, .5}, 1), {.5, .5, 1.}, false);
+  check(PSDTriangleConeT<>(2), {1., 1., 1.}, true);
+  // Off-diagonal entries are packed with a sqrt(2) factor. Reject both
+  // an exactly singular matrix and one with a negative determinant.
+  check(PSDTriangleConeT<>(2), {1., 1., .5}, false);
+  check(PSDTriangleConeT<>(2), {1., 1., .25}, false);
 }
 
 // Exercise both Ruiz limits, a stored zero and a structurally empty row.
