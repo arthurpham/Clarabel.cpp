@@ -94,7 +94,7 @@ def reference(timeout, p, q, a, b, e, *, regularization=None):
 
 
 SMOKE = ("AUG3DQP CVXQP1_S DTOC3 DUAL1 GENHS28 HS35 HS118 PRIMAL1 QAFIRO "
-         "QPCBLEND QRECIPE QSC205").split()
+         "QISRAEL QPCBLEND QRECIPE QSC205 QSCTAP3").split()
 
 
 def summarize(path):

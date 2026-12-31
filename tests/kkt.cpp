@@ -264,6 +264,67 @@ void checkDiagonalColumns() {
     throw std::runtime_error("diagonal-only refinement failed");
 }
 
+// Lower and upper bounds are interleaved with coupled rows. Include
+// a free diagonal, a singleton equality, and an isolated dual row.
+void checkBoundOrdering() {
+  constexpr int n = 96, m = 3 * n + 2;
+  M P(n, n), A(m, n);
+  P.setIdentity();
+  P.coeffRef(2, 2) = 0.;
+  std::vector<bool> flags(m, true);
+  flags[0] = false;
+  A.insert(0, 0) = 1.;
+  for (int j = 0; j < n; ++j) {
+    A.insert(3 * j + 1, j) = -1.;
+    A.insert(3 * j + 2, j) = .5;
+    A.insert(3 * j + 2, (j + 1) % n) = -.25;
+    A.insert(3 * j + 3, j) = 2.;
+  }
+  P.makeCompressed();
+  A.makeCompressed();
+  DefaultSettings<> settings;
+  settings.static_regularization_enable = false;
+  settings.dynamic_regularization_enable = false;
+  settings.iterative_refinement_enable = false;
+  DefaultInfo<> info, reference;
+  KKT original(P, A, settings, reference);
+  KKT grouped(P, A, settings, info, {}, false, flags);
+  if (original.boundColumns() || grouped.boundColumns() <= (m + n) / 3 ||
+      grouped.boundColumns() > 2 * n ||
+      info.linsolver.nnzL != reference.linsolver.nnzL ||
+      info.linsolver.nnzA != reference.linsolver.nnzA)
+    throw std::runtime_error("unexpected bound ordering or fill");
+
+  // Both solve widths must work without iterative refinement after
+  // repeated changes to the diagonal.
+  const V x = V::LinSpaced(n, -1., 2.), z = V::LinSpaced(m, 3., -2.);
+  V expected(n + m), rhs(n + m), u, v;
+  expected << x, z;
+  for (double scale : {.25, 1., 16.}) {
+    V h = V::LinSpaced(m, scale, 2. * scale);
+    // Give the equality a nonzero diagonal when both pivot safeguards
+    // are off. With refinement, exercise the actual zero diagonal.
+    if (scale == 16.) {
+      settings.static_regularization_enable = true;
+      settings.dynamic_regularization_enable = true;
+      settings.iterative_refinement_enable = true;
+      h[0] = 0.;
+    }
+    rhs << P * x + A.transpose() * z, A * x - h.cwiseProduct(z);
+    grouped.factor(h);
+    grouped.solvePair(rhs, u, -rhs, v);
+    if (!grouped.solve(rhs).isApprox(expected, 1e-12) ||
+        !u.isApprox(expected, 1e-12) || !v.isApprox(-expected, 1e-12))
+      throw std::runtime_error("inaccurate grouped bound solve");
+  }
+
+  std::fill(flags.begin(), flags.end(), false);
+  DefaultInfo<> skipped;
+  KKT fixed(P, A, settings, skipped, {}, false, flags);
+  if (fixed.boundColumns())
+    throw std::runtime_error("singleton equality moved as a bound");
+}
+
 // Four consecutive active rows, one fixed zero-curvature variable,
 // a row with only a leaf and two isolated primals.
 void checkEqualityOrdering() {
@@ -577,6 +638,7 @@ int main() {
   checkDenseTriples();
   checkDiagonalColumns();
   checkEqualityOrdering();
+  checkBoundOrdering();
   for (int width : {2, 11, 12})
     checkPermutedRows(width);
   // Check each lane, misaligned starts, scalar tails and empty input.

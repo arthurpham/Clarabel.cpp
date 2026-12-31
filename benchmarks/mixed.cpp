@@ -51,10 +51,15 @@ struct Random {
   }
 };
 
-bool run(unsigned seed, Status &status, bool sparse) {
+enum class Suite { Small, Sparse, LargeSparse };
+
+bool run(unsigned seed, Status &status, Suite suite) {
+  const bool sparse = suite != Suite::Small;
   Random rng{std::mt19937(seed)};
   const int kind = seed % 4;
-  const int n = sparse ? 96 + rng.draw(45) : 3 + rng.draw(14);
+  const int n = suite == Suite::LargeSparse ? 180 + rng.draw(81)
+                : sparse                   ? 96 + rng.draw(45)
+                                           : 3 + rng.draw(14);
   const int e = sparse ? ((seed / 16) % 2 ? 0 : n / 8) : rng.draw(n);
   const int m = sparse ? e + n + n / 2 + n / 4 : e + 3 + rng.draw(n);
   const int spread = (seed / 4) % 4 * 3;
@@ -158,37 +163,48 @@ bool run(unsigned seed, Status &status, bool sparse) {
 } // namespace
 
 int main(int argc, char **argv) {
-  const bool sparse = argc > 1;
+  Suite suite = Suite::Small;
   unsigned count = 100000;
-  if (sparse) {
+  if (argc > 1) {
+    const std::string_view option(argv[1]);
+    if (option == "--sparse")
+      suite = Suite::Sparse;
+    if (option == "--large-sparse")
+      suite = Suite::LargeSparse;
     const std::string_view input(argv[argc - 1]);
     const auto end = input.data() + input.size();
     const auto parsed = std::from_chars(input.data(), end, count);
-    if (argc != 3 || std::string_view(argv[1]) != "--sparse" ||
+    if (argc != 3 || suite == Suite::Small ||
         parsed.ec != std::errc{} || parsed.ptr != end || !count) {
-      std::cerr << "Usage: mixed_stress [--sparse COUNT]\n";
+      std::cerr << "Usage: mixed_stress [--sparse COUNT | --large-sparse COUNT]\n";
       return 2;
     }
   }
   unsigned checked = 0, failed = 0;
-  auto test = [&](unsigned seed) {
+  auto test = [&](unsigned seed, Suite family) {
     ++checked;
     Status status;
-    if (!run(seed, status, sparse)) {
+    if (!run(seed, status, family)) {
       ++failed;
       if (failed <= 20)
-        std::cerr << "seed " << seed << " status " << int(status) << '\n';
+        std::cerr << (family == Suite::LargeSparse ? "large " : "")
+                  << "seed " << seed << " status " << int(status) << '\n';
     }
   };
   for (unsigned seed = 0; seed < count; ++seed)
-    test(seed);
-  // A dual ray still improving at the stall threshold and a primal
-  // ray near a boundary on the final retry. Include each exactly once.
-  if (sparse)
-    for (unsigned seed : {27811u, 52578u})
+    test(seed, suite);
+  // Cover slow rays and cancellation after changing the elimination
+  // order. The short CI run also exercises the larger systems.
+  if (suite == Suite::Sparse)
+    for (unsigned seed : {27811u, 52578u, 62759u, 74543u, 198919u})
       if (seed >= count)
-        test(seed);
-  std::cout << "Checked " << checked << (sparse ? " sparse" : " mixed")
+        test(seed, suite);
+  if (suite != Suite::Small)
+    for (unsigned seed : {1703u, 3019u, 10114u})
+      if (suite != Suite::LargeSparse || seed >= count)
+        test(seed, Suite::LargeSparse);
+  std::cout << "Checked " << checked
+            << (suite == Suite::Small ? " mixed" : " sparse")
             << " QPs, failures " << failed << '\n';
   return failed ? 1 : 0;
 }

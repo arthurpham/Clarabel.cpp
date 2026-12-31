@@ -3,7 +3,7 @@
 The public [Maros–Mészáros collection](https://github.com/qpsolvers/maros_meszaros_qpbenchmark/tree/afa738d9a66aca7f5ae223034c72f2e9c6866aff/data)
 contains 138 convex QPs. On each PR and push to main, GitHub Actions
 checks 40 difficult QPs on all reference builds. Linux and Windows also
-run a 12-case smoke test on both 32-bit and 64-bit builds.
+run a 14-case smoke test on both 32-bit and 64-bit builds.
 Running **Compare with official Clarabel** manually
 from the Actions tab also benchmarks all 138 on 64-bit Linux. Download the
 corresponding `maros-meszaros-<os>-<bits>` artifact for per-problem results.
@@ -77,7 +77,7 @@ python benchmarks/maros.py build/benchmark_driver ../maros-data/data
 ```
 
 With a Visual Studio build, use `build/Release/benchmark_driver.exe`.
-The 12-case smoke test fails on any mismatch. The full run reports all
+The 14-case smoke test fails on any mismatch. The full run reports all
 outcomes in `maros.csv`, including timeouts and numerical failures. It exits
 successfully on completion even if some cases disagree. A process crash or
 invalid input fails either run.
@@ -104,7 +104,7 @@ invalid input fails either run.
 ## Repeated timing comparison
 
 Use a Release build on a quiet machine. The following commands time the
-12 smoke problems and a larger sample separately.
+14 smoke problems and a larger sample separately.
 
 ```sh
 python benchmarks/timing.py build/benchmark_driver ../maros-data/data --output timing.csv
@@ -320,7 +320,7 @@ with `CLARABEL_REFERENCE_TESTS=ON` and build `benchmark_driver` and
 python benchmarks/compare_builds.py ../baseline/build build ../maros-data/data
 ```
 
-The comparison uses 15 public QPs and all 78 timed cone problems.
+The comparison uses 17 public QPs and all 78 timed cone problems.
 Persistent processes construct fresh solvers each time. Two warmup pairs
 are discarded. The next 12 pairs alternate execution order. Every candidate must
 return Solved. The base must also return Solved to enter the timing
@@ -340,7 +340,7 @@ hardware can make differences of a few percent noisy. The separate
 
 For Win32 MSVC, the paired job also runs both C++ versions and the
 official 32-bit Rust adapter on the same host. The three drivers solve
-the 12 public QPs in all six execution orders. After one warmup cycle,
+the 14 public QPs in all six execution orders. After one warmup cycle,
 the script records five cycles (30 observations per solver per QP) in
 `qp32.csv`. Every solve must return Solved with both residuals at most
 1e-8 and satisfy the same scaled objective check against Rust. The log
@@ -374,7 +374,7 @@ with parsing, process startup and serialization outside the timers.
 Both drivers run single-threaded QDLDL. Each case has one warmup and
 seven measured pairs, alternating which solver runs first.
 
-The CSV files named `native32*.csv` cover 12 public QPs, fourteen SOCs,
+The CSV files named `native32*.csv` cover 14 public QPs, fourteen SOCs,
 21 exponential problems and 15 power cone problems. The comparison
 requires both solvers to return Solved, residuals at most 1e-8 and a
 scaled objective difference at most 1e-6. The full Python comparison
@@ -428,7 +428,7 @@ satisfy its original equations.
 
 ## Mixed QP stress tests
 
-With `CLARABEL_REFERENCE_TESTS=ON`, run the same 102,050 problems as
+With `CLARABEL_REFERENCE_TESTS=ON`, run the same 102,056 problems as
 the reference CI jobs on any supported platform.
 
 ```sh
@@ -452,10 +452,15 @@ The seed modulo four selects one of four equally sized groups.
 The sparse suite repeats these four constructions on larger problems
 with 96 to 140 variables, lower bounds, short bands of coupled rows
 and optionally equalities. These problems exceed the size limit for
-dense certificate projection. CI runs seeds 0 through 2,047 and two
-additional regression cases. Run `build/mixed_stress --sparse 100000`
-for a longer sweep. The count selects the first seeds starting at zero.
-The test also includes seeds 27,811 and 52,578 if outside that range.
+dense certificate projection. A larger suite uses the same construction
+with 180 to 260 variables. CI runs sparse seeds 0 through 2,047 plus
+five additional sparse cases and three larger cases.
+
+For longer sweeps, run `build/mixed_stress --sparse 200000` or
+`build/mixed_stress --large-sparse 16384`. The count selects consecutive
+seeds starting at zero. The sparse suite also includes seeds 27,811,
+52,578, 62,759, 74,543 and 198,919 if outside the selected range. Both
+suites include large seeds 1,703, 3,019 and 10,114 exactly once.
 
 Each case requires the full expected status. For optima the test checks
 the returned slack and multiplier signs, residuals and individual scaled
