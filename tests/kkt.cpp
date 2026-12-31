@@ -76,6 +76,18 @@ void checkParallelRays() {
     if (!boundRay(A, b, {true, !positive}, 1e-8, z) || b.dot(z) != -1.)
       throw std::runtime_error("contradictory empty row");
   }
+  // The multipliers can cancel exactly with two rounded products but
+  // expose a large residual with one fused product. Check both orders.
+  M C(2, 1);
+  C.insert(0, 0) = 14.;
+  C.insert(1, 0) = -10.;
+  b << 10.5 - 0x1p-34, -7.5;
+  if (!boundRay(C, b, {true, true}, 1e-8, z) ||
+      std::fma(14., z[0], -10. * z[1]) != 0. ||
+      std::fma(-10., z[1], 14. * z[0]) != 0. ||
+      std::abs(1. + std::fma(b[0], z[0], b[1] * z[1])) > 1e-8 ||
+      std::abs(1. + std::fma(b[1], z[1], b[0] * z[0])) > 1e-8)
+    throw std::runtime_error("unstable fused dot product on parallel rows");
 }
 
 void checkCombinedBounds() {

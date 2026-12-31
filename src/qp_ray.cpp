@@ -71,18 +71,28 @@ template <class Accept> bool commonScale(double factor, Accept accept) {
     return false;
   int exponent;
   const double scale = std::frexp(factor, &exponent);
-  double previous = 0.;
+  double previous = 0., fallback = 0.;
   for (int p = std::numeric_limits<double>::digits; p > 0; --p) {
     const double t = std::ldexp(std::round(std::ldexp(scale, p)), exponent - p);
-    if (t != previous && accept(t))
-      return true;
+    bool stable = true;
+    if (t != previous && accept(t, stable)) {
+      if (stable)
+        return true;
+      if (!fallback)
+        fallback = t;
+    }
     previous = t;
   }
-  return false;
+  // An exact certificate can require every bit of a multiplier. Keep
+  // the most precise verified scale if no alternative is less sensitive
+  // to the caller's choice of fused products or summation order.
+  bool stable = false;
+  return fallback && accept(fallback, stable);
 }
 
+template <class Cancel>
 bool multipliers(double a, double c, double b, double d, double tol, double &x,
-                 double &y) {
+                 double &y, Cancel cancel) {
   // Subtracting rounded quotients can erase a narrow gap. Scale the
   // pivots by a common power of two and form the determinant directly.
   int exponent;
@@ -95,30 +105,41 @@ bool multipliers(double a, double c, double b, double d, double tol, double &x,
   const double det = gap.value();
   if (!std::isfinite(det) || det == 0)
     return false;
-  auto accept = [&] {
+  auto accept = [&](bool &stable) {
     CompensatedDot pivot;
     pivot.add(a, x);
     pivot.add(c, y);
-    return pivot.sum == 0 && pivot.error == 0 && normalized(b, x, d, y, tol);
+    if (pivot.sum != 0 || pivot.error != 0 || !normalized(b, x, d, y, tol))
+      return false;
+    stable = std::abs(1 + std::fma(b, x, d * y)) <= tol &&
+             std::abs(1 + std::fma(d, y, b * x)) <= tol;
+    return cancel(stable);
   };
   x = c / det;
   y = -a / det;
-  if (accept())
+  bool stable = true;
+  const bool valid = accept(stable);
+  if (valid && stable)
     return true;
 
   // Rounding x and y independently can spoil exact cancellation. Round
   // a common multiplier instead, keeping as many bits as possible.
-  return commonScale(1 / det, [&](double t) {
-    x = c * t;
-    y = -a * t;
-    return accept();
-  });
+  if (commonScale(1 / det, [&](double t, bool &exact) {
+        x = c * t;
+        y = -a * t;
+        return accept(exact);
+      }))
+    return true;
+  x = c / det;
+  y = -a / det;
+  return valid;
 }
 
 // Only two products can contribute per column. Check both rounded
 // products and their rounding errors for exact cancellation. Reject
 // tiny products whose residual may underflow in the FMA.
-template <class Weight> bool cancelRows(const M &A, Weight weight) {
+template <class Weight>
+bool cancelRows(const M &A, Weight weight, bool *stable = nullptr) {
   constexpr double floor = 4 * std::numeric_limits<double>::min() /
                            std::numeric_limits<double>::epsilon();
   for (int j = 0; j < A.cols(); ++j) {
@@ -129,6 +150,10 @@ template <class Weight> bool cancelRows(const M &A, Weight weight) {
         if (!(std::abs(a.value() * value) > floor))
           return false;
         dot.add(a.value(), value);
+        // Fusing only the second product exposes the first product's
+        // rounding error even if the two products cancel exactly.
+        if (stable && dot.error != 0)
+          *stable = false;
       }
     }
     if (dot.sum != 0 || dot.error != 0)
@@ -253,7 +278,7 @@ bool boxRay(const M &A, const V &b, const std::vector<bool> &inequality,
     if (!(-gap.value() > double(common) * margin.value()))
       return false;
     V ray = V::Zero(m);
-    auto normalized = [&](double scale) {
+    auto normalized = [&](double scale, bool &stable) {
       CompensatedDot norm;
       double sum = 0.;
       bool exact = true;
@@ -272,9 +297,36 @@ bool boxRay(const M &A, const V &b, const std::vector<bool> &inequality,
       // of magnitudes. Account for rounding that correction as well.
       const double uncertainty =
           exact ? 0. : 8. * active.size() * eps * eps * sum;
-      return norm.value() < -uncertainty &&
-             std::abs((1 + norm.sum) + norm.error) + uncertainty <= tol &&
-             std::abs(1 + b.dot(ray)) <= tol;
+      if (!(norm.value() < -uncertainty &&
+            std::abs((1 + norm.sum) + norm.error) + uncertainty <= tol &&
+            std::abs(1 + b.dot(ray)) <= tol))
+        return false;
+      // Prefer exact bound products on the binary grid of the largest
+      // partial sum. This leaves only the conflicting row subject to
+      // rounding when a caller groups the products differently.
+      if (!std::isfinite(sum)) {
+        stable = false;
+        return true;
+      }
+      int exponent;
+      std::frexp(sum, &exponent);
+      const double step =
+          std::ldexp(1., exponent - std::numeric_limits<double>::digits);
+      for (const auto &w : active) {
+        const int i = w.index;
+        if (i == row)
+          continue;
+        const double a = rows[i].pivot;
+        const double p = b[i] * ray[i];
+        if (std::fma(a, ray[i], -(a * ray[i])) != 0. ||
+            (eps * sum * active.size() > tol / 4 &&
+             (std::fma(b[i], ray[i], -p) != 0. ||
+              std::round(p / step) * step != p))) {
+          stable = false;
+          break;
+        }
+      }
+      return true;
     };
     if (!commonScale(-1 / gap.value(), normalized) ||
         !cancelRows(A, [&](int i) { return ray[i]; }))
@@ -415,11 +467,13 @@ bool boundRay(const M &A, const V &b, const std::vector<bool> &inequality,
       continue;
 
     double x, y;
-    if (!multipliers(rows[lo].pivot, rows[hi].pivot, b[lo], b[hi], tol, x, y) ||
-        (inequality[lo] && x < 0) || (inequality[hi] && y < 0) ||
-        !cancelRows(A, [&](int r) { return r == lo   ? x
-                                           : r == hi ? y
-                                                     : 0.; }))
+    auto cancel = [&](bool &stable) {
+      auto value = [&](int r) { return r == lo ? x : r == hi ? y : 0.; };
+      return cancelRows(A, value, &stable);
+    };
+    if (!multipliers(rows[lo].pivot, rows[hi].pivot, b[lo], b[hi], tol, x, y,
+                     cancel) ||
+        (inequality[lo] && x < 0) || (inequality[hi] && y < 0))
       continue;
     z.setZero(m);
     z[lo] = x;

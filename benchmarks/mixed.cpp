@@ -53,6 +53,29 @@ struct Random {
 
 enum class Suite { Small, Sparse, LargeSparse, Parallel, Bounds };
 
+// A caller may fuse a multiply-add or combine several partial sums.
+// Check both choices explicitly on every architecture.
+bool fusedCertificate(const Matrix &a, const Vector &b, const Vector &z,
+                      double tol) {
+  Vector residual = Vector::Zero(a.cols());
+  for (int j = 0; j < a.cols(); ++j)
+    for (int i = 0; i < a.rows(); ++i)
+      residual[j] = std::fma(a(i, j), z[i], residual[j]);
+  if (!(residual.norm() <= tol))
+    return false;
+  for (int width : {1, 2, 4, 8}) {
+    double partial[8]{};
+    for (int i = 0; i < b.size(); ++i)
+      partial[i % width] = std::fma(b[i], z[i], partial[i % width]);
+    double total = 0.;
+    for (double value : partial)
+      total += value;
+    if (!(std::abs(1. + total) <= tol))
+      return false;
+  }
+  return true;
+}
+
 bool run(unsigned seed, Status &status, Suite suite) {
   const bool sparse = suite == Suite::Sparse || suite == Suite::LargeSparse;
   const bool parallel = suite == Suite::Parallel;
@@ -176,7 +199,8 @@ bool run(unsigned seed, Status &status, Suite suite) {
     if (kind == 2)
       return status == Status::PrimalInfeasible && sol.x.isZero(0.) &&
              sol.s.isZero(0.) && std::abs(1. + b.dot(sol.z)) <= tol &&
-             atz.norm() <= tol;
+             atz.norm() <= tol &&
+             (!narrow || fusedCertificate(a, b, sol.z, tol));
     return status == Status::DualInfeasible && sol.z.isZero(0.) &&
            std::abs(1. + q.dot(sol.x)) <= tol && px.norm() <= tol &&
            (ax + sol.s).norm() <= tol;
