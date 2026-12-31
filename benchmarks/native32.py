@@ -34,10 +34,14 @@ def cone(spec):
     raise ValueError(f"Unexpected benchmark cone {spec}")
 
 
-def prepare(child, p, q, a, b, cones):
+def send_problem(child, p, q, a, b, cones):
     # Both drivers parse the same doubles before starting their timers.
     data = [csc(p), q.tolist(), csc(a), b.tolist(), cones]
     print(json.dumps(data, allow_nan=False), file=child.stdin, flush=True)
+
+
+def prepare(child, p, q, a, b, cones):
+    send_problem(child, p, q, a, b, cones)
 
     def solve():
         print("!", file=child.stdin, flush=True)

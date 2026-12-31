@@ -299,7 +299,9 @@ single-threaded Rust QDLDL. Both 32-bit and 64-bit C++ programs run as
 separate processes alongside the official 64-bit Python wheel.
 The 32-bit jobs also [compare 60 problems with a 32-bit build of the
 official Rust crate](benchmarks/README.md#comparing-two-32-bit-solvers).
-Only this additional benchmark requires a Rust toolchain.
+The [Native QP audit](benchmarks/README.md#native-qp-audit) checks all 138
+problems against matching 32-bit and 64-bit Rust executables on Linux and
+Windows. These native comparisons require a Rust toolchain.
 
 The [native performance comparison](benchmarks/README.md#comparing-two-native-builds)
 also measures changes against the base of each solver PR on the same

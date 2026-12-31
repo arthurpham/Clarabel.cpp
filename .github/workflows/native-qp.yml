@@ -1,0 +1,83 @@
+name: Native QP audit
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/native-qp.yml'
+      - 'benchmarks/native_qp.py'
+      - 'benchmarks/rust32/**'
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+        bits: [32, 64]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      OMP_NUM_THREADS: 1
+      MKL_NUM_THREADS: 1
+      PYTHONUTF8: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: qpsolvers/maros_meszaros_qpbenchmark
+          ref: afa738d9a66aca7f5ae223034c72f2e9c6866aff
+          path: maros-data
+          sparse-checkout: data
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install 32-bit Linux toolchain
+        if: runner.os == 'Linux' && matrix.bits == 32
+        run: sudo apt-get update && sudo apt-get install -y g++-multilib
+      - name: Build C++ and the official Rust solver for the same target
+        run: |
+          python -m pip install cmeel-eigen==3.4.1 clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
+          prefix=$(python -c 'import sysconfig, pathlib; print((pathlib.Path(sysconfig.get_path("purelib")) / "cmeel.prefix").as_posix())')
+          case "$RUNNER_OS-${{ matrix.bits }}" in
+            Windows-32) cpp=(-A Win32); rust=i686-pc-windows-msvc ;;
+            Windows-64) cpp=(-A x64); rust=x86_64-pc-windows-msvc ;;
+            Linux-32) cpp=(-DCMAKE_CXX_FLAGS="-m32 -msse2 -mfpmath=sse"); rust=i686-unknown-linux-gnu ;;
+            Linux-64) cpp=(); rust=x86_64-unknown-linux-gnu ;;
+          esac
+          cmake -S . -B build "${cpp[@]}" -DCMAKE_PREFIX_PATH="$prefix" -DCMAKE_BUILD_TYPE=Release \
+            -DCLARABEL_EXPECTED_BITS=${{ matrix.bits }} -DCLARABEL_REFERENCE_TESTS=ON
+          cmake --build build --parallel 2 --config Release --target benchmark_driver
+          rustup target add "$rust"
+          cargo build --manifest-path benchmarks/rust32/Cargo.toml --target-dir build-rust \
+            --release --target "$rust"
+          echo "RUST_TARGET=$rust" >> "$GITHUB_ENV"
+      - name: Check the original equations and compare 138 QPs
+        run: |
+          dir=build
+          ext=
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            dir=build/Release
+            ext=.exe
+            powershell.exe -NoProfile -Command '(Get-CimInstance Win32_Processor).Name'
+          else
+            lscpu
+          fi
+          python benchmarks/native_qp.py "$dir/benchmark_driver$ext" \
+            "build-rust/$RUST_TARGET/release/clarabel-reference32$ext" maros-data/data \
+            --bits ${{ matrix.bits }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-qp-${{ matrix.os }}-${{ matrix.bits }}
+          path: native-qp.csv

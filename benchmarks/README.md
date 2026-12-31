@@ -8,6 +8,57 @@ Running **Compare with official Clarabel** manually
 from the Actions tab also benchmarks all 138 on 64-bit Linux. Download the
 corresponding `maros-meszaros-<os>-<bits>` artifact for per-problem results.
 
+## Native QP audit
+
+Run **Native QP audit** from the Actions tab to compare all 138 problems
+on 32-bit and 64-bit Linux (GCC) and Windows (MSVC). The workflow also
+runs on pull requests that change the audit or the Rust adapter. Download
+`native-qp-<os>-<bits>` for solver statuses, sample counts, median times, objectives
+and accuracy measurements. Each job prints the processor model. Hosted
+runner models can differ between jobs.
+
+Each job builds the official Rust 0.11.1 crate and the C++ driver for
+the same architecture. Both executables report their pointer width
+before solving. They use single-threaded QDLDL with their respective
+numerical defaults. The Python process sends the same data and checks
+the returned primal and dual vectors. It runs outside both timers.
+
+For every Solved result, the audit checks the original constraints and
+stationarity equations one at a time with the scaling in `kkt_errors`.
+It also checks multiplier signs, complementarity, the primal–dual gap,
+and the reported objective against the value recomputed from the upper
+triangle of P. The tolerance for scaled errors and reported residuals
+is 1e-8. Each C++ result must pass all checks. The `rust_checked` column
+records how the reference fares under the same independent checks.
+
+A timing ratio requires a verified C++ result, a Solved Rust result with
+both reported residuals at most 1e-8, and objectives within 1e-6 times
+the larger of one and the absolute Rust objective. The summary also gives
+a median for the subset passing all independent checks in both solvers
+(`verified_match`).
+The CSV retains the individual times for excluded problems.
+
+Each measurement times a new solver from construction through solution.
+The slower time of the first pair determines the number of additional
+pairs. For times below 1, 10, 55 and 250 ms, the audit discards the first
+pair and measures 40, 16, 6 and 2 pairs respectively. It alternates which
+solver runs first and reports each median. For longer problems, the first
+pair is the only measurement. The `samples` column distinguishes these
+single observations.
+
+To run locally with a 64-bit Linux build, use the reference dependencies
+and the pinned problem data below. The existing Rust adapter keeps its
+original binary name for both targets.
+
+```sh
+cargo build --manifest-path benchmarks/rust32/Cargo.toml --target-dir build-rust --release
+python benchmarks/native_qp.py build/benchmark_driver build-rust/release/clarabel-reference32 \
+  ../maros-data/data --bits 64
+```
+
+Append `--cases QISRAEL QPILOTNO --repeats 24` to use a fixed number of
+measured pairs on a subset.
+
 ## Reproduce locally
 
 Use the reference test dependencies from the project README. From the
