@@ -218,33 +218,40 @@ struct QpRefinement {
 };
 } // namespace
 template <>
+bool DefaultSolver<double>::accept_correction(V &point, V &slack, V &normal,
+                                              const detail::Scaling &sc,
+                                              double tau, double kappa,
+                                              int degree) {
+  const V hessian = P * point, product = A * point;
+  auto result = stats;
+  const double length = point.norm();
+  result.res_primal_inf =
+      (A.transpose() * normal).norm() * tau / std::max(1., normal.norm() * tau);
+  result.res_dual_inf =
+      std::max(hessian.norm() * tau * sc.cost / std::max(1., length * tau),
+               (product + slack).norm() * tau /
+                   std::max(1., (length + slack.norm()) * tau));
+  result.mu = (tau * sc.cost * slack.dot(normal) + kappa) * tau / degree;
+  if (!std::isfinite(result.res_primal_inf + result.res_dual_inf + result.mu))
+    return false;
+  x.swap(point);
+  s.swap(slack);
+  z.swap(normal);
+  if (accept_reduced(result, hessian, product, Reduction::Refinement))
+    return true;
+  x.swap(point);
+  s.swap(slack);
+  z.swap(normal);
+  return false;
+}
+template <>
 bool DefaultSolver<double>::refine_qp(detail::KKT &kkt,
                                       const detail::Scaling &sc,
                                       const DefaultSettings<> &o, double tau,
                                       double kappa, int degree,
                                       double remaining, bool project) {
   auto accept = [&](V &point, V &slack, V &normal) {
-    const V hessian = P * point, product = A * point;
-    auto result = stats;
-    const double length = point.norm();
-    result.res_primal_inf = (A.transpose() * normal).norm() * tau /
-                            std::max(1., normal.norm() * tau);
-    result.res_dual_inf =
-        std::max(hessian.norm() * tau * sc.cost / std::max(1., length * tau),
-                 (product + slack).norm() * tau /
-                     std::max(1., (length + slack.norm()) * tau));
-    result.mu = (tau * sc.cost * slack.dot(normal) + kappa) * tau / degree;
-    if (!std::isfinite(result.res_primal_inf + result.res_dual_inf + result.mu))
-      return false;
-    x.swap(point);
-    s.swap(slack);
-    z.swap(normal);
-    if (accept_reduced(result, hessian, product, Reduction::Refinement))
-      return true;
-    x.swap(point);
-    s.swap(slack);
-    z.swap(normal);
-    return false;
+    return accept_correction(point, slack, normal, sc, tau, kappa, degree);
   };
   const QpRefinement refinement{P, q, A, b, inequality, o.tol_feas};
   return refinement.improve(x, s, z, kkt, sc, o, remaining, project, accept);

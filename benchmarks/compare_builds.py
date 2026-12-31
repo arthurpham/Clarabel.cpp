@@ -11,24 +11,28 @@ from statistics import median
 import numpy as np
 
 import conic
+from timing_stats import paired_interval
 from maros import SMALL_MIXED, SMOKE, encode, load, parse_result
 
 
-def problems(data, runs):
+def problems(data, repeats):
     # QETAMACR and QPILOTNO exercise nearly coincident bounds after
     # elimination. Repeating the check on shifted rows can force a retry.
     extra = ["CONT-050", "CVXQP2_M", "LISWET3", "Q25FV47",
-             "QPCBOEI1", "QETAMACR", "QPILOTNO"]
+             "QPCBOEI1", "QETAMACR", "QPILOTNO", "QFORPLAN"]
     for name in SMOKE + extra + SMALL_MIXED:
-        yield "qp", name, encode(*load(data / f"{name}.mat")), None
-    for case, timed in conic.problems(runs):
+        yield "qp", name, encode(*load(data / f"{name}.mat")), None, repeats or 12
+    for case, timed in conic.problems(1):
         if not timed:
             continue
         name, cones, p, q, a, b, known = case
         specs = [spec for spec, _ in cones]
-        payload = conic.driver_payload(np.triu(p), q, a, b, specs, runs)
+        # Small analytic solves can take only a few microseconds. Choose
+        # their sample count before either build runs, using input size.
+        count = repeats or (192 if known is not None and b.size <= 64 else 12)
+        payload = conic.driver_payload(np.triu(p), q, a, b, specs, count + 2)
         family = name.rsplit("-", 2 if known is None else 1)[0]
-        yield family, name, payload, (len(q), known)
+        yield family, name, payload, (len(q), known), count
 
 
 def run(child, target):
@@ -91,7 +95,11 @@ def measure(paths, payload, target, repeats):
     if any(child.returncode for child in children):
         raise RuntimeError("A benchmark process exited unsuccessfully")
     before, after = map(median, times)
+    low, high = paired_interval(times[1], times[0]) if matched else (None, None)
     return dict(base_status="Solved" if matched else "AlmostSolved",
+                samples=repeats, ratio_low=low, ratio_high=high,
+                base_samples_seconds=" ".join(map(str, times[0])),
+                candidate_samples_seconds=" ".join(map(str, times[1])),
                 base_seconds=before, candidate_seconds=after,
                 candidate_over_base=after/before if matched else None,
                 base_iterations=base[4], candidate_iterations=new[4],
@@ -102,16 +110,16 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for arg in ("base", "candidate", "data"):
         p.add_argument(arg, type=Path)
-    p.add_argument("--repeats", type=int, default=12)
+    p.add_argument("--repeats", type=int, help="override the default pair count for every case")
     p.add_argument("--output", type=Path, default="comparison.csv")
     args = p.parse_args()
-    if args.repeats < 2 or args.repeats % 2:
+    if args.repeats is not None and (args.repeats < 2 or args.repeats % 2):
         p.error("use an even number of measured pairs, at least two")
     groups = {}
     with args.output.open("w", newline="") as out:
-        for group, name, payload, target in problems(args.data, args.repeats + 2):
+        for group, name, payload, target, repeats in problems(args.data, args.repeats):
             print(f"Comparing {name}", end=" ", flush=True)
-            row = measure([args.base, args.candidate], payload, target, args.repeats)
+            row = measure([args.base, args.candidate], payload, target, repeats)
             if not groups:
                 writer = csv.DictWriter(out, fieldnames=["family", "case", *row])
                 writer.writeheader()
@@ -122,12 +130,16 @@ def main():
                 print(f"base {row['base_status']}, candidate Solved, excluded from timing ratios")
                 continue
             groups.setdefault(group, []).append(ratio)
+            low, high = row["ratio_low"], row["ratio_high"]
+            interval = (f", 95% interval [{low:.4f}, {high:.4f}]"
+                        if low is not None else "")
             print(f"base {1e3*row['base_seconds']:.5f} ms, candidate "
                   f"{1e3*row['candidate_seconds']:.5f} ms, ratio {ratio:.4f}, "
                   f"cost change {row['max_scaled_cost_change']:.3g}, "
                   f"residual {row['max_residual']:.3g}, "
                   f"base iterations {row['base_iterations']}, "
-                  f"candidate iterations {row['candidate_iterations']}")
+                  f"candidate iterations {row['candidate_iterations']}, "
+                  f"{repeats} pairs{interval}")
     summary = ["### Native comparison", "", "| Family | Cases | Median candidate / base |",
                "|---|---:|---:|"]
     for group, ratios in groups.items():

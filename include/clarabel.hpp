@@ -129,6 +129,8 @@ template <class T = double> class DefaultSolver {
                          double costScale);
   bool verify_equations(const DefaultInfo<T> &info, const V &px, const V &atz,
                         bool active, bool absolute = false) const;
+  bool accept_correction(V &, V &, V &, const detail::Scaling &, double tau,
+                         double kappa, int degree);
   bool refine_qp(detail::KKT &, const detail::Scaling &,
                  const DefaultSettings<> &, double tau, double kappa,
                  int degree, double remaining, bool project = false);
@@ -270,6 +272,10 @@ bool DefaultSolver<double>::check_qp_solution(const V &, const V &, const V &,
 template <>
 bool DefaultSolver<double>::verify_equations(const DefaultInfo<> &, const V &,
                                              const V &, bool, bool) const;
+template <>
+bool DefaultSolver<double>::accept_correction(V &, V &, V &,
+                                              const detail::Scaling &, double,
+                                              double, int);
 template <>
 bool DefaultSolver<double>::refine_qp(detail::KKT &, const detail::Scaling &,
                                       const DefaultSettings<> &, double, double,

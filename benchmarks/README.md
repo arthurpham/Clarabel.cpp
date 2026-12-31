@@ -64,6 +64,15 @@ number of pairs (`samples`), the first solver in the first measured pair
 (`first`) and each median. The space-separated `cpp_samples_seconds` and
 `rust_samples_seconds` columns preserve every measured pair in order.
 
+For matches with at least 12 measured pairs, `ratio_low` and `ratio_high`
+give a descriptive 95% bootstrap interval for the ratio of medians.
+Each of 2,048 resamples draws whole two-pair cycles with replacement,
+keeping both execution orders and the two solvers together. The calculation
+runs outside the timers with a fixed seed. An interval containing one
+means these timings do not clearly distinguish the builds. This measures
+variation within a job. It cannot account for changes of host or compiler.
+Shorter runs and excluded comparisons leave these fields empty.
+
 To run locally with a 64-bit Linux build, use the reference dependencies
 and the pinned problem data below. The existing Rust adapter keeps its
 original binary name for both targets.
@@ -356,9 +365,13 @@ with `CLARABEL_REFERENCE_TESTS=ON` and build `benchmark_driver` and
 python benchmarks/compare_builds.py ../baseline/build build ../maros-data/data
 ```
 
-The comparison uses 31 public QPs and all 78 timed cone problems.
+The comparison uses 32 public QPs and all 78 timed cone problems.
 Persistent processes construct fresh solvers each time. Two warmup pairs
-are discarded. The next 12 pairs alternate execution order. Every candidate must
+are discarded. The measured pairs alternate execution order. By default
+the comparison uses 192 pairs on analytic cone problems with at most
+64 constraint rows and 12 on other cases. Pass `--repeats` to set a fixed
+even count. The CSV preserves every pair and uses the same resampling
+interval as the native QP audit. Every candidate must
 return Solved. The base must also return Solved to enter the timing
 comparison. A generated problem where only the base returns AlmostSolved
 is recorded with an empty ratio. Both builds must still meet the residual
@@ -376,8 +389,8 @@ hardware can make differences of a few percent noisy. The separate
 
 For Win32 MSVC, the paired job also runs both C++ versions and the
 official 32-bit Rust adapter on the same host. The three drivers solve
-the 14 smoke problems and 10 additional small QPs with inequalities
-in all six execution orders. After one warmup cycle,
+the 14 smoke problems, 10 additional small QPs with inequalities and
+QFORPLAN in all six execution orders. After one warmup cycle,
 the script records five cycles (30 observations per solver per QP) in
 `qp32.csv`. Every solve must return Solved with both residuals at most
 1e-8 and satisfy the same scaled objective check against Rust. The log

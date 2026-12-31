@@ -56,7 +56,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("base", "candidate", "rust", "data"):
         parser.add_argument(key, type=Path)
-    parser.add_argument("--cases", nargs="+", default=maros.SMOKE + maros.SMALL_MIXED)
+    parser.add_argument("--cases", nargs="+", default=maros.SMOKE + maros.SMALL_MIXED + ["QFORPLAN"])
     parser.add_argument("--repeats", type=int, default=30)
     parser.add_argument("--output", type=Path, default="qp32.csv")
     args = parser.parse_args()
