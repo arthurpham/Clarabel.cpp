@@ -175,6 +175,13 @@ The interior-point method also handles cases where the search finds
 no verified optimum. Callbacks, verbose output and iteration limits
 below eight skip this search.
 
+For linear and quadratic problems with inequalities, the solver checks
+the final costs and each original equation with compensated products.
+It recomputes slack from the constraints and checks the products with
+the multipliers. It also checks the two residual contributions to the
+duality gap separately. Large multipliers or variables can amplify
+small equation errors that cancel in the reported gap.
+
 For large second-order and generalized power cones, presolve can rotate
 constant tail coordinates onto one axis. Their Euclidean norm gives the
 new coordinate. The solver preserves the head and all variable tail rows,
@@ -348,8 +355,9 @@ The regression workflow also checks 2,999 singular QPs with known optima
 and 2,011 nearly dependent equality systems. It independently checks both
 solvers against the original data, including each scaled constraint
 equation with its returned slack and each stationarity error at 1e-8.
-For the nearly dependent systems, it
-also checks the variables fixed by the perturbed equations at 1e-8.
+For the nearly dependent systems, it also checks the variables fixed by
+the perturbed equations at 1e-8. Another [428 LPs and QPs](benchmarks/README.md#singular-qp-tests)
+use exact rational checks on the returned floating-point vectors.
 Run `python benchmarks/singular.py build/reference_driver` to repeat it.
 The reference builds also run [70,009 conic stress cases](benchmarks/README.md#conic-stress-tests),
 [23,280 equality stress cases](benchmarks/README.md#equality-stress-tests)

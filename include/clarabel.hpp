@@ -124,10 +124,14 @@ template <class T = double> class DefaultSolver {
   bool run_reduced(DefaultSolver &sub, double elapsed);
   bool check_qp_solution(const V &px, const V &ax, const V &atz, double tau,
                          double costScale);
-  bool accept_reduced(const DefaultInfo<T> &info, const V &px, const V &ax);
+  bool verify_qp_result(const DefaultInfo<T> &info, const V &px, const V &atz,
+                        bool active) const;
+  bool accept_reduced(const DefaultInfo<T> &info, const V &px, const V &ax,
+                      bool active = false);
   enum class Retry { Done, Ordering, Embedding, Recovery, SmallConic };
   enum class IpmMode { Automatic, Standard, Recovery, ScaleRhs };
-  Retry solve_ipm(IpmMode, double alreadyElapsed, const DefaultSettings<> &);
+  Retry solve_ipm(IpmMode, double alreadyElapsed, const DefaultSettings<> &,
+                  bool original);
   bool dropped_zeros = false;
   std::function<bool(const DefaultInfo<T> &)> termination_callback;
   // Only print_to_buffer() exposes an internal buffer. A supplied stream
@@ -256,8 +260,11 @@ template <>
 bool DefaultSolver<double>::check_qp_solution(const V &, const V &, const V &,
                                               double, double);
 template <>
+bool DefaultSolver<double>::verify_qp_result(const DefaultInfo<> &, const V &,
+                                             const V &, bool) const;
+template <>
 bool DefaultSolver<double>::accept_reduced(const DefaultInfo<> &, const V &,
-                                            const V &);
+                                           const V &, bool);
 #ifdef FEATURE_SERDE
 template <> void DefaultSolver<double>::save_to_file(const std::string &) const;
 template <>
