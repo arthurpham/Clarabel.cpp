@@ -5,7 +5,12 @@ on:
   pull_request:
     paths:
       - '.github/workflows/native-qp.yml'
+      - 'benchmarks/driver.cpp'
+      - 'benchmarks/maros.py'
+      - 'benchmarks/native32.py'
       - 'benchmarks/native_qp.py'
+      - 'benchmarks/optimality.py'
+      - 'benchmarks/test_native_qp.py'
       - 'benchmarks/rust32/**'
 
 permissions:
@@ -62,6 +67,8 @@ jobs:
           cargo build --manifest-path benchmarks/rust32/Cargo.toml --target-dir build-rust \
             --release --target "$rust"
           echo "RUST_TARGET=$rust" >> "$GITHUB_ENV"
+      - name: Verify the audit rejects inconsistent vectors
+        run: python benchmarks/test_native_qp.py
       - name: Check the original equations and compare 138 QPs
         run: |
           dir=build

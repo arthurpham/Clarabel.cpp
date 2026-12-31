@@ -21,11 +21,14 @@ Each job builds the official Rust 0.11.1 crate and the C++ driver for
 the same architecture. Both executables report their pointer width
 before solving. They use single-threaded QDLDL with their respective
 numerical defaults. The Python process sends the same data and checks
-the returned primal and dual vectors. It runs outside both timers.
+the returned primal, dual and slack vectors. It runs outside both timers.
 
 For every Solved result, the audit checks the original constraints and
 stationarity equations one at a time with the scaling in `kkt_errors`.
-It also checks multiplier signs, complementarity, the primal–dual gap,
+It requires zero equality slacks and nonnegative inequality slacks. It
+checks the scaled equation `Ax + s = b` and complementarity with the
+returned slack as well as with the slack implied by the primal point.
+It also checks multiplier signs, the primal–dual gap,
 and the reported objective against the value recomputed from the upper
 triangle of P. The tolerance for scaled errors and reported residuals
 is 1e-8. Each C++ result must pass all checks. The `rust_checked` column

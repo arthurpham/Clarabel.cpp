@@ -15,43 +15,51 @@ from native32 import send_problem
 from optimality import kkt_errors
 
 
-def solve_cpp(child, n):
+def solve_cpp(child, n, m):
     print(120, file=child.stdin, flush=True)
     stats = maros.parse_result(child.stdout.readline())
     values = np.fromstring(child.stdout.readline(), sep=" ")
-    return stats, values[:n], values[n:]
+    return stats, values[:n], values[n:n + m], values[n + m:]
 
 
 def solve_rust(child):
     print("!", file=child.stdin, flush=True)
-    stats, z = json.loads(child.stdout.readline())
+    stats, z, s = json.loads(child.stdout.readline())
     x = stats.pop()
     # serde_json represents nonfinite numbers as null.
     stats = tuple(math.nan if v is None else v for v in stats)
-    return stats, np.asarray(x, dtype=float), np.asarray(z, dtype=float)
+    return stats, *(np.asarray(v, dtype=float) for v in (x, z, s))
 
 
 def audit(problem, result):
-    stats, x, z = result
+    stats, x, z, s = result
     status, obj, rp, rd, iters, seconds = stats
-    p, q, _, b, e = problem
-    if len(x) != q.size or len(z) != b.size:
+    p, q, a, b, e = problem
+    if x.shape != q.shape or z.shape != b.shape or s.shape != b.shape:
         raise ValueError("Incomplete solution vectors")
     if not 0 < seconds < math.inf:
         raise ValueError(f"Invalid timer reading {seconds}")
     valid = (status == "Solved" and math.isfinite(obj) and
              0 <= rp <= 1e-8 and 0 <= rd <= 1e-8)
     metrics = dict(feasibility=None, stationarity=None, complementarity=None,
-                   gap=None, objective_error=None, min_multiplier=None)
-    if status == "Solved" and np.isfinite(x).all() and np.isfinite(z).all():
+                   gap=None, objective_error=None, min_multiplier=None,
+                   slack_cone_error=None, slack_equation=None, slack_product=None)
+    if status == "Solved" and all(np.isfinite(v).all() for v in (x, z, s)):
         # P is upper triangular. Each off-diagonal term occurs once
         # in the objective, each diagonal term with weight one half.
         cost = x @ (q + p @ x) - .5 * x @ (p.diagonal() * x)
         error = abs(cost - obj) / max(1., abs(obj))
+        # A feasible x can still be paired with an inconsistent returned slack.
+        # Test both the implied and the actual slack on the original rows.
+        rows = np.maximum(1., abs(a) @ abs(x) + abs(b))
         metrics.update(kkt_errors(problem, x, z), objective_error=error,
+                       slack_cone_error=max(np.max(abs(s[:e]), initial=0.),
+                                            np.max(-s[e:], initial=0.)),
+                       slack_equation=np.max(abs(a @ x + s - b) / rows, initial=0.),
+                       slack_product=np.sum(abs(s * z)) / max(1., abs(cost)),
                        min_multiplier=np.min(z[e:]) if e < len(z) else 0.)
     checked = (valid and metrics["min_multiplier"] is not None and
-               metrics["min_multiplier"] >= 0 and
+               metrics["min_multiplier"] >= 0 and metrics["slack_cone_error"] == 0 and
                all(0 <= v <= 1e-8 for key, v in metrics.items()
                    if key != "min_multiplier"))
     return dict(status=status, objective=obj, primal=rp, dual=rd, iterations=iters,
@@ -74,7 +82,7 @@ def measure(cpp, rust, problem, rust_first, repeats):
     cpp.stdin.write(maros.encode(*problem))
     results = {}
     times = {"cpp": [], "rust": []}
-    solvers = {"cpp": lambda: solve_cpp(cpp, len(q)), "rust": lambda: solve_rust(rust)}
+    solvers = {"cpp": lambda: solve_cpp(cpp, len(q), len(b)), "rust": lambda: solve_rust(rust)}
     order = ["rust", "cpp"] if rust_first else ["cpp", "rust"]
     # Audit every sample so a failed repeat can never enter a speed ratio.
     k = 0

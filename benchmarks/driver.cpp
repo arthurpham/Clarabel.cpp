@@ -66,6 +66,9 @@ int main(int argc, char **argv) {
         std::cout << value << ' ';
       for (auto value : r.z)
         std::cout << value << ' ';
+      if (full)
+        for (auto value : r.s)
+          std::cout << value << ' ';
       std::cout << '\n';
     }
     std::cout.flush();

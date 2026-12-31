@@ -13,7 +13,7 @@ type Problem = (
 );
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // The full QP audit requests both primal and dual vectors and
+    // The full QP audit requests primal, dual and slack vectors and
     // verifies the target width. Keep the 32-bit smoke protocol intact.
     let full = std::env::args().nth(1).as_deref() == Some("--full");
     if !full {
@@ -54,7 +54,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &s.x,
         );
         if full {
-            writeln!(stdout, "{}", serde_json::to_string(&(row, &s.z))?)?;
+            writeln!(stdout, "{}", serde_json::to_string(&(row, &s.z, &s.s))?)?;
         } else {
             writeln!(stdout, "{}", serde_json::to_string(&row)?)?;
         }
