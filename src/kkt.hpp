@@ -1347,6 +1347,11 @@ public:
     return result;
   }
   void solve(const V &rhs, V &result) { solvePanel<1>({&rhs}, {&result}); }
+  // A correction to an already converged point is checked against
+  // the original equations directly. Avoid nested refinement here.
+  void solveCorrection(const V &rhs, V &result) {
+    solvePanel<1>({&rhs}, {&result}, false);
+  }
   void solvePair(const V &a, V &u, const V &b, V &v,
                  bool earlyPredictor = false) {
     // A large regularization shift can swamp a weak pivot even when an

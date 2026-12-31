@@ -87,6 +87,52 @@ def audit(problem, result):
                 reported_ok=int(valid), checked=int(checked), **metrics)
 
 
+def absolute_errors(problem, x, z, s):
+    """Unscaled maxima for binary64 data, with exact products and sums."""
+    p, q, a, b, e = problem
+    p, a = p.tocsc(), a.tocsc()
+    # Each input is an integer times 2**-bits. A common denominator
+    # lets Python integers accumulate even large cancellations exactly.
+    # Using the observed exponents keeps typical integers small.
+    bits = 53 - min(int(np.frexp(v)[1].min(initial=0))
+                    for v in (p.data, q, a.data, b, x, z, s))
+
+    def units(v):
+        n, d = float(v).as_integer_ratio()
+        return n << (bits + 1 - d.bit_length())
+
+    x = list(map(units, x))
+    z = list(map(units, z))
+    rows = [-(units(v) << bits) for v in b]
+    grad = [units(v) << bits for v in q]
+    for j, xj in enumerate(x):
+        for k in range(p.indptr[j], p.indptr[j + 1]):
+            i = p.indices[k]
+            value = units(p.data[k])
+            grad[j] += value * x[i]
+            if i != j:
+                grad[i] += value * xj
+        for k in range(a.indptr[j], a.indptr[j + 1]):
+            i = a.indices[k]
+            value = units(a.data[k])
+            rows[i] += value * xj
+            grad[j] += value * z[i]
+
+    def original(value):
+        try:
+            return value / (1 << (2 * bits))
+        except OverflowError:
+            return math.inf
+
+    primal = max((abs(v) if i < e else max(v, 0)
+                  for i, v in enumerate(rows)), default=0)
+    slack = max((abs(v + (units(s[i]) << bits))
+                 for i, v in enumerate(rows)), default=0)
+    return dict(absolute_feasibility=original(primal),
+                absolute_stationarity=original(max(map(abs, grad), default=0)),
+                absolute_slack_equation=original(slack))
+
+
 def adaptive_repeats(seconds):
     # Use the warmup time alone to set a balanced sample count. Even
     # the longest problems get two measurements in each execution order.
@@ -102,6 +148,7 @@ def measure(cpp, rust, problem, rust_first, repeats):
                  [{"ZeroConeT": e}, {"NonnegativeConeT": b.size - e}])
     cpp.stdin.write(maros.encode(*problem))
     results = {}
+    last = {}
     times = {"cpp": [], "rust": []}
     solvers = {"cpp": lambda: solve_cpp(cpp, len(q), len(b)), "rust": lambda: solve_rust(rust)}
     order = ["rust", "cpp"] if rust_first else ["cpp", "rust"]
@@ -114,6 +161,7 @@ def measure(cpp, rust, problem, rust_first, repeats):
                                     (row["status"] == "Solved" and row != results[name])):
                 raise RuntimeError(f"Inconsistent repeated {name} solve")
             results[name] = row
+            last[name] = sample[1:]
             times[name].append(sample[0][-1])
         order.reverse()
 
@@ -132,6 +180,16 @@ def measure(cpp, rust, problem, rust_first, repeats):
                verified_match=int(match and r["checked"]), scaled_error=error)
     for name in ("cpp", "rust"):
         row.update({name + "_" + key: val for key, val in results[name].items()})
+        # Do the more expensive integer calculation once per solver
+        # after all the interleaved timing pairs have completed.
+        raw = dict(absolute_feasibility=None, absolute_stationarity=None,
+                   absolute_slack_equation=None)
+        if (results[name]["status"] == "Solved" and
+                all(np.isfinite(v).all() for v in last[name])):
+            raw = absolute_errors(problem, *last[name])
+        row.update({name + "_" + key: val for key, val in raw.items()})
+        row[name + "_absolute_checked"] = int(results[name]["checked"] and
+                                              max(raw.values()) <= 1e-8)
         row[name + "_seconds"] = median(times[name])
         row[name + "_samples_seconds"] = " ".join(map(str, times[name]))
     row["cpp_over_rust"] = row["cpp_seconds"] / row["rust_seconds"] if match else None
@@ -145,6 +203,9 @@ def summarize(rows, bits):
     lines = [f"### Native {bits}-bit QPs", "",
              f"C++ passed {sum(r['cpp_checked'] for r in rows)}/{count} independent checks. "
              f"Rust passed {sum(r['rust_checked'] for r in rows)}/{count}.",
+             f"C++ also passed the absolute equation checks on "
+             f"{sum(r['cpp_absolute_checked'] for r in rows)}/{count} and Rust on "
+             f"{sum(r['rust_absolute_checked'] for r in rows)}/{count}.",
              f"{len(matches)}/{count} met the reported residual and objective comparison."]
     if ratios:
         lines.append(f"Median C++ / Rust time was {median(ratios):.3f}×. "
@@ -218,6 +279,9 @@ def main():
     failed = [r["problem"] for r in rows if not r["cpp_checked"]]
     if failed:
         raise SystemExit(f"C++ solution verification failed on {failed}")
+    absolute = [r["problem"] for r in rows if not r["cpp_absolute_checked"]]
+    if absolute:
+        raise SystemExit(f"C++ absolute equation checks failed on {absolute}")
 
 
 if __name__ == "__main__":

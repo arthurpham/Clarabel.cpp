@@ -574,6 +574,63 @@ bool removeSlopeBounds(const M &rows, const V &b, std::vector<bool> &drop) {
   return removed >= rows.rows() / 8;
 }
 
+// If the retained constraints are exactly the two endpoint slope
+// bounds and the intervening second differences, stationarity can be
+// integrated twice. The first prefix sum gives forces on the edges.
+// The second determines their multipliers up to a common offset after
+// row scaling. Choose the smallest offset keeping every multiplier
+// nonnegative. Translation is free, so subtract the mean gradient to
+// avoid concentrating its rounding error on the last variable.
+bool slopeDual(const M &rows, const V &b, const std::vector<bool> &drop,
+               const V &gradient, V &dual) {
+  const int n = rows.rows();
+  std::vector<int> index(n, -1);
+  V scale(n);
+  for (int i = 0; i < rows.cols(); ++i) {
+    if (drop[i])
+      continue;
+    const int first = rows.outerIndexPtr()[i];
+    const int size = rows.outerIndexPtr()[i + 1] - first;
+    if (size != 2 && size != 3)
+      return false;
+    const int *j = rows.innerIndexPtr() + first;
+    const double *v = rows.valuePtr() + first;
+    if (j[1] != j[0] + 1 || !v[0])
+      return false;
+    int k;
+    if (size == 3 && j[2] == j[0] + 2 && v[0] < 0 && v[2] == v[0] &&
+        v[1] == -2 * v[0] && b[i] == 0)
+      k = j[1];
+    else if (size == 2 && v[0] == -v[1] &&
+             (v[0] > 0 ? j[0] == 0 : j[1] == n - 1))
+      k = v[0] > 0 ? 0 : n - 1;
+    else
+      return false;
+    if (index[k] >= 0)
+      return false;
+    index[k] = i;
+    scale[k] = std::abs(v[0]);
+  }
+  if (std::find(index.begin(), index.end(), -1) != index.end())
+    return false;
+  detail::CompensatedDot sum, edge, integral;
+  for (double value : gradient)
+    sum.add(1., value);
+  const double mean = sum.value() / n;
+  V force = V::Zero(n);
+  for (int j = 0; j + 1 < n; ++j) {
+    edge.add(1., gradient[j]);
+    edge.add(-1., mean);
+    integral.add(1., edge.value());
+    force[j + 1] = integral.value();
+  }
+  const double base = force.minCoeff();
+  dual.setZero(b.size());
+  for (int j = 0; j < n; ++j)
+    dual[index[j]] = (force[j] - base) / scale[j];
+  return dual.allFinite();
+}
+
 // Given nonnegative variables and a positive row a'x = b, each term
 // satisfies a_j x_j <= b. A looser singleton upper bound is redundant.
 bool removeLooseBounds(const M &rows, const V &b,
@@ -1329,6 +1386,22 @@ template <> bool DefaultSolver<double>::solve_reduced(double alreadyElapsed) {
     projection.recoverDual(gradient, z);
     if (monotone && z.minCoeff() < 0)
       return false;
+  } else if (slopes && settings.iterative_refinement_enable &&
+             settings.iterative_refinement_max_iter &&
+             (px + q + A.transpose() * z).lpNorm<Eigen::Infinity>() >
+                 settings.tol_feas &&
+             std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                           start)
+                     .count() < settings.time_limit - alreadyElapsed) {
+    V candidate;
+    if (slopeDual(reducedRows, b, drop, px + q, candidate) &&
+        (px + q + A.transpose() * candidate).lpNorm<Eigen::Infinity>() <=
+            settings.tol_feas) {
+      z.swap(candidate);
+      if (accept_reduced(sub.stats, px, ax, Reduction::Refinement))
+        return true;
+      z.swap(candidate);
+    }
   }
 
   return accept_reduced(sub.stats, px, ax);
@@ -1477,7 +1550,7 @@ bool DefaultSolver<double>::check_qp_solution(const V &px, const V &ax,
 template <>
 bool DefaultSolver<double>::verify_equations(const DefaultInfo<> &info,
                                              const V &px, const V &atz,
-                                             bool active) const {
+                                             bool active, bool absolute) const {
   auto verify = [&](auto cost, double margin) {
     using Dot = decltype(cost);
     double weight = 1.;
@@ -1528,6 +1601,8 @@ bool DefaultSolver<double>::verify_equations(const DefaultInfo<> &info,
         if (!(std::abs(px[j] + q[j] + atz[j]) <= limit))
           return false;
       }
+      if (absolute)
+        limit = settings.tol_feas;
       if (!(std::abs(gradient.value()) <= limit))
         return false;
     }
@@ -1547,7 +1622,8 @@ bool DefaultSolver<double>::verify_equations(const DefaultInfo<> &info,
           active ? std::min(settings.tol_feas,
                             roundoff * std::max(1., std::abs(b[i])))
                  : (settings.tol_feas - margin) * std::max(1., rows[i].scale);
-      if (!(std::abs(rows[i].residual.value()) <= limit))
+      if (!(std::abs(rows[i].residual.value()) <=
+            (absolute ? settings.tol_feas : limit)))
         return false;
     }
     if (!std::isfinite(weight) || !std::isfinite(cost.value()) ||
@@ -1582,7 +1658,8 @@ bool DefaultSolver<double>::verify_equations(const DefaultInfo<> &info,
   // ambiguous, repeat with compensated products and the full tolerance.
   const double margin =
       4 * std::numeric_limits<double>::epsilon() * (8. + q.size() + b.size());
-  if (!active && margin < settings.tol_feas && verify(SimpleDot{}, margin))
+  if (!active && !absolute && margin < settings.tol_feas &&
+      verify(SimpleDot{}, margin))
     return true;
   return verify(detail::CompensatedDot{}, 0.);
 }
@@ -1647,7 +1724,8 @@ bool DefaultSolver<double>::accept_reduced(const DefaultInfo<> &info,
       return false;
   } else if ((active || std::find(inequality.begin(), inequality.end(), true) !=
                             inequality.end()) &&
-             !verify_equations(result, px, atz, active))
+             !verify_equations(result, px, atz, active,
+                               mode == Reduction::Refinement))
     return false;
   stats = result;
   return true;

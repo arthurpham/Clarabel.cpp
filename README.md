@@ -183,6 +183,16 @@ the multipliers. It also checks the two residual contributions to the
 duality gap separately. Large multipliers or variables can amplify
 small equation errors that cancel in the reported gap.
 
+With iterative refinement enabled, the solver can also reduce equation
+errors in original units after convergence. It can correct multipliers on
+individual bounds, reconstruct them from consecutive slope constraints,
+or reuse the last KKT factorization for a residual correction. It keeps
+the verified solution unless the candidate passes the original checks
+and meets `tol_feas` on the individual equations in absolute units.
+The reported residuals and stopping criteria remain normalized. Absolute
+accuracy depends on the scale of the problem and on the spacing of
+representable numbers. Callbacks and verbose solves skip this step.
+
 ## Conic presolve
 
 Presolve can replace some nonlinear blocks with a single linear
