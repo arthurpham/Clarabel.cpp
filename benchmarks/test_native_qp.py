@@ -1,4 +1,4 @@
-"""Accuracy and balanced sampling controls for the native QP comparison."""
+"""Accuracy and balanced sampling controls for the native comparisons."""
 from io import StringIO
 from types import SimpleNamespace
 import unittest
@@ -7,6 +7,8 @@ from unittest.mock import patch
 import numpy as np
 import scipy.sparse as sp
 
+import conic
+import native32
 from native_qp import adaptive_repeats, audit, measure
 
 
@@ -80,6 +82,50 @@ class AuditTest(unittest.TestCase):
                 patch("native_qp.solve_rust", return_value=exact):
             with self.assertRaisesRegex(RuntimeError, "Inconsistent repeated cpp solve"):
                 measure(child, child, self.problem, False, 2)
+
+
+class ConicAuditTest(unittest.TestCase):
+    # Minimize x subject to (x, 1) in the second-order cone.
+    case = ("soc-1", [conic.soc(2)], np.zeros((1, 1)), np.ones(1),
+            np.array([[-1.], [0.]]), np.array([0., 1.]), 1.)
+
+    def test_returned_vectors(self):
+        x, z, s = [1.], [1., -1.], [1., 1.]
+        self.assertTrue(conic.audit(self.case, x, z, s, 1., 1.)["checked"])
+        for values in (([1.1], z, s, 1., 1.), (x, [.9, -1.], s, 1., 1.),
+                       (x, z, [1., 1.1], 1., 1.), (x, z, s, .9, 1.), (x, z, s, 1., .9)):
+            with self.subTest(values=values):
+                self.assertFalse(conic.audit(self.case, *values)["checked"])
+        with self.assertRaises(ValueError):
+            conic.audit(self.case, x, z, [1.], 1.)
+
+    def test_cone_products_cannot_cancel(self):
+        label, cones, p, q, a, b, optimum = self.case
+        doubled = label, cones * 2, p, q, np.vstack([a, a]), np.tile(b, 2), optimum
+        z = np.array([.5, -.5, .5, -.5])
+        s = np.array([1. + 2e-8, 1., 1. - 2e-8, 1.])
+        self.assertLess(abs(s @ z), 1e-14)
+        row = conic.audit(doubled, [1.], z, s, 1.)
+        self.assertGreater(row["complementarity"], 1e-8)
+        self.assertEqual(row["implied_complementarity"], 0.)
+        self.assertFalse(row["checked"])
+
+    def test_full_repeats(self):
+        # A good warmup cannot hide a bad measured slack.
+        good = "1 1 1 0 0 3 .001 1 1 -1 1 1\n"
+        bad = "1 1 1 0 0 3 .001 1 1 -1 1 .8\n"
+        child = SimpleNamespace(stdin=StringIO(), stdout=StringIO(good + bad))
+        rust = SimpleNamespace(status=conic.cb.SolverStatus.Solved, obj_val=1., x=[1.],
+                               z=[1., -1.], s=[1., 1.], solve_time=.001,
+                               r_prim=0., r_dual=0., iterations=3)
+        with self.assertRaisesRegex(RuntimeError, "at repetition 1"):
+            conic.compare(child, self.case, None, 1, lambda: rust)
+
+    def test_generalized_power_shape(self):
+        spec, _ = conic.gen([.2, .3, .5], 7)
+        self.assertEqual(native32.cone(spec), {"GenPowerConeT": [[.2, .3, .5], 7]})
+        with self.assertRaises(ValueError):
+            list(conic.blocks([conic.soc(2)], 3))
 
 
 if __name__ == "__main__":

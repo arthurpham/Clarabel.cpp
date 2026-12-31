@@ -144,35 +144,81 @@ def varied():
                 yield f"varied-{family}-{count}-{trial}", cones, p, q, a, b, None
 
 
-def check_generated(case, result):
-    """Check both cones, stationarity, and the dual bound without Rust."""
-    label, cones, p, q, a, b, _ = case
-    x, z, s = np.split(result[7:], [len(q), len(q) + len(b)])
-    norm = np.linalg.norm
-    primal = norm(a @ x + s - b) / max(1., norm(b, np.inf) + norm(x) + norm(s))
-    g = q + a.T @ z
-    dual = norm(p @ x + g) / max(1., norm(q, np.inf) + norm(x) + norm(z))
-    cost = x @ (.5 * p @ x + q)
-    # P is positive definite by construction. Minimize the Lagrangian
-    # over x at the returned multiplier to compute the dual objective.
-    lower = -.5 * g @ np.linalg.solve(p, g) - b @ z
-    gap = max(abs(cost - lower), abs(cost - result[1]), abs(cost - result[2]),
-              abs(s @ z)) / max(1., abs(cost))
-    if not (primal <= 1e-8 and dual <= 1e-8 and gap <= 1e-6):
-        raise RuntimeError(f"KKT failure on {label}: {primal=} {dual=} {gap=}")
-    check_cones(label, cones, s, z)
-    return gap
-
-
-def check_cones(label, cones, s, z):
-    """Check primal and dual membership, including boundary points."""
-    norm = np.linalg.norm
+def blocks(cones, rows):
     start = 0
     for spec, _ in cones:
         kind, dim, *args = spec.split()
         k = int(dim)
         end = start + (k * (k + 1) // 2 if kind == "d" else k)
-        for v, is_dual in ((s[start:end], False), (z[start:end], True)):
+        if not start < end <= rows:
+            raise ValueError(f"Invalid cone dimension for {spec}")
+        yield spec, slice(start, end), kind, k, args
+        start = end
+    if start != rows:
+        raise ValueError("Cone dimensions do not cover the constraint rows")
+
+
+def audit(case, x, z, s, objective, dual_objective=None):
+    """Check original equations, both cone vectors and an independent bound."""
+    label, cones, p, q, a, b, known = case
+    x, z, s = (np.asarray(v, dtype=float) for v in (x, z, s))
+    if (x.shape, z.shape, s.shape) != (q.shape, b.shape, b.shape):
+        raise ValueError(f"Incomplete solution on {label}")
+    if not all(np.isfinite(v).all() for v in (x, z, s)):
+        raise ValueError(f"Nonfinite solution on {label}")
+    ax, px, atz = a @ x, p @ x, a.T @ z
+    cost = x @ (.5 * px + q)
+    dual = -.5 * (x @ px) - b @ z
+    scale = max(1., abs(cost))
+    if known is None:
+        # Generated Hessians are positive definite. Minimize the
+        # Lagrangian in x at the returned multiplier for a separate bound.
+        g = q + atz
+        bound = -.5 * g @ np.linalg.solve(p, g) - b @ z
+    else:
+        bound = known
+    norm = np.linalg.norm
+    rows = np.maximum(1., abs(a) @ abs(x) + abs(b))
+    cols = np.maximum(1., abs(p) @ abs(x) + abs(q) + abs(a.T) @ abs(z))
+    primal = ax + s - b
+    gradient = px + q + atz
+    implied = b - ax
+
+    def complementarity(slack):
+        # A cone's coordinates may cancel, distinct cone products may not.
+        return sum(abs(slack[idx] @ z[idx]) for _, idx, *_ in blocks(cones, len(b))) / scale
+
+    errors = dict(
+        primal_norm=norm(primal) / max(1., norm(b, np.inf) + norm(x) + norm(s)),
+        dual_norm=norm(gradient) / max(1., norm(q, np.inf) + norm(x) + norm(z)),
+        slack_equation=np.max(abs(primal) / rows),
+        stationarity=np.max(abs(gradient) / cols),
+        gap=abs(cost - dual) / scale,
+        bound_error=abs(cost - bound) / scale,
+        objective_error=abs(cost - objective) / scale,
+        complementarity=complementarity(s),
+        implied_complementarity=complementarity(implied),
+    )
+    if dual_objective is not None:
+        errors["dual_objective_error"] = abs(dual - dual_objective) / scale
+    try:
+        check_cones(label, cones, s, z, implied)
+        cone_ok = True
+    except RuntimeError:
+        cone_ok = False
+    checked = cone_ok and all(0 <= v <= 1e-8 for v in errors.values())
+    return dict(checked=int(checked), cone_ok=int(cone_ok), **errors)
+
+
+def check_cones(label, cones, s, z, implied=None):
+    """Check primal and dual membership, including boundary points."""
+    norm = np.linalg.norm
+    vectors = [(s, False), (z, True)]
+    if implied is not None:
+        vectors.append((implied, False))
+    for spec, idx, kind, k, args in blocks(cones, len(s)):
+        for vector, is_dual in vectors:
+            v = vector[idx]
             if kind == "s":
                 margin = v[0] - norm(v[1:])
             elif kind == "e":
@@ -202,7 +248,6 @@ def check_cones(label, cones, s, z):
                 raise ValueError(f"Unexpected generated cone {kind}")
             if not margin >= -1e-8 * max(1., norm(v)):
                 raise RuntimeError(f"Cone violation on {label}: {spec} {is_dual=} {margin=}")
-        start = end
 
 
 def driver_payload(pp, q, a, b, specs, runs):
@@ -227,26 +272,29 @@ def solve_reference(label, specs, rust_data):
         return None
 
 
+def worst_checks(previous, current):
+    """Keep the largest error and require every repetition to pass."""
+    if previous is None:
+        return current
+    return {key: (min if key in ("checked", "cone_ok") else max)(previous[key], value)
+            for key, value in current.items()}
+
+
 def compare(child, case, opts, repeats, solve_rust=None):
     label, cones, p, q, a, b, known = case
     specs, types = zip(*cones)
     pp = np.triu(p)
     rust_data = sp.csc_matrix(pp), q, sp.csc_matrix(a), b, list(types), opts
-    # For generated cases request one solve at a time to receive the dual
-    # and slack vectors. Both solvers time only construction and solve.
     runs = repeats + 1
-    batch = runs if known is not None else 1
-    payload = driver_payload(pp, q, a, b, specs, batch)
+    child.stdin.write(driver_payload(pp, q, a, b, specs, runs))
     cpp_time, rust_time = [], []
 
-    def cpp(first):
-        if first or batch == 1:
-            child.stdin.write(payload)
+    def cpp():
         print("!", file=child.stdin, flush=True)
         line = child.stdout.readline()
         data = np.fromstring(line, dtype=float, sep=" ")
-        if len(data) != len(q) + 7 + (2 * len(b) if known is None else 0):
-            raise RuntimeError(f"Missing result on {label}: {line}")
+        if len(data) != len(q) + 7 + 2 * len(b):
+            raise RuntimeError(f"Missing result on {label}: {line[:160]}")
         return data
 
     def reference():
@@ -254,29 +302,36 @@ def compare(child, case, opts, repeats, solve_rust=None):
             return solve_rust()
         return solve_reference(label, specs, rust_data)
 
-    checked_gap = None
-    panic = False
+    check = rust_check = None
+    status = None
     for i in range(runs):
         if i % 2 == 0:
-            c = cpp(i == 0)
-            r = reference()
+            c, r = cpp(), reference()
         else:
-            r = reference()
-            c = cpp(i == 0)
-        panic |= r is None
-        if not (np.isfinite(c).all() and c[0] == 1 and max(c[3], c[4]) <= 1e-8):
+            r, c = reference(), cpp()
+        panic = r is None
+        current_status = "ReferencePanic" if panic else str(r.status)
+        if i and status != current_status:
+            raise RuntimeError(f"Inconsistent reference status on {label}")
+        status = current_status
+        if not (np.isfinite(c).all() and c[0] == 1 and c[6] > 0
+                and all(0 <= v <= 1e-8 for v in c[3:5])):
             raise RuntimeError(f"Native convergence failure on {label}: {c[:7]}")
-        if known is None:
-            checked_gap = check_generated(case, c)
-        elif not all(abs(value - known) < 1e-6 * max(1., abs(known))
-                     for value in (c[1], c[2], c[7])):
+        x, z, slack = np.split(c[7:], [len(q), len(q) + len(b)])
+        check = worst_checks(check, audit(case, x, z, slack, c[1], c[2]))
+        if not check["checked"]:
+            raise RuntimeError(f"Native KKT failure on {label} at repetition {i}: {check}")
+        if known is not None and not all(abs(v - known) < 1e-6 * max(1., abs(known))
+                                         for v in (c[1], c[2], x[0])):
             raise RuntimeError(f"Analytic optimum missed on {label}: expected {known}, got {c[:8]}")
-        if label.startswith("varied-exp-envelope-") and r.status != cb.SolverStatus.Solved:
-            raise RuntimeError(f"Reference convergence failure on {label}: {r.status}")
         if r is not None and r.status == cb.SolverStatus.Solved:
             if not (abs(c[1] - r.obj_val) <= 1e-6 * max(1., abs(r.obj_val))
-                    and max(r.r_prim, r.r_dual) <= 1e-8):
+                    and all(0 <= v <= 1e-8 for v in (r.r_prim, r.r_dual))
+                    and 0 < r.solve_time < np.inf):
                 raise RuntimeError(f"Reference comparison failed on {label} at repetition {i}")
+            rust_check = worst_checks(rust_check, audit(case, r.x, r.z, r.s, r.obj_val))
+        elif label.startswith("varied-exp-envelope-"):
+            raise RuntimeError(f"Reference convergence failure on {label}")
         if i:
             cpp_time.append(c[6])
             if r is not None:
@@ -284,22 +339,25 @@ def compare(child, case, opts, repeats, solve_rust=None):
     scaled = xdiff = None
     if not panic:
         scaled = abs(c[1] - r.obj_val) / max(1., abs(r.obj_val))
-        xdiff = np.linalg.norm(c[7:7+len(q)] - r.x) / max(1., np.linalg.norm(r.x))
-    cpp_ok = c[0] == 1 and max(c[3], c[4]) <= 1e-8
-    if known is not None:
-        cpp_ok &= abs(c[1] - known) < 1e-6 * max(1., abs(known))
-    paired = (cpp_ok and not panic and r.status == cb.SolverStatus.Solved and
-              max(r.r_prim, r.r_dual) <= 1e-8 and scaled <= 1e-6)
-    return dict(name=label, expected=known, cpp_ok=int(cpp_ok), strict_match=int(paired),
-                cpp_status=int(c[0]), rust_status="ReferencePanic" if panic else str(r.status),
+        xdiff = np.linalg.norm(x - r.x) / max(1., np.linalg.norm(r.x))
+    paired = rust_check is not None and not panic
+    verified = paired and rust_check["checked"]
+    metrics = {f"cpp_{k}": value for k, value in check.items()}
+    for key in check:
+        if key != "dual_objective_error":
+            metrics[f"rust_{key}"] = rust_check[key] if paired else None
+    return dict(name=label, expected=known, cpp_ok=check["checked"], strict_match=int(paired),
+                verified_match=int(verified), cpp_status=int(c[0]),
+                rust_status=status,
                 cpp_cost=c[1], rust_cost=None if panic else r.obj_val, scaled_cost_difference=scaled,
                 relative_x_distance=xdiff, cpp_primal=c[3], cpp_dual=c[4],
-                checked_gap=checked_gap, rust_primal=None if panic else r.r_prim,
+                checked_gap=check["bound_error"], rust_primal=None if panic else r.r_prim,
                 rust_dual=None if panic else r.r_dual,
                 cpp_iters=int(c[5]), rust_iters=None if panic else r.iterations,
                 cpp_seconds=median(cpp_time) if cpp_time else None,
                 rust_seconds=median(rust_time) if rust_time and not panic else None,
-                timing_ratio=median(cpp_time)/median(rust_time) if paired and cpp_time else None)
+                timing_ratio=median(cpp_time)/median(rust_time) if paired and cpp_time else None,
+                **metrics)
 
 
 def main():
@@ -314,8 +372,11 @@ def main():
     opts.max_threads, opts.verbose, opts.direct_solve_method = 1, False, "qdldl"
     print("Rust Clarabel", cb.__version__, "QDLDL")
     results = []
-    with subprocess.Popen([str(args.probe.resolve()), "--timing"], text=True, stdin=subprocess.PIPE,
+    with subprocess.Popen([str(args.probe.resolve()), "--full"], text=True, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE) as child, args.output.open("w", newline="") as file:
+        bits = child.stdout.readline().strip()
+        if bits not in ("32", "64"):
+            raise RuntimeError("Missing C++ target width")
         for problem, repeats in problems(args.repeats):
             row = compare(child, problem, opts, repeats)
             if not results:
@@ -338,6 +399,9 @@ def main():
             summary += f", median C++/Rust {median(timings):.3f}"
         print(name, summary)
     print("Total", len(results), "problems")
+    print(f"Independent vector checks on {bits}-bit C++",
+          sum(r["cpp_checked"] for r in results), "both solvers",
+          sum(r["verified_match"] for r in results))
     print("Rust status counts", dict(Counter(r["rust_status"] for r in results)))
     print("Maximum independent scaled gap",
           max(r["checked_gap"] for r in results if r["checked_gap"] is not None))

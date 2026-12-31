@@ -275,10 +275,20 @@ differences. When Rust reports Solved, each pair must match the QP
 cost and residual thresholds.
 The timing summaries only use strict matches.
 
-For all 282 generated problems the script independently checks both
-cone vectors and recomputes primal and dual residuals from the input.
-It also computes a dual bound by minimizing the Lagrangian with a dense
-solve, and checks the scaled objective gap against 1e-6. The Rust 0.11.1
+For all 318 cases the script independently checks the vectors returned
+by both solvers on every successful solve, including the warmup. It
+checks cone membership, normwise residuals, each scaled primal and
+stationarity equation, the objective and the gap at 1e-8. Both the
+returned and implied slack must lie in the primal cone. The sum of
+absolute inner products with the dual vector, one per cone block,
+must pass the same scaled tolerance for each slack. The independent
+objective check uses the known analytic optimum or a dual bound found
+by minimizing the Lagrangian with a dense solve. Every C++ solution
+must pass. The CSV distinguishes comparison of the two reported
+results (`strict_match`) from independent verification of both
+solutions (`verified_match`).
+
+The Rust 0.11.1
 generalized-power solver can panic on a positive-margin assertion. The
 script records this specific failure as `ReferencePanic` and prints the
 problem name. That row cannot count as a strict match or enter timing
@@ -380,15 +390,20 @@ crate for the C++ target architecture. Only the benchmark adapter uses
 Cargo. A 64-bit Python process streams the same inputs to both 32-bit
 executables. Each driver measures construction and solving internally,
 with parsing, process startup and serialization outside the timers.
-Both drivers run single-threaded QDLDL. Each case has one warmup and
-seven measured pairs, alternating which solver runs first.
+Both drivers run single-threaded QDLDL and report their pointer widths.
+Each timed case has one warmup and eight measured pairs, alternating
+which solver runs first.
 
-The CSV files named `native32*.csv` cover 14 public QPs, fourteen SOCs,
-21 exponential problems and 15 power cone problems. The comparison
-requires both solvers to return Solved, residuals at most 1e-8 and a
-scaled objective difference at most 1e-6. The full Python comparison
-continues to cover PSD (which needs BLAS and LAPACK in Rust) and
-generalized power (where Rust sometimes exits without a solution).
+The CSV files named `native32*.csv` cover 14 public QPs and 303 conic
+problems. The 14 QPs, 14 SOCs, 21 exponential and 15 power cone
+problems require both solvers to return Solved, residuals at most 1e-8
+and a scaled objective difference at most 1e-6. The remaining cases
+are 13 timed generalized power problems and 240 untimed problems
+with SOCs or generalized power cones. These may have a non-Solved Rust
+result, which excludes them from timings. The same [QP](#native-qp-audit)
+and [conic](#conic-benchmarks) vector checks apply to every pair.
+The Python wheel comparison also covers the 15 PSD problems, which
+require BLAS and LAPACK in Rust.
 
 To reproduce on Linux with a 32-bit C++ build in `build`, run
 

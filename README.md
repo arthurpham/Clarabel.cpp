@@ -351,7 +351,8 @@ bounds on 40 QPs. Linux x64 also checks the original QBEACONF and BOYD2
 inputs against converged reference solutions. For BOYD2, the reference
 normalizes the equality rows to avoid hitting its iteration limit.
 The same jobs run 318 additional conic problems, including large
-second-order and generalized power cones, and report timings by cone family.
+second-order and generalized power cones. They check both solvers'
+primal, dual and slack vectors and report timings by cone family.
 The regression workflow also checks 2,999 singular QPs with known optima
 and 2,011 nearly dependent equality systems. It independently checks both
 solvers against the original data, including each scaled constraint
@@ -368,7 +369,7 @@ The full 138-problem comparison is available through a manual workflow run.
 Windows and Linux jobs also publish repeated timing measurements against
 single-threaded Rust QDLDL. Both 32-bit and 64-bit C++ programs run as
 separate processes alongside the official 64-bit Python wheel.
-The 32-bit jobs also [compare 64 problems with a 32-bit build of the
+The 32-bit jobs also [compare 317 problems with a 32-bit build of the
 official Rust crate](benchmarks/README.md#comparing-two-32-bit-solvers).
 The [Native QP audit](benchmarks/README.md#native-qp-audit) checks all 138
 problems against matching 32-bit and 64-bit Rust executables on Linux and

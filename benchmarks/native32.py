@@ -1,4 +1,4 @@
-"""Compare 32-bit C++ against the official Rust crate built for the same target."""
+"""Compare C++ against the official Rust crate built for the same target."""
 import argparse
 import csv
 import json
@@ -10,17 +10,10 @@ from types import SimpleNamespace
 
 import clarabel
 import numpy as np
-import scipy.sparse as sp
 
 import conic
 import maros
-import timing
-
-
-def csc(matrix):
-    a = sp.csc_matrix(matrix)
-    return dict(m=a.shape[0], n=a.shape[1], colptr=a.indptr.tolist(),
-                rowval=a.indices.tolist(), nzval=a.data.tolist())
+from native_qp import measure, send_problem, solve_rust
 
 
 def cone(spec):
@@ -31,13 +24,9 @@ def cone(spec):
         return {"ExponentialConeT": []}
     if kind == "p":
         return {"PowerConeT": float(args[0])}
+    if kind == "g":
+        return {"GenPowerConeT": [list(map(float, args[1:])), int(args[0])]}
     raise ValueError(f"Unexpected benchmark cone {spec}")
-
-
-def send_problem(child, p, q, a, b, cones):
-    # Both drivers parse the same doubles before starting their timers.
-    data = [csc(p), q.tolist(), csc(a), b.tolist(), cones]
-    print(json.dumps(data, allow_nan=False), file=child.stdin, flush=True)
 
 
 def prepare(child, p, q, a, b, cones):
@@ -57,26 +46,51 @@ def prepare(child, p, q, a, b, cones):
     return solve
 
 
+def native_reference(rust):
+    (status, obj, rp, rd, iters, seconds), x, z, s = solve_rust(rust)
+    return SimpleNamespace(status=getattr(clarabel.SolverStatus, status), obj_val=obj,
+                           r_prim=rp, r_dual=rd, iterations=iters, solve_time=seconds,
+                           x=x, z=z, s=s)
+
+
+def check_width(child, bits):
+    if child.stdout.readline().strip() != str(bits):
+        raise RuntimeError(f"Expected a {bits}-bit executable")
+
+
 def compare(args, rust, cpp):
-    for label in maros.SMOKE:
+    for i, label in enumerate(maros.SMOKE):
         problem = maros.load(args.data / f"{label}.mat")
-        p, q, a, b, e = problem
-        cones = [{"ZeroConeT": e}, {"NonnegativeConeT": b.size - e}]
-        solve = prepare(rust, p, q, a, b, cones)
-        c, r, ci, ri = timing.compare(args.qp.resolve(), problem, 120., 7, solve)
-        yield "qp", label, c, r, ci, ri
-    for case, repeats in conic.problems(7):
+        with subprocess.Popen([args.qp.resolve(), "--full"], text=True, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE) as qp:
+            check_width(qp, args.bits)
+            row = measure(qp, rust, problem, i % 2, 8)
+        if qp.returncode or not row["match"]:
+            raise RuntimeError(f"Native QP comparison failed on {label}: {row}")
+        yield dict(family="qp", problem=label, cpp_seconds=row["cpp_seconds"],
+                   rust_seconds=row["rust_seconds"], cpp_iters=row["cpp_iterations"],
+                   rust_iters=row["rust_iterations"], cpp_over_rust=row["cpp_over_rust"],
+                   rust_status=row["rust_status"], match=row["match"],
+                   verified_match=row["verified_match"], cpp_checked=row["cpp_checked"],
+                   rust_checked=row["rust_checked"])
+    for case, repeats in conic.problems(8):
         label, cones, p, q, a, b, _ = case
-        # BLAS-free subset with strict convergence on the reference suite.
-        if not repeats or not all(spec[0] in ("e", "p", "s") for spec, _ in cones):
-            continue
-        solve = prepare(rust, np.triu(p), q, a, b, [cone(spec) for spec, _ in cones])
-        row = conic.compare(cpp, case, None, repeats, solve)
-        if not row["strict_match"]:
-            raise RuntimeError(f"32-bit numerical comparison failed: {row}")
-        family = label.rsplit("-", 2 if label.startswith("varied-") else 1)[0]
-        yield (family, label, row["cpp_seconds"], row["rust_seconds"],
-               row["cpp_iters"], row["rust_iters"])
+        if any(spec.startswith("d ") for spec, _ in cones):
+            continue  # Rust PSD support requires BLAS and LAPACK.
+        send_problem(rust, np.triu(p), q, a, b, [cone(spec) for spec, _ in cones])
+        row = conic.compare(cpp, case, None, repeats, lambda: native_reference(rust))
+        # Keep the original convergence gate on all 50 timed SOC,
+        # exponential and power problems. Additional problems can have
+        # a non-Solved reference status. Retain them without a time ratio.
+        if repeats and not row["strict_match"] and not label.startswith("generalized-power-"):
+            raise RuntimeError(f"Native numerical comparison failed: {row}")
+        family = label.rsplit("-", 2 if label.startswith(("varied-", "random-")) else 1)[0]
+        yield dict(family=family, problem=label, cpp_seconds=row["cpp_seconds"],
+                   rust_seconds=row["rust_seconds"], cpp_iters=row["cpp_iters"],
+                   rust_iters=row["rust_iters"], cpp_over_rust=row["timing_ratio"],
+                   rust_status=row["rust_status"], match=row["strict_match"],
+                   verified_match=row["verified_match"], cpp_checked=row["cpp_checked"],
+                   rust_checked=row["rust_checked"])
 
 
 def main():
@@ -84,24 +98,39 @@ def main():
     for key in ("rust", "qp", "conic", "data", "output"):
         parser.add_argument(key, type=Path)
     parser.add_argument("--compiler", required=True)
+    parser.add_argument("--bits", type=int, choices=(32, 64), default=32)
     args = parser.parse_args()
     pipes = dict(text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-    ratios = {}
-    with subprocess.Popen([args.rust.resolve()], **pipes) as rust, \
-            subprocess.Popen([args.conic.resolve(), "--timing"], **pipes) as cpp, \
+    rows, ratios = [], {}
+    with subprocess.Popen([args.rust.resolve(), "--full"], **pipes) as rust, \
+            subprocess.Popen([args.conic.resolve(), "--full"], **pipes) as cpp, \
             args.output.open("w", newline="") as out:
-        writer = csv.writer(out)
-        writer.writerow(["family", "problem", "cpp_seconds", "rust_seconds",
-                         "cpp_iters", "rust_iters", "cpp_over_rust"])
-        for group, label, c, r, ci, ri in compare(args, rust, cpp):
-            ratios.setdefault(group, []).append(c / r)
-            writer.writerow([group, label, c, r, ci, ri, c / r])
-            print(f"{label} C++ {c*1000:.4f} ms, Rust {r*1000:.4f} ms, ratio {c/r:.4f}, "
-                  f"C++ iterations {ci}, Rust iterations {ri}")
+        check_width(rust, args.bits)
+        check_width(cpp, args.bits)
+        for row in compare(args, rust, cpp):
+            if not rows:
+                writer = csv.DictWriter(out, fieldnames=row)
+                writer.writeheader()
+            writer.writerow(row)
+            rows.append(row)
+            ratio = row["cpp_over_rust"]
+            if ratio is not None:
+                ratios.setdefault(row["family"], []).append(ratio)
+                c, r = row["cpp_seconds"], row["rust_seconds"]
+                print(f"{row['problem']} C++ {c*1000:.4f} ms, Rust {r*1000:.4f} ms, "
+                      f"ratio {ratio:.4f}, C++ iterations {row['cpp_iters']}, "
+                      f"Rust iterations {row['rust_iters']}")
+            elif not row["match"]:
+                print(f"{row['problem']} Rust {row['rust_status']}, no timing ratio")
     if rust.returncode or cpp.returncode:
         raise RuntimeError("Benchmark driver exited unsuccessfully")
-    lines = [f"### 32-bit C++ vs 32-bit Rust 0.11.1 ({args.compiler})",
-             "", "| Family | Cases | Median C++ / Rust |", "|---|---:|---:|"]
+    if len(rows) != len(maros.SMOKE) + 303 or len({r["problem"] for r in rows}) != len(rows):
+        raise RuntimeError("Missing or repeated native comparison")
+    bits = args.bits
+    lines = [f"### {bits}-bit C++ vs {bits}-bit Rust 0.11.1 ({args.compiler})", "",
+             f"C++ passed {sum(r['cpp_checked'] for r in rows)}/{len(rows)} independent checks. "
+             f"Both solvers passed on {sum(r['verified_match'] for r in rows)} problems.",
+             "", "| Family | Timed matches | Median C++ / Rust |", "|---|---:|---:|"]
     for group, values in ratios.items():
         lines.append(f"| {group} | {len(values)} | {median(values):.4f} |")
     summary = "\n".join(lines)

@@ -5,10 +5,14 @@
 using namespace clarabel;
 using namespace Eigen;
 int main(int argc, char **argv) {
-  const bool timing = argc == 2 && std::string_view(argv[1]) == "--timing";
+  const std::string_view mode = argc == 2 ? argv[1] : "";
+  const bool full = mode == "--full";
+  const bool timing = full || mode == "--timing";
   std::ios::sync_with_stdio(false);
   std::cin.tie(nullptr);
   std::cout.precision(17);
+  if (full)
+    std::cout << 8 * sizeof(void *) << std::endl;
   int n, m, e;
   while (std::cin >> n >> m >> e) {
     int runs = 1;
@@ -82,9 +86,9 @@ int main(int argc, char **argv) {
       if (timing) {
         std::cout << r.obj_val_dual << " " << r.r_prim << " " << r.r_dual << " "
                   << r.iterations << " " << elapsed << " " << r.x.transpose();
-        // Single runs are untimed stress tests. Return both cone vectors
-        // for independent KKT checks, including when the reference fails.
-        if (runs == 1)
+        // The full audit checks both cone vectors on every repeat.
+        // Keep the compact timing protocol for paired build comparisons.
+        if (full || runs == 1)
           std::cout << " " << r.z.transpose() << " " << r.s.transpose();
       } else
         std::cout << r.r_prim << " " << r.r_dual << " " << r.obj_val_dual << " "
