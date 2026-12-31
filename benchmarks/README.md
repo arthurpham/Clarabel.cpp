@@ -300,8 +300,8 @@ Run `python benchmarks/cone_stress.py build/reference_driver` to check
 10,000 cases each for second-order, exponential, power, generalized power,
 PSD and two mixed families. The first mixed family includes second-order,
 exponential and power blocks. The other combines generalized power and
-PSD blocks with one of those three cones. Nine additional regression
-cases check normalization and recovery near singular faces.
+PSD blocks with one of those three cones. Thirteen additional regression
+cases check normalization, objective accuracy and recovery near singular faces.
 
 Use `--count` to vary the number of seeds per family. A larger run retains
 all earlier cases. The regression seeds run once even when they fall
@@ -316,10 +316,11 @@ point and a direction of unbounded descent. Curvature ranges from zero to
 Gram matrices of different ranks.
 
 Each solver is checked independently. A solution must have the expected
-full status, pass both reported and recomputed feasibility checks at 1e-8,
-and satisfy cone membership. Both objective values, their recomputed
-counterparts and complementarity must agree with the known optimum or zero
-to 1e-6 relative to the larger of one and the absolute optimum. Certificates
+full status and pass the [conic vector checks](#conic-benchmarks) at 1e-8.
+These include each scaled equation, cone membership and the sum of absolute
+cone products with both the returned slack and the slack computed as
+`b - Ax`. Each reported and recomputed objective must agree with the known
+optimum to 1e-8 relative to the larger of one and the absolute optimum. Certificates
 must satisfy the appropriate cone, unit normalization and homogeneous
 equations to 1e-8. Rust certificates are rescaled before comparison.
 Every native failure fails the job. A Rust failure is recorded separately.

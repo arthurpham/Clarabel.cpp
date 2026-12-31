@@ -1,6 +1,7 @@
 // Chordal PSD decomposition. Split sparse positive semidefinite slack into
 // a sum of clique-local PSD matrices. See also Clarabel.rs src/solver/chordal.
 #include "clarabel.hpp"
+#include "conic.hpp"
 #include <Eigen/Cholesky>
 #include <algorithm>
 #include <chrono>
@@ -255,6 +256,30 @@ template <> bool DefaultSolver<double>::solve_chordal() {
                              settings.reduced_tol_feas
                          ? SolverStatus::AlmostSolved
                          : SolverStatus::InsufficientProgress;
+  }
+  // Shared entries are accumulated across cliques. Check the original
+  // equations and cone blocks after restoring the full solution.
+  if (stats.status == SolverStatus::Solved) {
+    const double scale = std::max(
+        1., std::min(std::abs(stats.cost_primal), std::abs(stats.cost_dual)));
+    const double gap =
+        std::max(settings.tol_gap_abs, settings.tol_gap_rel * scale);
+    if (!verify_equations(stats, P * x, A.transpose() * z, false) ||
+        !detail::ConeSystem::verify(
+            cone_specs, s, z, b - A * x, settings.tol_feas, gap,
+            settings.chordal_decomposition_complete_dual)) {
+      // Preserve the work already charged to both budgets. Never
+      // restart after exposing a solve to a termination callback.
+      if (!termination_callback && !settings.verbose &&
+          stats.iterations < settings.max_iter &&
+          elapsed() < settings.time_limit) {
+        const auto used = stats.iterations;
+        stats = {};
+        stats.iterations = used;
+        return false;
+      }
+      stats.status = SolverStatus::AlmostSolved;
+    }
   }
   stats.solve_time = elapsed();
   return true;

@@ -32,6 +32,9 @@ struct ConeSystem {
   std::vector<Eigen::MatrixXd> values;
   bool asymmetric = false, dual = false, onlyExponential = true;
   bool onlyPower = true;
+  static bool verify(const std::vector<SupportedConeT<>> &cones, const V &s,
+                     const V &z, const V &implied, double tol, double gap,
+                     bool completePSD = true);
   static bool nonlinearDualInterior(const std::vector<SupportedConeT<>> &cones,
                                     const V &z);
   void setup(const std::vector<SupportedConeT<>> &, M &A, V &b, V &e, V &h,

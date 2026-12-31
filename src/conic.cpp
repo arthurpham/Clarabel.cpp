@@ -24,7 +24,102 @@ double lorentzProduct(Eigen::Ref<const V> x, Eigen::Ref<const V> y) {
     dot.add(-x[i], y[i]);
   return dot.value();
 }
+
+// Test closed cone membership in input units. An IPM slack can be
+// strictly interior while b - Ax is on or outside the boundary.
+bool member(const SupportedConeT<> &spec, Eigen::Ref<const V> v, double tol,
+            bool dual) {
+  const double eps = tol * std::max(1., v.norm());
+  if (!std::isfinite(eps))
+    return false;
+  switch (spec.kind) {
+  case ConeKind::SecondOrder:
+    return v[0] + eps >= v.tail(v.size() - 1).norm();
+  case ConeKind::Exponential: {
+    // Map the dual to (-v, -u, e*w) and compare in log space.
+    const double x = dual ? -v[1] : v[0];
+    const double y = dual ? -v[0] : v[1];
+    const double z = dual ? std::exp(1.) * v[2] : v[2];
+    if (y <= 0)
+      return y >= -eps && z >= -eps && x <= eps;
+    return z + eps > 0 && x <= y * Barrier::logRatio(z + eps, y);
+  }
+  case ConeKind::Power:
+  case ConeKind::GenPower: {
+    const int k = spec.alpha.size();
+    double logProduct = 0.;
+    for (int j = 0; j < k; ++j) {
+      const double a = spec.alpha[j], h = v[j];
+      if (h < -(dual ? a * eps : eps))
+        return false;
+      if (h <= 0)
+        logProduct = -std::numeric_limits<double>::infinity();
+      else
+        logProduct += a * (dual ? Barrier::logRatio(h, a) : std::log(h));
+    }
+    const double radius = v.tail(v.size() - k).norm();
+    return radius <= eps || logProduct >= std::log(radius - eps);
+  }
+  case ConeKind::PSDTriangle: {
+    auto matrix = psd::unpack<psd::D>(v, int(spec.order));
+    matrix.diagonal().array() += eps;
+    Eigen::LLT<D> chol(matrix);
+    if (chol.info() == Eigen::Success &&
+        chol.matrixLLT().diagonal().allFinite())
+      return true;
+    // At zero tolerance the matrix may be singular, including the
+    // all-zero matrix. A failed Cholesky test is then inconclusive.
+    if (eps != 0)
+      return false;
+    Eigen::SelfAdjointEigenSolver<D> eig(matrix, Eigen::EigenvaluesOnly);
+    return eig.info() == Eigen::Success && eig.eigenvalues().minCoeff() >= 0;
+  }
+  default:
+    return true;
+  }
+}
 } // namespace
+
+bool ConeSystem::verify(const std::vector<SupportedConeT<>> &cones, const V &s,
+                        const V &z, const V &implied, double tol, double gap,
+                        bool completePSD) {
+  // Coordinates can cancel within a cone's inner product, not
+  // between distinct blocks or individual nonnegative rows.
+  double products = 0., returned = 0.;
+  int i = 0;
+  for (const auto &spec : cones) {
+    const int n = int(spec.dim);
+    if (!n)
+      continue;
+    if (spec.kind == ConeKind::Zero) {
+      if (!s.segment(i, n).isZero(0))
+        return false;
+    } else {
+      const auto a = s.segment(i, n), b = z.segment(i, n),
+                 c = implied.segment(i, n);
+      if (spec.kind == ConeKind::Nonnegative) {
+        for (int k = 0; k < n; ++k) {
+          if (a[k] < 0 || b[k] < 0)
+            return false;
+          products += std::abs(c[k] * b[k]);
+          returned += std::abs(a[k] * b[k]);
+        }
+      } else {
+        products += std::abs(c.dot(b));
+        returned += std::abs(a.dot(b));
+        // An explicitly incomplete PSD multiplier is only specified
+        // on clique entries. The primal and other dual blocks are full.
+        const bool partial = spec.kind == ConeKind::PSDTriangle && !completePSD;
+        if (!member(spec, c, tol, false) || !member(spec, a, tol, false) ||
+            (!partial && !member(spec, b, tol, true)))
+          return false;
+      }
+    }
+    i += n;
+  }
+  return products <= gap && returned <= gap;
+}
+
 // For a primal certificate only the nonnegative rows need sign constraints
 // in the projection. Reject a correction that leaves any other dual cone.
 bool ConeSystem::nonlinearDualInterior(

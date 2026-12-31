@@ -118,13 +118,14 @@ template <class T = double> class DefaultSolver {
   bool recover_equalities();
   bool solve_small_equalities();
   bool solve_small_active();
+  bool solve_linear_slices(double alreadyElapsed);
   bool solve_envelopes(double alreadyElapsed);
   bool polish_active(double alreadyElapsed);
   bool solve_reduced_tails(double alreadyElapsed);
   bool run_reduced(DefaultSolver &sub, double elapsed);
   bool check_qp_solution(const V &px, const V &ax, const V &atz, double tau,
                          double costScale);
-  bool verify_qp_result(const DefaultInfo<T> &info, const V &px, const V &atz,
+  bool verify_equations(const DefaultInfo<T> &info, const V &px, const V &atz,
                         bool active) const;
   bool accept_reduced(const DefaultInfo<T> &info, const V &px, const V &ax,
                       bool active = false);
@@ -252,6 +253,7 @@ template <> bool DefaultSolver<double>::qp_certificate(bool equalities);
 template <> bool DefaultSolver<double>::recover_equalities();
 template <> bool DefaultSolver<double>::solve_small_equalities();
 template <> bool DefaultSolver<double>::solve_small_active();
+template <> bool DefaultSolver<double>::solve_linear_slices(double);
 template <> bool DefaultSolver<double>::solve_envelopes(double);
 template <> bool DefaultSolver<double>::polish_active(double);
 template <> bool DefaultSolver<double>::solve_reduced_tails(double);
@@ -260,7 +262,7 @@ template <>
 bool DefaultSolver<double>::check_qp_solution(const V &, const V &, const V &,
                                               double, double);
 template <>
-bool DefaultSolver<double>::verify_qp_result(const DefaultInfo<> &, const V &,
+bool DefaultSolver<double>::verify_equations(const DefaultInfo<> &, const V &,
                                              const V &, bool) const;
 template <>
 bool DefaultSolver<double>::accept_reduced(const DefaultInfo<> &, const V &,
