@@ -429,6 +429,30 @@ void checkRetryScale() {
     throw std::runtime_error("cone retry contaminated an independent pivot");
 }
 
+// On this rank-one Hessian the usual retry shift rounds away on both
+// diagonals. Starting recovery at that shift should give the same
+// direction as reaching it from below, even with no refinement.
+void checkRecoveryShift() {
+  const double large = std::ldexp(1., 28);
+  M P = Eigen::Matrix2d::Constant(large).sparseView(), A(0, 2);
+  const V rhs = (V(2) << 1., -1.).finished();
+  auto direction = [&](double reg) {
+    DefaultSettings<> settings;
+    settings.iterative_refinement_enable = false;
+    settings.static_regularization_constant = reg;
+    settings.static_regularization_proportional = 0.;
+    DefaultInfo<> info;
+    KKT kkt(P, A, settings, info);
+    kkt.factor(V(0), {}, true);
+    return kkt.solve(rhs);
+  };
+  const V expected =
+      direction(8 * std::sqrt(std::numeric_limits<double>::epsilon()));
+  for (double shift : {1e-10, KKT::retryShift, 1.25 * KKT::retryShift})
+    if (!direction(shift).isApprox(expected, 1e-12))
+      throw std::runtime_error("recovery skipped a cancelled pivot");
+}
+
 // An inactive inequality can dominate the matrix norm. Its diagonal
 // must not allow a large residual on a separate, weak primal pivot.
 void checkRefinementScale() {
@@ -886,6 +910,7 @@ int main() {
   checkWideRowScaling();
   checkWeakEquations();
   checkRetryScale();
+  checkRecoveryShift();
   checkRefinementScale();
   checkFactorColumns();
   checkInterruptedColumns();

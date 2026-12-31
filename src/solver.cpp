@@ -120,7 +120,8 @@ void detail::validate_settings(const DefaultSettings<> &opt) {
 }
 template <>
 DefaultSolver<double>::Retry
-DefaultSolver<double>::solve_ipm(IpmMode, double, const DefaultSettings<> &);
+DefaultSolver<double>::solve_ipm(IpmMode, double, const DefaultSettings<> &,
+                                 bool);
 template <> void DefaultSolver<double>::solve() { solve_impl(true); }
 template <> void DefaultSolver<double>::solve_impl(bool original) {
   auto start = std::chrono::steady_clock::now();
@@ -269,7 +270,7 @@ template <> void DefaultSolver<double>::solve_impl(bool original) {
   // the time budget and never replay an observed initial iterate.
   const auto mode = !termination_callback && !o.verbose ? IpmMode::Automatic
                                                         : IpmMode::Standard;
-  auto next = solve_ipm(mode, elapsed(), o);
+  auto next = solve_ipm(mode, elapsed(), o, original);
   if (next == Retry::Ordering) {
     if (elapsed() >= o.time_limit) {
       I.status = Status::MaxTime;
@@ -279,7 +280,7 @@ template <> void DefaultSolver<double>::solve_impl(bool original) {
     const auto count = I.iterations;
     I = {};
     I.iterations = count;
-    next = solve_ipm(IpmMode::Standard, elapsed(), o);
+    next = solve_ipm(IpmMode::Standard, elapsed(), o, original);
   }
   // Standard primal-dual steps cannot produce an infeasibility
   // certificate. If they stall, release the factorization before
@@ -289,7 +290,7 @@ template <> void DefaultSolver<double>::solve_impl(bool original) {
     const auto count = I.iterations;
     I = {};
     I.iterations = count + 1;
-    next = solve_ipm(IpmMode::Standard, elapsed(), o);
+    next = solve_ipm(IpmMode::Standard, elapsed(), o, original);
   }
   // Keep the iteration and time budgets across recovery attempts. A
   // second stall can require scaling the RHS on QPs or geometric
@@ -299,6 +300,7 @@ template <> void DefaultSolver<double>::solve_impl(bool original) {
   // accuracy needed by the next scaling. Leave room for a shorter step
   // on the final small-system retry.
   const double dampedStep = small ? .8 : .95;
+  bool keepRetryShift = false;
   for (int pass = 0; (small || next == Retry::Recovery) && pass < 2 &&
                      I.iterations < o.max_iter && elapsed() < o.time_limit;
        ++pass) {
@@ -354,10 +356,14 @@ template <> void DefaultSolver<double>::solve_impl(bool original) {
     const bool stalledRay =
         !termination_callback && !o.verbose && previous.ktratio > 1.;
     if (!conic && previous.iterations >= stallThreshold &&
-        (weakPrimal || stalledRay) &&
-        o.static_regularization_enable && o.dynamic_regularization_enable)
+        (keepRetryShift || weakPrimal || stalledRay) &&
+        o.static_regularization_enable && o.dynamic_regularization_enable) {
+      // Changing the RHS scaling on the last attempt should not undo
+      // the pivot safeguard selected on the first attempt.
+      keepRetryShift = true;
       retry.static_regularization_constant =
           std::max(o.static_regularization_constant, KKT::retryShift);
+    }
     // When multiple cone faces are active, even moderate differences
     // in the equilibration factors can magnify cancellation. Retry in
     // original units while retaining the same termination tolerances.
@@ -381,7 +387,7 @@ template <> void DefaultSolver<double>::solve_impl(bool original) {
       }
     }
     const auto attempt = pass && !conic ? IpmMode::ScaleRhs : IpmMode::Recovery;
-    const auto result = solve_ipm(attempt, elapsed(), retry);
+    const auto result = solve_ipm(attempt, elapsed(), retry, original);
     if (!conic)
       next = result;
     // Only the local attempt reached its limit. The outer loop still
@@ -422,7 +428,7 @@ template <> void DefaultSolver<double>::solve_impl(bool original) {
 template <>
 DefaultSolver<double>::Retry
 DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
-                                 const DefaultSettings<> &o) {
+                                 const DefaultSettings<> &o, bool original) {
   const auto start = std::chrono::steady_clock::now();
   auto elapsed = [&] {
     return alreadyElapsed +
@@ -759,7 +765,10 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
       if (meetsTolerance(o.tol_feas, o.tol_gap_abs, o.tol_gap_rel)) {
         if (productCheck(o.tol_feas) && rowCheck(o.tol_feas) &&
             (conic || std::max(primal, dual) <= o.tol_feas ||
-             check_qp_solution(px, ax, atz, tau, sc.cost))) {
+             check_qp_solution(px, ax, atz, tau, sc.cost)) &&
+            // Reduced QPs can have a shifted objective and tighter
+            // internal tolerances. Check the restored problem instead.
+            (!mixed || !original || verify_qp_result(I, px, atz, false))) {
           I.status = Status::Solved;
           break;
         }

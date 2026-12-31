@@ -932,8 +932,11 @@ public:
     // An unexpected pivot sign can signal cancellation in a nearly
     // singular Schur complement. Retry with a stronger signed shift
     // before replacing individual pivots. Refinement still uses K.
+    const double recoveryShift =
+        8 * std::sqrt(std::numeric_limits<double>::epsilon());
     const bool retry = opt.static_regularization_enable &&
-                       opt.dynamic_regularization_enable && reg < retryShift;
+                       opt.dynamic_regularization_enable &&
+                       reg < (recovery ? recoveryShift : retryShift);
     if (!factorNumeric(reg, retry)) {
       perturbed = true;
       if (normwise)
@@ -943,9 +946,11 @@ public:
       // retry still loses the expected pivot sign, raise the signed shift
       // above sqrt(eps) before allowing individual pivot replacements.
       const bool tryAgain = recovery || (blocks.empty() && h.isZero(0));
-      if (!factorNumeric(retryShift, tryAgain, !blocks.empty()))
-        factorNumeric(8 * std::sqrt(std::numeric_limits<double>::epsilon()),
-                      false);
+      // Row-scaled recovery may already start at or above retryShift.
+      // A cancelled pivot there still needs the stronger fallback.
+      if (reg >= retryShift ||
+          !factorNumeric(retryShift, tryAgain, !blocks.empty()))
+        factorNumeric(recoveryShift, false);
     }
   }
 

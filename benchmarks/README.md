@@ -403,6 +403,33 @@ python benchmarks/native32.py build-rust/i686-unknown-linux-gnu/release/clarabel
 On Windows use the Rust target `i686-pc-windows-msvc`, the corresponding
 `.exe` paths and the Visual Studio `Release` directory for both C++ drivers.
 
+## Singular QP tests
+
+Build with `CLARABEL_REFERENCE_TESTS=ON` and install the Python dependencies
+used for the reference comparisons.
+
+```sh
+python benchmarks/singular.py build/reference_driver --output singular.csv
+```
+
+The script checks 2,999 QPs with known optima, 2,011 nearly dependent
+equality systems and 428 LPs and QPs with varying rank and row scaling.
+The last group uses the first 100 MT19937 seeds and 328 additional
+regressions and controls. Each instance has a zero or Gram Hessian
+and a known complementary primal and dual pair. All generated values,
+including the optimal cost, have exact binary64 representations.
+
+For these 428 cases the verifier converts inputs and solutions to
+rational numbers before computing errors. It requires `Solved`, correct
+slack and multiplier signs, both reported residuals at most 1e-8 and
+each original scaled equation within 1e-8. It checks the optimal cost,
+both reported costs, the gap, the individual terms of
+`x' (Px + q + A'z) - z' (Ax - b)` and the sum of absolute complementarity
+products against `1e-8 * max(1, abs(optimum))`. The complementarity test
+uses both the returned slack and the slack computed from `b - A*x` on
+inequalities. This catches small constraint errors amplified by large
+multipliers. The CSV records each solver's results separately.
+
 ## Equality stress tests
 
 Build with `CLARABEL_REFERENCE_TESTS=ON` as above. No external problem data

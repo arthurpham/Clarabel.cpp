@@ -1,5 +1,6 @@
 """Generate singular QPs with a known optimum and verify both solvers."""
 import argparse
+from fractions import Fraction
 from itertools import product
 import csv
 from pathlib import Path
@@ -119,6 +120,145 @@ def equalities():
         yield data, np.array([2.**h])
 
 
+# Mixed QPs with flat directions or strongly scaled rows. These seeds
+# exposed stalled solves, inaccurate gaps and errors in complementarity.
+# Include seed 666988 to also guard a successful scaling retry.
+FLAT_REGRESSIONS = (
+    2277, 3807, 4859, 18041, 22109, 22133, 24387, 25547, 26272, 43979, 45119, 45625, 46229,
+    56516, 60263, 61901, 67461, 70319, 74669, 78155, 78218, 78246, 82477, 84053, 89399,
+    92513, 96688, 99656, 110876, 115313, 115652, 123113, 126539, 129684, 137555, 138104,
+    148288, 149577, 153551, 153635, 160520, 165569, 178251, 189434, 192449, 212963, 218129,
+    220283, 222926, 223193, 229166, 233882, 243203, 244379, 244409, 244439, 254357, 254854,
+    255160, 260127, 260427, 260997, 263603, 272186, 279335, 279448, 281393, 282099, 283259,
+    284668, 285960, 288293, 293000, 295091, 297119, 300798, 301258, 301733, 303622, 315268,
+    316222, 319874, 322656, 322853, 324771, 329967, 331460, 332243, 340145, 340180, 353899,
+    355616, 364366, 364659, 374699, 376499, 383084, 383877, 396381, 401032, 406343, 406789,
+    414659, 416609, 423569, 427337, 429614, 430478, 432089, 436240, 444502, 446747, 451799,
+    455308, 455723, 458332, 458716, 463439, 468959, 468988, 471568, 472343, 487762, 487925,
+    495029, 505979, 510121, 511709, 520140, 531866, 532169, 538319, 538829, 543749, 552128,
+    558929, 563908, 565535, 575729, 578818, 580043, 580439, 582557, 584321, 585416, 586851,
+    603622, 603749, 605645, 613549, 621628, 622439, 624772, 625109, 627746, 633569, 640318,
+    643949, 644457, 645267, 646259, 649611, 657088, 665515, 665669, 666053, 666988, 667394,
+    672475, 677189, 680786, 689876, 693593, 695231, 703534, 717989, 718018, 723839, 730913,
+    741629, 747719, 749234, 753947, 764476, 766859, 771359, 771842, 776064, 779062, 780071,
+    782996, 788579, 791452, 795803, 795928, 801457, 812224, 815993, 822269, 825838, 825989,
+    828140, 831419, 833866, 835948, 838640, 838703, 839812, 842687, 847461, 854969, 856169,
+    857825, 863873, 866729, 871583, 872480, 872669, 883347, 885019, 890240, 890538, 893936,
+    896549, 911639, 911663, 913673, 916234, 920762, 927287, 932818, 933568, 934913, 935609,
+    937737, 938272, 941459, 941759, 941942, 945558, 950336, 950729, 960179, 960269, 971174,
+    973717, 973793, 977848, 985649,
+)
+
+LINEAR_REGRESSIONS = (
+    4274, 4617, 6082, 7920, 11854, 12386, 12631, 16027, 18212, 22669, 26795, 28562, 33292,
+    34730, 35212, 37144, 37800, 38549, 40665, 42605, 45541, 46506, 51585, 54152, 54749, 55949,
+    57670, 59861, 64441, 66088, 66829, 66838, 67051, 71247, 76925, 82623, 82849, 91106, 97629,
+    373378,
+)
+
+WIDE_REGRESSIONS = (
+    682, 1790, 3323, 4006, 4199, 4768, 6704, 7841, 11084, 11903, 13618, 15506, 16349, 16619,
+    17075, 20369, 20387, 22019, 22108, 23536, 24509, 24719, 25670, 27419,
+)
+
+LARGER_REGRESSIONS = (
+    320, 1719, 1871, 2306, 5153, 5306, 5873, 6089, 7103, 7376, 7516, 8716, 9209, 9328, 9562,
+)
+
+EXACT_SEEDS = {"flat": (*range(100), *FLAT_REGRESSIONS), "linear": LINEAR_REGRESSIONS,
+               "wide": WIDE_REGRESSIONS, "larger": LARGER_REGRESSIONS}
+
+
+def flat_problem(seed, family="flat"):
+    """Construct an exactly representable optimum of a linear or quadratic problem."""
+    # Use raw MT19937 draws so the inputs match a C++ implementation.
+    rng = np.random.RandomState(seed)
+
+    def draw(n):
+        return int(rng.randint(0, 2**32, dtype=np.uint32)) % n
+
+    def small():
+        return (draw(17) - 8) * .25
+
+    if family == "larger":
+        n = 48 + draw(81)
+        m = 129 - n + draw(96)
+    elif family == "wide":
+        n = 2 + draw(63)
+        m = 65 - n + draw(64)
+    else:
+        n = 1 + draw(32)
+        m = 1 + draw(64 - n)
+    e = draw(min(m, n + 1))
+    kind, spread = seed % 6, 3 * ((seed // 6) % 5)
+    rank = 1 + draw(n) if kind in (2, 4) else n
+    h, a = np.zeros((rank, n)), np.zeros((m, n))
+    x, z, s = np.empty(n), np.empty(m), np.zeros(m)
+    for j in range(n):
+        x[j] = small()
+        if j >= rank:
+            continue
+        h[j, j] = 2.**(draw(7) - 3)
+        if kind in (1, 2, 4):
+            for k in range(j+1, n):
+                if not draw(3):
+                    h[j, k] = small()
+    for i in range(m):
+        z[i] = small()
+        if i >= e and z[i] <= 0.:
+            z[i] = 0.
+            s[i] = 0. if kind == 5 and not draw(3) else 2.**(draw(9) - 4)
+        if i < e or kind <= 2:
+            for j in range(n):
+                if draw(n) < 3:
+                    a[i, j] = small()
+        sign = 1. if draw(2) else -1.
+        a[i, draw(n)] = sign
+        factor = 2.**(draw(2 * spread + 1) - spread)
+        a[i] *= factor
+        z[i] /= factor
+        s[i] *= factor
+    # The cost enforces stationarity at the complementary witness.
+    p = np.zeros((n, n)) if family == "linear" else h.T @ h
+    b = a @ x + s
+    q = -p @ x - a.T @ z
+    optimum = x @ (.5 * p @ x + q)
+    data = p, q, a, b, e, optimum
+    # Check the constructed witness itself before comparing any solver.
+    # These inputs are dyadic, so every identity must hold exactly.
+    passed, error = exact_check(data, True, 0., 0., x, z, s, optimum, optimum)
+    if not passed or error != 0.:
+        raise RuntimeError(f"Invalid optimality witness for {family} seed {seed}")
+    return data
+
+
+def exact_check(data, solved, rp, rd, x, z, s, objective, dual_objective):
+    """Use exact rationals for the binary64 inputs and returned solution."""
+    p, q, a, b, e, optimum = data
+    if not (solved and 0 <= rp <= 1e-8 and 0 <= rd <= 1e-8 and
+            np.isfinite([objective, dual_objective]).all() and
+            all(np.isfinite(v).all() for v in (x, z, s))):
+        return False, None
+    to_fraction = np.vectorize(Fraction, otypes=[object])
+    p, q, a, b, x, z, s = (to_fraction(v) for v in (p, q, a, b, x, z, s))
+    if any(s[:e]) or any(s[e:] < 0) or any(z[e:] < 0):
+        return False, None
+    px, ax = p @ x, a @ x
+    gradient = px + q + a.T @ z
+    quad = (x @ px) / 2
+    cost, dual = quad + q @ x, -quad - b @ z
+    scale = max(1, abs(Fraction(optimum)))
+    rows = np.maximum(1, abs(a) @ abs(x) + abs(b))
+    cols = np.maximum(1, abs(p) @ abs(x) + abs(q) + abs(a.T) @ abs(z))
+    worst = max(abs(cost - Fraction(optimum)) / scale, abs(cost - dual) / scale,
+                abs(cost - Fraction(objective)) / scale,
+                abs(dual - Fraction(dual_objective)) / scale,
+                max(abs(ax + s - b) / rows), max(abs(gradient) / cols),
+                abs(x @ gradient) / scale, abs(z @ (ax - b)) / scale,
+                sum(abs(s * z)) / scale, sum(abs((ax - b)[e:] * z[e:])) / scale)
+    return worst <= Fraction(1, 10**8), float(worst)
+
+
 def check(data, solved, rp, rd, x, z, s):
     p, q, a, b, e, optimum = data
     if not (solved and 0 <= rp <= 1e-8 and 0 <= rd <= 1e-8):
@@ -148,7 +288,7 @@ def check(data, solved, rp, rd, x, z, s):
     return bool(worst <= 1e-6), float(worst)
 
 
-def compare(driver, data, settings, expected=None):
+def compare(driver, data, settings, expected=None, exact=False):
     p, q, a, b, e, optimum = data
     n, m = len(q), len(b)
     values = np.concatenate((p.T.ravel(), a.T.ravel(), q, b))
@@ -158,12 +298,17 @@ def compare(driver, data, settings, expected=None):
     if row.size != 7 + n + 2 * m:
         raise RuntimeError("Missing or incomplete native result")
     x, z, s = np.split(row[7:], [n, n + m])
-    cpp = check(data, row[0] == 1, row[3], row[4], x, z, s)
     cones = [clarabel.ZeroConeT(e), clarabel.NonnegativeConeT(m - e)]
     ref = clarabel.DefaultSolver(csc_matrix(np.triu(p)), q, csc_matrix(a),
                                  b, cones, settings).solve()
-    rust = check(data, ref.status == clarabel.SolverStatus.Solved,
+    native = (data, row[0] == 1, row[3], row[4], x, z, s)
+    reference = (data, ref.status == clarabel.SolverStatus.Solved,
                  ref.r_prim, ref.r_dual, ref.x, ref.z, ref.s)
+    if exact:
+        cpp = exact_check(*native, row[1], row[2])
+        rust = exact_check(*reference, ref.obj_val, ref.obj_val_dual)
+    else:
+        cpp, rust = check(*native), check(*reference)
     if expected is not None:
         def variables(result, values):
             diff = np.abs(np.asarray(values)[-len(expected):] - expected)
@@ -188,15 +333,19 @@ def main():
         writer.writerow(["family", "index", "optimum", "cpp_pass", "cpp_error",
                          "cpp_status", "cpp_cost", "rust_pass", "rust_error",
                          "rust_status", "rust_cost"])
-        for family in (*FAMILIES, "parallel"):
+        for family in (*FAMILIES, "parallel", *EXACT_SEEDS):
             cpp = rust = 0
-            indices = (*range(270), *REGRESSIONS.get(family, ()))
-            cases = (enumerate(equalities()) if family == "parallel" else
-                     ((i, (problem(family, i), None)) for i in indices))
+            if family in EXACT_SEEDS:
+                cases = ((i, (flat_problem(i, family), None)) for i in EXACT_SEEDS[family])
+            elif family == "parallel":
+                cases = enumerate(equalities())
+            else:
+                indices = (*range(270), *REGRESSIONS.get(family, ()))
+                cases = ((i, (problem(family, i), None)) for i in indices)
             count = 0
             for i, (data, expected) in cases:
                 count += 1
-                result = compare(driver, data, settings, expected)
+                result = compare(driver, data, settings, expected, exact=family in EXACT_SEEDS)
                 writer.writerow([family, i, *result])
                 cpp += result[1]
                 rust += result[5]
