@@ -553,6 +553,45 @@ void weakControlEqualities() {
         "weak control objective");
 }
 
+// A constrained variable has zero curvature, so the first diagonal
+// requires a row interchange. Check both sides of the compact KKT limit
+// and the fallback for a badly scaled but independent equation.
+void compactEqualities() {
+  constexpr int m = 12;
+  for (int n : {20, 21}) {
+    M P(n, n), A(m, n);
+    for (int j = 1; j < n; ++j)
+      P.insert(j, j) = 2.;
+    P.insert(3, 5) = -.25;
+    P.insert(5, 3) = -.25;
+    for (int i = 0; i < m; ++i) {
+      A.insert(i, i) = 1.;
+      A.insert(i, m + i % (n - m)) = .5;
+    }
+    const V x = V::LinSpaced(n, -2., 2.), z = V::LinSpaced(m, -.5, .5);
+    for (bool scaled : {false, true}) {
+      if (scaled) {
+        A.coeffRef(0, 0) *= 0x1p-30;
+        A.coeffRef(0, m) *= 0x1p-30;
+      }
+      const V q = -P * x - A.transpose() * z, b = A * x;
+      DefaultSolver<> solver(P, q, A, b, {ZeroConeT<>(m)});
+      solver.solve();
+      const auto r = solver.solution();
+      const auto info = solver.info().linsolver;
+      const bool compact = n + m == 32 && !scaled;
+      const size_t nnz = compact ? P.nonZeros() + 2 * A.nonZeros()
+                                 : A.nonZeros();
+      check(r.status == Status::Solved && r.iterations == 0 &&
+                info.name == "lu" && info.nnzA == nnz &&
+                (r.x - x).norm() < 1e-10 && r.s.isZero(0.) &&
+                (A * r.x - b).norm() < 1e-12 &&
+                (P * r.x + q + A.transpose() * r.z).norm() < 1e-12,
+            "compact equality solve or scaled basis fallback");
+    }
+  }
+}
+
 // Rank-two curvature leaves a singular KKT system even after imposing
 // the equality. The feasible point (-1, 0, 0, 0, -1) minimizes the cost.
 void singularEquality() {
@@ -1481,6 +1520,7 @@ int main() {
   homogeneousPresolve();
   unpenalizedDirection();
   weakControlEqualities();
+  compactEqualities();
   singularEquality();
   extremeEqualities();
   presolve();
