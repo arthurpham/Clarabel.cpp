@@ -1,0 +1,99 @@
+name: Measure sparse factor storage and substitution
+on:
+  push:
+    branches: [perf/compact-factor]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        tool: [MSVC32, Clang64]
+        variant: [base, pack, slot, raw, both, old]
+        exclude:
+          - {tool: MSVC32, variant: raw}
+          - {tool: MSVC32, variant: both}
+          - {tool: MSVC32, variant: old}
+          - {tool: Clang64, variant: slot}
+    runs-on: windows-2022
+    timeout-minutes: 18
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.variant == 'old' && 'f0900bb22dfa893178e48c9ab1ba19c747dcf6f5' || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install cmeel-eigen==3.4.1
+          prefix=$(python -c 'import sysconfig, pathlib; print((pathlib.Path(sysconfig.get_path("purelib")) / "cmeel.prefix").as_posix())')
+          case ${{ matrix.tool }} in
+            MSVC32) target=(-A Win32); bits=32 ;;
+            Clang64) target=(-A x64 -T ClangCL); bits=64 ;;
+          esac
+          if [[ "${{ matrix.variant }}" != old ]]; then
+            python variants.py
+            cp "variants/${{ matrix.variant }}.hpp" src/kkt.hpp
+          fi
+          cmake -S . -B build "${target[@]}" -DCMAKE_PREFIX_PATH="$prefix" -DCMAKE_BUILD_TYPE=Release -DCLARABEL_EXPECTED_BITS="$bits" -DCLARABEL_REFERENCE_TESTS=ON
+          cmake --build build --parallel 3 --config Release --target benchmark_driver reference_driver kkt_tests
+          ctest --test-dir build -C Release -R '^kkt$' --output-on-failure
+      - uses: actions/upload-artifact@v4
+        with:
+          name: drivers-${{ matrix.tool }}-${{ matrix.variant }}
+          path: build/Release/*driver.exe
+          retention-days: 5
+  measure:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        tool: [MSVC32, Clang64]
+        replica: [1, 2, 3]
+    runs-on: windows-2022
+    timeout-minutes: 15
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      OMP_NUM_THREADS: 1
+      MKL_NUM_THREADS: 1
+      PYTHONUTF8: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: drivers-${{ matrix.tool }}-*
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52164635990
+          name: candidate-windows-2022-32
+          path: bin
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Time the builds in balanced alternating order
+        run: |
+          echo "CPU $(powershell.exe -NoProfile -Command '(Get-CimInstance Win32_Processor).Name' | head -1)"
+          python -m pip install clarabel==0.11.1 numpy==2.2.6 scipy==1.15.3
+          for dir in drivers-${{ matrix.tool }}-*; do mv "$dir" "${dir#drivers-${{ matrix.tool }}-}"; done
+          mv bin/data data
+          case ${{ matrix.tool }} in
+            MSVC32) python -u benchmarks/time_variants.py 48 base pack slot ;;
+            Clang64) python -u benchmarks/time_variants.py 48 base old pack raw both ;;
+          esac
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ratios-${{ matrix.tool }}-${{ matrix.replica }}
+          path: ratios.csv
