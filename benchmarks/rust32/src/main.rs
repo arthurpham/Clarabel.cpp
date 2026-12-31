@@ -13,9 +13,18 @@ type Problem = (
 );
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    assert_eq!(usize::BITS, 32, "expected a 32-bit Rust executable");
+    // The full QP audit requests primal, dual and slack vectors and
+    // verifies the target width. Keep the 32-bit smoke protocol intact.
+    let full = std::env::args().nth(1).as_deref() == Some("--full");
+    if !full {
+        assert_eq!(usize::BITS, 32, "expected a 32-bit Rust executable");
+    }
     let mut data: Option<Problem> = None;
     let mut stdout = io::stdout().lock();
+    if full {
+        writeln!(stdout, "{}", usize::BITS)?;
+        stdout.flush()?;
+    }
     for line in io::stdin().lock().lines() {
         let line = line?;
         if line != "!" {
@@ -44,7 +53,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             seconds,
             &s.x,
         );
-        writeln!(stdout, "{}", serde_json::to_string(&row)?)?;
+        if full {
+            writeln!(stdout, "{}", serde_json::to_string(&(row, &s.z, &s.s))?)?;
+        } else {
+            writeln!(stdout, "{}", serde_json::to_string(&row)?)?;
+        }
         stdout.flush()?;
     }
     Ok(())

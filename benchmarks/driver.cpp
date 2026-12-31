@@ -27,6 +27,10 @@ int main(int argc, char **argv) {
   std::ios::sync_with_stdio(false);
   std::cin.tie(nullptr);
   std::cin.exceptions(std::ios::failbit | std::ios::badbit);
+  const std::string_view mode = argc == 2 ? argv[1] : "";
+  const bool full = mode == "--full";
+  if (full)
+    std::cout << 8 * sizeof(void *) << '\n' << std::flush;
   int n, m, e;
   std::cin >> n >> m >> e;
   auto P = readMatrix(n, n);
@@ -40,7 +44,7 @@ int main(int argc, char **argv) {
       clarabel::ZeroConeT<>(e), clarabel::NonnegativeConeT<>(m - e)};
   // In streaming mode each line after the problem requests a fresh solver
   // with the specified time limit. EOF closes the session.
-  const bool stream = argc == 2 && std::string_view(argv[1]) == "--stream";
+  const bool stream = full || mode == "--stream";
   if (stream)
     std::cin.exceptions(std::ios::badbit);
   clarabel::DefaultSettings<> options;
@@ -57,11 +61,14 @@ int main(int argc, char **argv) {
     std::cout << std::setprecision(17) << int(r.status) << ' ' << r.obj_val
               << ' ' << r.r_prim << ' ' << r.r_dual << ' ' << r.iterations
               << ' ' << seconds.count() << '\n';
-    if (argc == 2 && std::string_view(argv[1]) == "--vectors") {
+    if (full || mode == "--vectors") {
       for (auto value : r.x)
         std::cout << value << ' ';
       for (auto value : r.z)
         std::cout << value << ' ';
+      if (full)
+        for (auto value : r.s)
+          std::cout << value << ' ';
       std::cout << '\n';
     }
     std::cout.flush();

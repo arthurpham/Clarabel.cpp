@@ -1,0 +1,202 @@
+"""Audit and time all public QPs with C++ and the matching native Rust build."""
+import argparse
+import csv
+import json
+import math
+import os
+from pathlib import Path
+from statistics import median
+import subprocess
+
+import numpy as np
+
+import maros
+from native32 import send_problem
+from optimality import kkt_errors
+
+
+def solve_cpp(child, n, m):
+    print(120, file=child.stdin, flush=True)
+    stats = maros.parse_result(child.stdout.readline())
+    values = np.fromstring(child.stdout.readline(), sep=" ")
+    return stats, values[:n], values[n:n + m], values[n + m:]
+
+
+def solve_rust(child):
+    print("!", file=child.stdin, flush=True)
+    stats, z, s = json.loads(child.stdout.readline())
+    x = stats.pop()
+    # serde_json represents nonfinite numbers as null.
+    stats = tuple(math.nan if v is None else v for v in stats)
+    return stats, *(np.asarray(v, dtype=float) for v in (x, z, s))
+
+
+def audit(problem, result):
+    stats, x, z, s = result
+    status, obj, rp, rd, iters, seconds = stats
+    p, q, a, b, e = problem
+    if x.shape != q.shape or z.shape != b.shape or s.shape != b.shape:
+        raise ValueError("Incomplete solution vectors")
+    if not 0 < seconds < math.inf:
+        raise ValueError(f"Invalid timer reading {seconds}")
+    valid = (status == "Solved" and math.isfinite(obj) and
+             0 <= rp <= 1e-8 and 0 <= rd <= 1e-8)
+    metrics = dict(feasibility=None, stationarity=None, complementarity=None,
+                   gap=None, objective_error=None, min_multiplier=None,
+                   slack_cone_error=None, slack_equation=None, slack_product=None)
+    if status == "Solved" and all(np.isfinite(v).all() for v in (x, z, s)):
+        # P is upper triangular. Each off-diagonal term occurs once
+        # in the objective, each diagonal term with weight one half.
+        cost = x @ (q + p @ x) - .5 * x @ (p.diagonal() * x)
+        error = abs(cost - obj) / max(1., abs(obj))
+        # A feasible x can still be paired with an inconsistent returned slack.
+        # Test both the implied and the actual slack on the original rows.
+        rows = np.maximum(1., abs(a) @ abs(x) + abs(b))
+        metrics.update(kkt_errors(problem, x, z), objective_error=error,
+                       slack_cone_error=max(np.max(abs(s[:e]), initial=0.),
+                                            np.max(-s[e:], initial=0.)),
+                       slack_equation=np.max(abs(a @ x + s - b) / rows, initial=0.),
+                       slack_product=np.sum(abs(s * z)) / max(1., abs(cost)),
+                       min_multiplier=np.min(z[e:]) if e < len(z) else 0.)
+    checked = (valid and metrics["min_multiplier"] is not None and
+               metrics["min_multiplier"] >= 0 and metrics["slack_cone_error"] == 0 and
+               all(0 <= v <= 1e-8 for key, v in metrics.items()
+                   if key != "min_multiplier"))
+    return dict(status=status, objective=obj, primal=rp, dual=rd, iterations=iters,
+                reported_ok=int(valid), checked=int(checked), **metrics)
+
+
+def adaptive_repeats(seconds):
+    # For long problems retain the first pair and label it as a single
+    # observation. Otherwise discard it and balance the measured orders.
+    for cutoff, count in ((.001, 40), (.01, 16), (.055, 6), (.25, 2)):
+        if seconds < cutoff:
+            return count
+    return 0
+
+
+def measure(cpp, rust, problem, rust_first, repeats):
+    p, q, a, b, e = problem
+    send_problem(rust, p, q, a, b,
+                 [{"ZeroConeT": e}, {"NonnegativeConeT": b.size - e}])
+    cpp.stdin.write(maros.encode(*problem))
+    results = {}
+    times = {"cpp": [], "rust": []}
+    solvers = {"cpp": lambda: solve_cpp(cpp, len(q), len(b)), "rust": lambda: solve_rust(rust)}
+    order = ["rust", "cpp"] if rust_first else ["cpp", "rust"]
+    # Audit every sample so a failed repeat can never enter a speed ratio.
+    k = 0
+    while True:
+        for name in order:
+            sample = solvers[name]()
+            row = audit(problem, sample)
+            if k and (row["status"] != results[name]["status"] or
+                      (row["status"] == "Solved" and row != results[name])):
+                raise RuntimeError(f"Inconsistent repeated {name} solve")
+            results[name] = row
+            times[name].append(sample[0][-1])
+        if not k:
+            count = repeats or adaptive_repeats(max(t[0] for t in times.values()))
+            if count:
+                for t in times.values():
+                    t.clear()
+        if k == count:
+            break
+        k += 1
+        order.reverse()
+
+    c, r = results["cpp"], results["rust"]
+    error = abs(c["objective"] - r["objective"]) / max(1., abs(r["objective"]))
+    match = c["checked"] and r["reported_ok"] and error <= 1e-6
+    row = dict(samples=len(times["cpp"]), match=int(match),
+               verified_match=int(match and r["checked"]), scaled_error=error)
+    for name in ("cpp", "rust"):
+        row.update({name + "_" + key: val for key, val in results[name].items()})
+        row[name + "_seconds"] = median(times[name])
+    row["cpp_over_rust"] = row["cpp_seconds"] / row["rust_seconds"] if match else None
+    return row
+
+
+def summarize(rows, bits):
+    matches = [r for r in rows if r["match"]]
+    ratios = [r["cpp_over_rust"] for r in matches]
+    count = len(rows)
+    lines = [f"### Native {bits}-bit QPs", "",
+             f"C++ passed {sum(r['cpp_checked'] for r in rows)}/{count} independent checks. "
+             f"Rust passed {sum(r['rust_checked'] for r in rows)}/{count}.",
+             f"{len(matches)}/{count} met the reported residual and objective comparison."]
+    if ratios:
+        lines.append(f"Median C++ / Rust time was {median(ratios):.3f}×. "
+                     f"C++ was faster in {sum(v < 1 for v in ratios)} of these pairs.")
+    both = [r["cpp_over_rust"] for r in matches if r["verified_match"]]
+    if both:
+        lines.append(f"Both solvers passed independent checks on {len(both)} of these pairs. "
+                     f"The median on that subset was {median(both):.3f}×.")
+    single = sum(r["samples"] == 1 for r in matches)
+    if single:
+        lines.append(f"The comparison includes {single} pairs timed only once.")
+    slower = sorted((r for r in matches if r["cpp_over_rust"] >= 1),
+                    key=lambda r: r["cpp_over_rust"], reverse=True)
+    if slower:
+        lines.append("Pairs to retime with `--repeats` — " +
+                     ", ".join(f"{r['problem']} ({r['cpp_over_rust']:.3f}×)"
+                               for r in slower))
+    excluded = [r["problem"] for r in rows if not r["match"]]
+    if excluded:
+        lines.append("Excluded from timing ratios — " + ", ".join(excluded))
+    text = "\n".join(lines)
+    print(text)
+    if "GITHUB_STEP_SUMMARY" in os.environ:
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
+            print(text, file=out)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for key in ("cpp", "rust", "data"):
+        parser.add_argument(key, type=Path)
+    parser.add_argument("--bits", type=int, choices=(32, 64), required=True)
+    parser.add_argument("--cases", nargs="+", help="Run selected problem names")
+    parser.add_argument("--repeats", type=int, help="even number of measured pairs after warmup")
+    parser.add_argument("--output", type=Path, default="native-qp.csv")
+    args = parser.parse_args()
+    if args.repeats is not None and (args.repeats <= 0 or args.repeats % 2):
+        parser.error("--repeats must be a positive even integer")
+    paths = {f.stem: f for f in sorted(args.data.glob("*.mat"))}
+    if len(paths) != 138:
+        parser.error(f"Expected 138 problems, found {len(paths)}")
+    if args.cases and set(args.cases) - paths.keys():
+        parser.error("Unknown problem name")
+    pipes = dict(text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    rows = []
+    with subprocess.Popen([args.rust.resolve(), "--full"], **pipes) as rust, \
+            args.output.open("w", newline="") as out:
+        if rust.stdout.readline().strip() != str(args.bits):
+            raise RuntimeError("Rust executable has the wrong target width")
+        for i, name in enumerate(args.cases or paths):
+            print(f"Checking {name}", flush=True)
+            with subprocess.Popen([args.cpp.resolve(), "--full"], **pipes) as cpp:
+                if cpp.stdout.readline().strip() != str(args.bits):
+                    raise RuntimeError("C++ executable has the wrong target width")
+                row = measure(cpp, rust, maros.load(paths[name]), i % 2, args.repeats)
+            if cpp.returncode:
+                raise RuntimeError(f"C++ driver failed on {name}")
+            row = dict(problem=name, **row)
+            if not rows:
+                writer = csv.DictWriter(out, fieldnames=row)
+                writer.writeheader()
+            writer.writerow(row)
+            out.flush()
+            print(json.dumps({key: None if isinstance(v, float) and not math.isfinite(v) else v
+                              for key, v in row.items()}, allow_nan=False), flush=True)
+            rows.append(row)
+    if rust.returncode:
+        raise RuntimeError("Rust driver failed")
+    summarize(rows, args.bits)
+    failed = [r["problem"] for r in rows if not r["cpp_checked"]]
+    if failed:
+        raise SystemExit(f"C++ solution verification failed on {failed}")
+
+
+if __name__ == "__main__":
+    main()
