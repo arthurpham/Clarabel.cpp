@@ -129,9 +129,9 @@ template <class T = double> class DefaultSolver {
                          double costScale);
   bool verify_equations(const DefaultInfo<T> &info, const V &px, const V &atz,
                         bool active, bool absolute = false) const;
-  void refine_qp(detail::KKT &, const detail::Scaling &,
+  bool refine_qp(detail::KKT &, const detail::Scaling &,
                  const DefaultSettings<> &, double tau, double kappa,
-                 int degree, double remaining);
+                 int degree, double remaining, bool project = false);
   enum class Reduction { General, ActiveSet, ExactRows, Refinement };
   bool accept_reduced(const DefaultInfo<T> &info, const V &px, const V &ax,
                       Reduction mode = Reduction::General);
@@ -271,9 +271,9 @@ template <>
 bool DefaultSolver<double>::verify_equations(const DefaultInfo<> &, const V &,
                                              const V &, bool, bool) const;
 template <>
-void DefaultSolver<double>::refine_qp(detail::KKT &, const detail::Scaling &,
+bool DefaultSolver<double>::refine_qp(detail::KKT &, const detail::Scaling &,
                                       const DefaultSettings<> &, double, double,
-                                      int, double);
+                                      int, double, bool);
 template <>
 bool DefaultSolver<double>::accept_reduced(const DefaultInfo<> &, const V &,
                                            const V &, Reduction);

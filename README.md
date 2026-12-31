@@ -186,9 +186,14 @@ small equation errors that cancel in the reported gap.
 With iterative refinement enabled, the solver can also reduce equation
 errors in original units after convergence. It can correct multipliers on
 individual bounds, reconstruct them from consecutive slope constraints,
-or reuse the last KKT factorization for a residual correction. It keeps
-the verified solution unless the candidate passes the original checks
-and meets `tol_feas` on the individual equations in absolute units.
+or reuse the last KKT factorization for a residual correction. If the
+normwise and gap tests pass but the residual relative to the system
+products is too large, it can first try one correction on a tentative
+active set. It zeros the smaller of each equilibrated slack and multiplier
+pair on a private copy. If the corrected point fails verification, the
+interior-point method continues from its unmodified iterate.
+The solver keeps a verified solution unless the candidate passes the
+original checks and meets `tol_feas` on each equation in absolute units.
 The reported residuals and stopping criteria remain normalized. Absolute
 accuracy depends on the scale of the problem and on the spacing of
 representable numbers. Callbacks and verbose solves skip this step.
@@ -211,7 +216,9 @@ matrix is `t uu'`. Other PSD blocks stay in the reduced problem.
 When all nonlinear blocks reduce, the solver can solve the resulting
 LP or QP directly. For a linear objective in one variable with only
 upper and lower bounds, it can use the minimizing endpoint if both
-the active equation and stationarity hold exactly. It restores the
+the active equation and stationarity hold exactly. For a single
+norm, power or exponential bound it can do this without building
+a reduced sparse matrix. It restores the
 original slack and dual blocks and checks the original optimality
 conditions. For long fixed tails it can
 skip forming the full `Ax` when every omitted row is constant or an
