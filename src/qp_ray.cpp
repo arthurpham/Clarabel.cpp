@@ -20,6 +20,36 @@ bool accurate(const M &a, const V &ray, const V *slack, double tol) {
   return residual.stableNorm() <= tol;
 }
 
+// Compare b/a and d/c without rounding the quotients. The pivots
+// are nonzero. A rounded product can tie too, even on adjacent inputs.
+bool boundLess(double a, double b, double c, double d) {
+  if (a < 0) {
+    a = -a;
+    b = -b;
+  }
+  if (c < 0) {
+    c = -c;
+    d = -d;
+  }
+  if (a == c || !b || !d)
+    return b < d;
+  const double left = b * c, right = d * a;
+  if (left != right)
+    return left < right;
+
+  // Keep the product errors representable, including for ties at
+  // zero or infinity. Each pair of mantissas has magnitude in [1/4, 1),
+  // so an exponent difference of two already determines the order.
+  int ae, be, ce, de;
+  a = std::frexp(a, &ae);
+  b = std::frexp(b, &be);
+  c = std::frexp(c, &ce);
+  d = std::frexp(d, &de);
+  b = std::ldexp(b, std::clamp(be + ce - de - ae, -2, 2));
+  const double x = b * c, y = d * a;
+  return x != y ? x < y : std::fma(b, c, -x) < std::fma(d, a, -y);
+}
+
 // Two nonzero multipliers must cancel the pivot and give b'z = -1.
 // Also check the rounded products a caller would get from a sparse dot.
 bool normalized(double b, double x, double d, double y, double tol) {
@@ -133,7 +163,9 @@ bool parallelRay(const M &A, const V &b, const std::vector<bool> &inequality,
         r.key = (r.key * 1000003 + j) ^ bits ^ (bits >> 33);
       }
     }
-  auto rhs = [&](int i) { return b[i] / rows[i].pivot; };
+  auto less = [&](int i, int j) {
+    return boundLess(rows[i].pivot, b[i], rows[j].pivot, b[j]);
+  };
   for (int i = 0; i < m; ++i) {
     auto &r = rows[i];
     if (!r.pivot) {
@@ -160,14 +192,14 @@ bool parallelRay(const M &A, const V &b, const std::vector<bool> &inequality,
     }
     auto &group = rows[k];
     if ((!inequality[i] || r.pivot < 0) &&
-        (group.lower < 0 || rhs(i) > rhs(group.lower)))
+        (group.lower < 0 || less(group.lower, i)))
       group.lower = i;
     if ((!inequality[i] || r.pivot > 0) &&
-        (group.upper < 0 || rhs(i) < rhs(group.upper)))
+        (group.upper < 0 || less(i, group.upper)))
       group.upper = i;
     const int lo = group.lower, hi = group.upper;
     if (lo < 0 || hi < 0 || lo == hi || (lo != i && hi != i) ||
-        rhs(lo) <= rhs(hi))
+        !less(hi, lo))
       continue;
 
     double x, y;

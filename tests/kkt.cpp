@@ -6,6 +6,30 @@ using namespace clarabel;
 using namespace clarabel::detail;
 
 namespace {
+// The first two right-hand sides agree after division by 3. Another
+// adjacent pair agree after multiplication by 3. Both pairs still
+// have exactly representable separating multipliers.
+void checkRoundedBounds() {
+  for (bool reverse : {false, true})
+    for (double sign : {1., -1.})
+      for (double scale : {.5, 1., 2.})
+        for (int step = 0; step < 32; ++step) {
+          M A(2, 1);
+          A.insert(reverse, 0) = 3.;
+          A.insert(!reverse, 0) = sign * scale * 3.;
+          const std::vector<bool> rows(2, sign < 0);
+          V b(2), z;
+          b[reverse] = 0x1.cp32 + step * 0x1p-20;
+          b[!reverse] = sign * scale * (b[reverse] + 0x1p-20);
+          if (!parallelRay(A, b, rows, 1e-8, z) || b.dot(z) != -1. ||
+              !(A.transpose() * z).isZero(0.) || (sign < 0 && z.minCoeff() < 0))
+            throw std::runtime_error("rounded comparison hid a bound conflict");
+          b[!reverse] = sign * scale * b[reverse];
+          if (parallelRay(A, b, rows, 1e-8, z))
+            throw std::runtime_error("touching bounds classified as empty");
+        }
+}
+
 void checkParallelRays() {
   M A(2, 2);
   A.insert(0, 0) = 1.;
@@ -711,6 +735,7 @@ void checkPair(int n, unsigned refinements, bool expanded) {
 } // namespace
 
 int main() {
+  checkRoundedBounds();
   checkParallelRays();
   checkRayProjection();
   checkConicProjection();
