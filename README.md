@@ -185,15 +185,29 @@ small equation errors that cancel in the reported gap.
 
 ## Conic presolve
 
-When every nonlinear block reduces to one linear inequality, presolve
-can solve the resulting LP or QP directly. A second-order cone with a
-constant tail bounds its head below by the tail norm. The same holds
+Presolve can replace some nonlinear blocks with a single linear
+inequality. A second-order cone with a constant tail bounds its head
+below by the tail norm. The same holds
 for power and generalized power cones with a constant tail and identical
 affine head coordinates. An exponential cone with fixed first and second
-coordinates gives a lower bound on its third coordinate. The solver
-restores the original slack and dual blocks, including the normal to
-each active cone face. This shortcut requires at least eight allowed
-iterations and is disabled for callbacks and verbose solves.
+coordinates gives a lower bound on its third coordinate.
+
+A positive semidefinite constraint on `C - (a'x) I` reduces to
+`a'x <= lambda_min(C)`. The coefficient rows must agree exactly on
+the diagonal and vanish off the diagonal. Given the bound's multiplier
+`t` and a unit eigenvector `u` for the smallest eigenvalue, the dual
+matrix is `t uu'`. Other PSD blocks stay in the reduced problem.
+
+When all nonlinear blocks reduce, the solver can solve the resulting
+LP or QP directly. For a linear objective in one variable with only
+upper and lower bounds, it can use the minimizing endpoint if both
+the active equation and stationarity hold exactly. It restores the
+original slack and dual blocks and checks the original optimality
+conditions. For long fixed tails it can
+skip forming the full `Ax` when every omitted row is constant or an
+exact copy and both `Ax + s = b` and `s = b - Ax` hold exactly on the
+retained rows. This shortcut requires at least eight allowed iterations
+and is disabled for callbacks and verbose solves.
 
 For large second-order and generalized power cones, presolve can rotate
 constant tail coordinates onto one axis. Their Euclidean norm gives the
@@ -217,6 +231,15 @@ after recombining shared entries. Disabling dual completion leaves a
 partial PSD multiplier, so the full dual matrix test is omitted in that
 mode. If a reduction fails its checks, the original problem can use the
 remaining time and iterations.
+
+On a stalled solve with more active cone faces than variables, up to
+three Newton corrections can fit the boundary equations. For PSD
+constraints a minimum eigenvector supplies the normal. Opposing
+normals can have large multipliers that cancel in the stationarity
+equations. A QR factorization separates the minimum-norm solution
+from the part that leaves stationarity unchanged. The solver keeps
+only as much of the latter as it needs for nonnegativity and checks
+the new point against the original constraints and gap tolerance.
 
 ## Implementation
 

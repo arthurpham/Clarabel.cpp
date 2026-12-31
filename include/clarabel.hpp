@@ -127,8 +127,9 @@ template <class T = double> class DefaultSolver {
                          double costScale);
   bool verify_equations(const DefaultInfo<T> &info, const V &px, const V &atz,
                         bool active) const;
+  enum class Reduction { General, ActiveSet, ExactRows };
   bool accept_reduced(const DefaultInfo<T> &info, const V &px, const V &ax,
-                      bool active = false);
+                      Reduction mode = Reduction::General);
   enum class Retry { Done, Ordering, Embedding, Recovery, SmallConic };
   enum class IpmMode { Automatic, Standard, Recovery, ScaleRhs };
   Retry solve_ipm(IpmMode, double alreadyElapsed, const DefaultSettings<> &,
@@ -266,7 +267,7 @@ bool DefaultSolver<double>::verify_equations(const DefaultInfo<> &, const V &,
                                              const V &, bool) const;
 template <>
 bool DefaultSolver<double>::accept_reduced(const DefaultInfo<> &, const V &,
-                                           const V &, bool);
+                                           const V &, Reduction);
 #ifdef FEATURE_SERDE
 template <> void DefaultSolver<double>::save_to_file(const std::string &) const;
 template <>

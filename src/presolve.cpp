@@ -829,7 +829,7 @@ template <> bool DefaultSolver<double>::solve_small_active() {
     for (int k = 0; k < A.nonZeros(); ++k)
       if (selected[A.innerIndexPtr()[k]])
         info.linsolver.nnzA += 2;
-    return accept_reduced(info, P * x, ax, true);
+    return accept_reduced(info, P * x, ax, Reduction::ActiveSet);
   }
   return false;
 }
@@ -1590,9 +1590,11 @@ bool DefaultSolver<double>::verify_equations(const DefaultInfo<> &info,
 template <>
 bool DefaultSolver<double>::accept_reduced(const DefaultInfo<> &info,
                                            const V &px, const V &ax,
-                                           bool active) {
+                                           Reduction mode) {
   // The reduced stopping test does not imply the original one. Validate
   // the restored KKT system and report residuals in original coordinates.
+  const bool active = mode == Reduction::ActiveSet;
+  const bool exact = mode == Reduction::ExactRows;
   const V atz = A.transpose() * z;
   auto result = info;
   const double quad = .5 * x.dot(px);
@@ -1605,8 +1607,10 @@ bool DefaultSolver<double>::accept_reduced(const DefaultInfo<> &info,
   const double nb = b.lpNorm<Eigen::Infinity>(),
                nq = q.lpNorm<Eigen::Infinity>();
   const double nx = x.norm(), ns = s.norm(), nz = z.norm();
-  const double npx = px.norm(), natz = atz.norm(), nax = (ax + s).norm();
-  const double primal = (ax + s - b).norm(), dual = (px + q + atz).norm();
+  const double npx = px.norm(), natz = atz.norm();
+  const double nax = exact ? b.norm() : (ax + s).norm();
+  const double primal = exact ? 0. : (ax + s - b).norm();
+  const double dual = (px + q + atz).norm();
   result.res_primal = primal / std::max(1., nb + nx + ns);
   result.res_dual = dual / std::max(1., nq + nx + nz);
   const double tol = settings.tol_feas;
@@ -1620,7 +1624,8 @@ bool DefaultSolver<double>::accept_reduced(const DefaultInfo<> &info,
       std::max(result.gap_abs, complementarity) >
           std::max(settings.tol_gap_abs, settings.tol_gap_rel * scale))
     return false;
-  if (std::max(primal, dual) > tol && !check_qp_solution(px, ax + s, atz, 0, 1))
+  if (std::max(primal, dual) > tol &&
+      !check_qp_solution(px, exact ? b : (ax + s).eval(), atz, 0, 1))
     return false;
   if (conic) {
     // Check the lifted vectors too. Restoring a compressed tail or
@@ -1628,7 +1633,7 @@ bool DefaultSolver<double>::accept_reduced(const DefaultInfo<> &info,
     // A zero residual alone does not guarantee exact agreement
     // after subtracting Ax. Compare directly before reusing the slack.
     V scratch;
-    const bool same = primal == 0. && s == b - ax;
+    const bool same = exact || (primal == 0. && s == b - ax);
     if (!same)
       scratch = b - ax;
     const V &implied = same ? s : scratch;

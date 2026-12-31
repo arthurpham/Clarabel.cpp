@@ -303,8 +303,18 @@ template <> void DefaultSolver<double>::solve_impl(bool original) {
   // on the final small-system retry.
   const double dampedStep = small ? .8 : .95;
   bool keepRetryShift = false;
-  for (int pass = 0; (small || next == Retry::Recovery) && pass < 2 &&
-                     I.iterations < o.max_iter && elapsed() < o.time_limit;
+  // Packed PSD matrices can exceed the small-cone row limit even
+  // when there are only a few independent active faces. Try just
+  // the local Newton correction in this case, without a restart.
+  const bool facesOnly =
+      conic && next == Retry::Done && I.status == Status::AlmostSolved &&
+      cone_specs.size() > size_t(n) &&
+      std::any_of(cone_specs.begin(), cone_specs.end(), [](const auto &c) {
+        return c.kind == ConeKind::PSDTriangle;
+      });
+  for (int pass = 0;
+       (small || next == Retry::Recovery || facesOnly) && pass < 2 &&
+       I.iterations < o.max_iter && elapsed() < o.time_limit;
        ++pass) {
     const bool ray = I.status == Status::AlmostPrimalInfeasible ||
                      I.status == Status::AlmostDualInfeasible;
@@ -332,6 +342,8 @@ template <> void DefaultSolver<double>::solve_impl(bool original) {
         return;
       }
     }
+    if (facesOnly)
+      break;
     // Count each initialization as a fresh iterate so callbacks
     // and both resource limits remain continuous across the restart.
     const auto previous = I;
