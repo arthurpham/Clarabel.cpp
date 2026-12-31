@@ -380,7 +380,7 @@ with `CLARABEL_REFERENCE_TESTS=ON` and build `benchmark_driver` and
 python benchmarks/compare_builds.py ../baseline/build build ../maros-data/data
 ```
 
-The comparison uses 32 public QPs and all 78 timed cone problems.
+The comparison uses 38 public QPs and all 78 timed cone problems.
 Persistent processes construct fresh solvers each time. Two warmup pairs
 are discarded. The measured pairs alternate execution order. By default
 the comparison uses 192 pairs on analytic cone problems with at most
@@ -404,9 +404,12 @@ hardware can make differences of a few percent noisy. The separate
 
 For Win32 MSVC, the paired job also runs both C++ versions and the
 official 32-bit Rust adapter on the same host. The three drivers solve
-the 14 smoke problems, 10 additional small QPs with inequalities and
-QFORPLAN in all six execution orders. After one warmup cycle,
-the script records five cycles (30 observations per solver per QP) in
+the 14 smoke problems, 10 additional small QPs with inequalities,
+QFORPLAN, GOULDQP3, QSHIP04S, QSHARE2B and PRIMAL2 through PRIMAL4
+in all six execution orders. QSHIP04S and QSHARE2B exercise refinement
+at the endpoint of a Newton step. The four PRIMAL cases also exercise
+its complementarity check. After one warmup cycle, the script records
+five cycles (30 observations per solver per QP) in
 `qp32.csv`. Every solve must return Solved with both residuals at most
 1e-8 and satisfy the same scaled objective check against Rust. The log
 indicates whether the two C++ versions returned exactly the same status,

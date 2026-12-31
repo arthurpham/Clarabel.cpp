@@ -890,12 +890,13 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
           I.status = Status::InsufficientProgress;
           break;
         }
-      } else if ((original || degree > m) && canRefine && I.step_length > .9 &&
-                 I.sigma <= o.tol_feas &&
-                 d.alpha >= 1. - std::sqrt(o.tol_feas) &&
-                 meetsTolerance(100 * o.tol_feas, 100 * o.tol_gap_abs,
-                                100 * o.tol_gap_rel) &&
-                 elapsed() < o.time_limit) {
+      }
+      if ((original || degree > m) && canRefine && I.step_length > .9 &&
+          I.sigma <= std::sqrt(o.tol_feas) &&
+          d.alpha >= 1. - std::sqrt(o.tol_feas) &&
+          meetsTolerance(100 * o.tol_feas, 100 * o.tol_gap_abs,
+                         100 * o.tol_gap_rel) &&
+          elapsed() < o.time_limit) {
         // When lifting a reduced equality, a small endpoint error can
         // be magnified. Only try reduced problems with no equalities.
         // With negligible centering the last Newton direction can
@@ -917,6 +918,25 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
               I.status = Status::Solved;
               break;
             }
+            // The endpoint may still need a small correction in the
+            // original units. Reuse the current factors, and restore
+            // the interior iterate if any optimality test fails.
+            x.swap(point);
+            s.swap(slack);
+            z.swap(dual);
+            // Refining the equations alone cannot fix an excessive
+            // complementarity gap. Project the endpoint first in that case.
+            const bool project =
+                s.dot(z) >
+                std::max(o.tol_gap_abs, o.tol_gap_rel * objectiveScale);
+            if (refine_qp(kkt, sc, o, tau, kappa, degree,
+                          o.time_limit - elapsed(), project)) {
+              I.status = Status::Solved;
+              break;
+            }
+            x.swap(point);
+            s.swap(slack);
+            z.swap(dual);
           }
         }
       }

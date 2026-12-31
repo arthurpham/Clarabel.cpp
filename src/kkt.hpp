@@ -579,6 +579,18 @@ class KKT {
     }
   }
 #endif
+  // Keep the multiplication and subtraction separate for backward
+  // substitution. Otherwise GCC can fuse just the independent bound
+  // updates, changing the result when they move to the grouped loop.
+  template <class T> static T roundedProduct(T value) {
+#if defined(__FMA__) && defined(__GNUC__) && __GNUC__ >= 12 &&                 \
+    !defined(__clang__)
+    return __builtin_assoc_barrier(value);
+#else
+    return value;
+#endif
+  }
+
   // Interleave the constant and affine RHS. The two independent
   // substitutions then take one pass through the sparse columns.
   template <int Width> void substitute(double *data) const {
@@ -600,7 +612,8 @@ class KKT {
         const size_t end = col[j + 1];
         for (size_t p = col[j]; p < end; ++p)
           v = _mm_sub_pd(
-              v, _mm_mul_pd(_mm_set1_pd(l[p]), _mm_loadu_pd(data + 2 * r[p])));
+              v, roundedProduct(_mm_mul_pd(_mm_set1_pd(l[p]),
+                                           _mm_loadu_pd(data + 2 * r[p]))));
         _mm_storeu_pd(data + 2 * j, v);
       }
     } else {
@@ -608,7 +621,7 @@ class KKT {
         auto v = data[j] / pivot[j];
         const size_t end = col[j + 1];
         for (size_t p = col[j]; p < end; ++p)
-          v -= l[p] * data[r[p]];
+          v -= roundedProduct(l[p] * data[r[p]]);
         data[j] = v;
       }
     }
@@ -620,9 +633,9 @@ class KKT {
         const auto v = _mm_mul_pd(_mm_loadu_pd(data + size_t(2) * r[j]),
                                   _mm_set1_pd(l[j]));
         const auto t = _mm_div_pd(_mm_loadu_pd(out), _mm_set1_pd(pivot[j]));
-        _mm_storeu_pd(out, _mm_sub_pd(t, v));
+        _mm_storeu_pd(out, _mm_sub_pd(t, roundedProduct(v)));
       } else {
-        data[j] = data[j] / pivot[j] - l[j] * data[r[j]];
+        data[j] = data[j] / pivot[j] - roundedProduct(l[j] * data[r[j]]);
       }
     }
 #else
