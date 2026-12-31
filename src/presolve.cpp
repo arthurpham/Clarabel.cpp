@@ -634,6 +634,78 @@ bool removeLooseBounds(const M &rows, const V &b,
   }
   return removed >= std::max<Eigen::Index>(1, rows.rows() / 8);
 }
+
+// Solve a small, well-conditioned equality KKT system in one elimination.
+// The last column holds the right-hand side. Propagate a bound on the
+// sensitivity of the solution alongside it. If the bound is too large,
+// leave the problem to the rank-revealing null space solver.
+bool compactEquality(const M &P, const V &q, const M &A, const V &b,
+                     V &point, V &multiplier, size_t &entries) {
+  constexpr int limit = 32;
+  const int n = q.size(), m = b.size(), size = n + m;
+  // Square constraints only need a solve with A. For m < n the
+  // curvature must have rank at least n - m for K to be invertible.
+  if (size > limit || m == n || P.nonZeros() < n - m)
+    return false;
+
+  double data[limit][limit + 1]{};
+  double *row[limit], bound[limit];
+  for (int j = 0; j < n; ++j) {
+    for (M::InnerIterator p(P, j); p; ++p)
+      data[p.row()][j] = p.value();
+    for (M::InnerIterator a(A, j); a; ++a)
+      data[j][n + a.row()] = data[n + a.row()][j] = a.value();
+  }
+  double norm = 0.;
+  for (int i = 0; i < size; ++i) {
+    row[i] = data[i];
+    row[i][size] = i < n ? -q[i] : b[i - n];
+    double sum = 0.;
+    for (int j = 0; j < size; ++j)
+      sum += std::abs(row[i][j]);
+    norm = std::max(norm, sum);
+  }
+  std::fill_n(bound, size, norm);
+  for (int k = 0; k < size; ++k) {
+    int pivot = k;
+    for (int i = k + 1; i < size; ++i)
+      if (std::abs(row[i][k]) > std::abs(row[pivot][k]))
+        pivot = i;
+    std::swap(row[k], row[pivot]);
+    std::swap(bound[k], bound[pivot]);
+    const double diag = row[k][k];
+    if (!std::isnormal(diag))
+      return false;
+    for (int i = k + 1; i < size; ++i) {
+      if (!row[i][k])
+        continue;
+      const double scale = row[i][k] / diag;
+      ++entries;
+      bound[i] += std::abs(scale) * bound[k];
+      for (int j = k + 1; j <= size; ++j)
+        row[i][j] -= scale * row[k][j];
+    }
+  }
+
+  // Taking absolute values through both triangular solves bounds
+  // ||K||_inf * ||K^-1||_inf without estimating the inverse explicitly.
+  const double cap = 1. / std::sqrt(std::numeric_limits<double>::epsilon());
+  for (int k = size - 1; k >= 0; --k) {
+    for (int j = k + 1; j < size; ++j) {
+      row[k][size] -= row[k][j] * row[j][size];
+      bound[k] += std::abs(row[k][j]) * bound[j];
+    }
+    bound[k] /= std::abs(row[k][k]);
+    if (!(bound[k] <= cap))
+      return false;
+    row[k][size] /= row[k][k];
+  }
+  for (int i = 0; i < n; ++i)
+    point[i] = row[i][size];
+  for (int i = 0; i < m; ++i)
+    multiplier[i] = row[n + i][size];
+  return true;
+}
 } // namespace
 
 // Nearly dependent equations can admit a large solution even when the
@@ -642,6 +714,24 @@ bool removeLooseBounds(const M &rows, const V &b,
 template <> bool DefaultSolver<double>::solve_small_equalities() {
   using D = Eigen::MatrixXd;
   const int m = A.rows(), n = A.cols();
+  size_t entries = 0;
+  if (compactEquality(P, q, A, b, x, z, entries)) {
+    const V px = P * x, ax = A * x;
+    s.setZero();
+    auto info = stats;
+    info.status = SolverStatus::Solved;
+    info.linsolver.name = "lu";
+    info.linsolver.nnzA = P.nonZeros() + 2 * A.nonZeros();
+    info.linsolver.nnzL = entries;
+    // Only take the shortcut when both unscaled residuals are close to
+    // roundoff. Large coefficients may need the scaled basis below.
+    const double tol = std::min(settings.tol_feas,
+                                64 * std::numeric_limits<double>::epsilon());
+    if ((ax - b).stableNorm() <= tol &&
+        (px + q + A.transpose() * z).stableNorm() <= tol &&
+        accept_reduced(info, px, ax))
+      return true;
+  }
   int rank = m;
   Eigen::VectorXi rows = Eigen::VectorXi::LinSpaced(m, 0, m - 1);
   D equations(A);

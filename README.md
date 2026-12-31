@@ -152,8 +152,12 @@ Callbacks and verbose output keep the original iteration sequence. Set
 and internal iteration diagnostics describe the system actually factored.
 
 For equality-only problems with at most 64 variables and no more equations
-than variables, presolve also attempts a direct solution. It factors a small
-dense basis with pivoted LU and minimizes over the null space when necessary.
+than variables, presolve also attempts a direct solution. With fewer
+equations than variables and at most 32 variables and equations combined,
+it can solve the KKT system by pivoted elimination. A condition bound
+and checks on both unscaled residuals guard this shortcut. Otherwise
+it factors a dense basis with pivoted LU and minimizes over the null
+space when necessary.
 It checks the original equations, stationarity and objective gap. On success
 the reported iteration count is zero and `linsolver.name` is `"lu"`.
 If the checks fail, the regular sparse solver runs.
@@ -306,7 +310,7 @@ The full 138-problem comparison is available through a manual workflow run.
 Windows and Linux jobs also publish repeated timing measurements against
 single-threaded Rust QDLDL. Both 32-bit and 64-bit C++ programs run as
 separate processes alongside the official 64-bit Python wheel.
-The 32-bit jobs also [compare 60 problems with a 32-bit build of the
+The 32-bit jobs also [compare 62 problems with a 32-bit build of the
 official Rust crate](benchmarks/README.md#comparing-two-32-bit-solvers).
 The [Native QP audit](benchmarks/README.md#native-qp-audit) checks all 138
 problems against matching 32-bit and 64-bit Rust executables on Linux and
