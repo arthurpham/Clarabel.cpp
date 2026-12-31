@@ -5,6 +5,54 @@
 #include <algorithm>
 #include <cmath>
 namespace clarabel::detail {
+// Normalize rows with powers of two to avoid introducing new
+// rounding in the original coefficients. Limit both the multiplier
+// and its inverse for rows near the ends of the exponent range.
+inline double rowMultiplier(double norm) {
+  return norm > 0. ? std::ldexp(1., std::clamp(-std::ilogb(norm), -512, 512))
+                   : 1.;
+}
+
+inline V rowMagnitudes(const M &A) {
+  V norms = V::Zero(A.rows());
+  for (int j = 0; j < A.cols(); ++j)
+    for (M::InnerIterator a(A, j); a; ++a)
+      norms[a.row()] = std::max(norms[a.row()], std::abs(a.value()));
+  return norms;
+}
+
+// A small constraint can remain below the working scale even at the
+// Ruiz scaling limit. Change the row units before equilibration. Use
+// the whole row [A b] first, then just extreme coefficients on recovery.
+// Leave large forcing terms and constant constraints alone.
+inline V normalizeWeakRows(M &A, V &b, double limit, bool recovery,
+                           double &maxEntry) {
+  V norms = rowMagnitudes(A);
+  maxEntry = norms.maxCoeff();
+  const double small = 1. / limit;
+  bool weak = false;
+  for (int i = 0; i < b.size(); ++i)
+    if (norms[i] > 0. && norms[i] <= small &&
+        std::abs(b[i]) <= limit * norms[i]) {
+      weak = true;
+      break;
+    }
+  if (!weak)
+    return {};
+  for (int i = 0; i < b.size(); ++i) {
+    const double norm = norms[i], rhs = std::abs(b[i]);
+    if (rhs > limit * norm || (recovery && norm >= small && norm <= limit))
+      norms[i] = 1.;
+    else
+      norms[i] = rowMultiplier(recovery ? norm : std::max(norm, rhs));
+  }
+  b.array() *= norms.array();
+  for (int j = 0; j < A.cols(); ++j)
+    for (M::InnerIterator a(A, j); a; ++a)
+      a.valueRef() *= norms[a.row()];
+  return norms;
+}
+
 struct Scaling {
   V d, e;
   double cost = 1;

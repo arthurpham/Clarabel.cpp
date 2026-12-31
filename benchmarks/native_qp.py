@@ -89,7 +89,7 @@ def audit(problem, result):
 
 
 def absolute_errors(problem, x, z, s):
-    """Unscaled maxima for binary64 data, with exact products and sums."""
+    """Original-unit maxima and small-row checks with exact dot products."""
     p, q, a, b, e = problem
     p, a = p.tocsc(), a.tocsc()
     # Each input is an integer times 2**-bits. A common denominator
@@ -105,6 +105,8 @@ def absolute_errors(problem, x, z, s):
     x = list(map(units, x))
     z = list(map(units, z))
     rows = [-(units(v) << bits) for v in b]
+    sizes = list(map(abs, rows))
+    coefficients = [0] * len(rows)
     grad = [units(v) << bits for v in q]
     for j, xj in enumerate(x):
         for k in range(p.indptr[j], p.indptr[j + 1]):
@@ -116,7 +118,10 @@ def absolute_errors(problem, x, z, s):
         for k in range(a.indptr[j], a.indptr[j + 1]):
             i = a.indices[k]
             value = units(a.data[k])
-            rows[i] += value * xj
+            product = value * xj
+            rows[i] += product
+            sizes[i] += abs(product)
+            coefficients[i] = max(coefficients[i], abs(value))
             grad[j] += value * z[i]
 
     def original(value):
@@ -125,13 +130,24 @@ def absolute_errors(problem, x, z, s):
         except OverflowError:
             return math.inf
 
-    primal = max((abs(v) if i < e else max(v, 0)
-                  for i, v in enumerate(rows)), default=0)
+    # Flooring the denominator at one can hide a constraint whose
+    # coefficients and RHS are all tiny. Include the coefficient norm
+    # so a homogeneous equation near x = 0 still has an absolute floor
+    # in variable units. Leave constant rows to the absolute checks.
+    primal, small = 0, 0.
+    one = 1 << (2 * bits)
+    for i, v in enumerate(rows):
+        violation = abs(v) if i < e else max(v, 0)
+        primal = max(primal, violation)
+        size = max(sizes[i], coefficients[i] << bits)
+        if coefficients[i] and size < one:
+            small = max(small, violation / size)
     slack = max((abs(v + (units(s[i]) << bits))
                  for i, v in enumerate(rows)), default=0)
     return dict(absolute_feasibility=original(primal),
                 absolute_stationarity=original(max(map(abs, grad), default=0)),
-                absolute_slack_equation=original(slack))
+                absolute_slack_equation=original(slack),
+                small_row_violation=small)
 
 
 def adaptive_repeats(seconds):
@@ -184,13 +200,14 @@ def measure(cpp, rust, problem, rust_first, repeats):
         # Do the more expensive integer calculation once per solver
         # after all the interleaved timing pairs have completed.
         raw = dict(absolute_feasibility=None, absolute_stationarity=None,
-                   absolute_slack_equation=None)
+                   absolute_slack_equation=None, small_row_violation=None)
         if (results[name]["status"] == "Solved" and
                 all(np.isfinite(v).all() for v in last[name])):
             raw = absolute_errors(problem, *last[name])
         row.update({name + "_" + key: val for key, val in raw.items()})
-        row[name + "_absolute_checked"] = int(results[name]["checked"] and
-                                              max(raw.values()) <= 1e-8)
+        row[name + "_absolute_checked"] = int(
+            results[name]["checked"] and
+            max(v for k, v in raw.items() if k.startswith("absolute_")) <= 1e-8)
         row[name + "_seconds"] = median(times[name])
         row[name + "_samples_seconds"] = " ".join(map(str, times[name]))
     row["cpp_over_rust"] = row["cpp_seconds"] / row["rust_seconds"] if match else None
@@ -292,6 +309,9 @@ def main():
     absolute = [r["problem"] for r in rows if not r["cpp_absolute_checked"]]
     if absolute:
         raise SystemExit(f"C++ absolute equation checks failed on {absolute}")
+    small = [r["problem"] for r in rows if not r["cpp_small_row_violation"] <= 1e-8]
+    if small:
+        raise SystemExit(f"C++ small row feasibility checks failed on {small}")
 
 
 if __name__ == "__main__":

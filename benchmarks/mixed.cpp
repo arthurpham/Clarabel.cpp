@@ -51,7 +51,15 @@ struct Random {
   }
 };
 
-enum class Suite { Small, Sparse, LargeSparse, Parallel, Bounds, Triples };
+enum class Suite {
+  Small,
+  Sparse,
+  LargeSparse,
+  Parallel,
+  Bounds,
+  Triples,
+  Scaled
+};
 
 // A caller may fuse a multiply-add or combine several partial sums.
 // Check both choices explicitly on every architecture.
@@ -76,7 +84,121 @@ bool fusedCertificate(const Matrix &a, const Vector &b, const Vector &z,
   return true;
 }
 
+// Rank-deficient Gram matrices can have large families of optimal
+// solutions. Pick a primal and dual pair first, then construct the
+// objective and right-hand side. Powers of two, small integers and
+// quarter-integers keep the exact KKT witness representable.
+bool scaled(unsigned seed, Status &status) {
+  Random rng{std::mt19937(seed)};
+  auto small = [&]() { return (rng.draw(17) - 8) * .25; };
+  const int n = 1 + rng.draw(32), m = 1 + rng.draw(64 - n);
+  const int e = rng.draw(std::min(m, n + 1));
+  const int spread = 3 * ((seed / 6) % 10), kind = seed % 6;
+  const int rank = kind == 2 || kind == 4 ? 1 + rng.draw(n) : n;
+  Vector x(n), slack = Vector::Zero(m), z(m);
+  Matrix h = Matrix::Zero(rank, n), a = Matrix::Zero(m, n);
+  for (int j = 0; j < n; ++j) {
+    x[j] = small();
+    if (j >= rank)
+      continue;
+    h(j, j) = rng.scale(3);
+    if (kind == 1 || kind == 2 || kind == 4)
+      for (int k = j + 1; k < n; ++k)
+        if (!rng.draw(3))
+          h(j, k) = small();
+  }
+  for (int i = 0; i < m; ++i) {
+    z[i] = small();
+    if (i >= e && z[i] <= 0.) {
+      z[i] = 0.;
+      if (kind != 5 || rng.draw(3))
+        slack[i] = rng.scale(4);
+    }
+    if (i < e || kind < 3)
+      for (int j = 0; j < n; ++j)
+        if (rng.draw(n) < 3)
+          a(i, j) = small();
+    const double sign = rng.draw(2) ? 1. : -1.;
+    a(i, rng.draw(n)) = sign;
+    const double scale = rng.scale(spread);
+    a.row(i) *= scale;
+    z[i] /= scale;
+    slack[i] *= scale;
+  }
+  const Matrix p = h.transpose() * h;
+  const Vector q = -p * x - a.transpose() * z, b = a * x + slack;
+  const double optimum = x.dot(.5 * p * x + q);
+  DefaultSolver<> model(p.sparseView(), q, a.sparseView(), b,
+                        {ZeroConeT<>(e), NonnegativeConeT<>(m - e)});
+  model.solve();
+  const auto &sol = model.solution();
+  status = sol.status;
+  constexpr double tol = 1e-8;
+  const double budget = tol * std::max(1., std::abs(optimum));
+  if (!(status == Status::Solved && sol.r_prim <= tol && sol.r_dual <= tol &&
+        sol.s.head(e).isZero(0.) && sol.s.tail(m - e).minCoeff() >= 0. &&
+        sol.z.tail(m - e).minCoeff() >= 0. && sol.s.dot(sol.z) <= budget &&
+        std::abs(sol.obj_val - optimum) <= budget &&
+        std::abs(sol.obj_val_dual - optimum) <= budget))
+    return false;
+
+  // Accumulate the absolute errors with Neumaier sums and product
+  // remainders. On MSVC long double alone loses the small terms.
+  struct Sum {
+    double sum, low = 0.;
+    void add(double a, double v) {
+      const double p = a * v, next = sum + p;
+      low += std::abs(sum) >= std::abs(p) ? (sum - next) + p : (p - next) + sum;
+      low += std::fma(a, v, -p);
+      sum = next;
+    }
+    double value() const { return sum + low; }
+  };
+  double products = 0.;
+  for (int i = 0; i < m; ++i) {
+    Sum row{-b[i]};
+    double scale = std::abs(b[i]);
+    for (int j = 0; j < n; ++j) {
+      row.add(a(i, j), sol.x[j]);
+      scale += std::abs(a(i, j) * sol.x[j]);
+    }
+    const double violation =
+        i < e ? std::abs(row.value()) : std::max(row.value(), 0.);
+    scale = std::max(scale, a.row(i).cwiseAbs().maxCoeff());
+    if (!(violation <= tol * std::min(1., scale)))
+      return false;
+    if (i >= e)
+      products += std::abs(row.value() * sol.z[i]);
+    row.add(1., sol.s[i]);
+    if (!(std::abs(row.value()) <= tol))
+      return false;
+  }
+  Sum primal{0.}, dual{0.};
+  for (int j = 0; j < n; ++j) {
+    Sum g{0.};
+    for (int k = 0; k < n; ++k)
+      g.add(p(j, k), sol.x[k]);
+    for (double v : {g.sum, g.low}) {
+      primal.add(.5 * sol.x[j], v);
+      dual.add(-.5 * sol.x[j], v);
+    }
+    primal.add(q[j], sol.x[j]);
+    g.add(1., q[j]);
+    for (int i = 0; i < m; ++i)
+      g.add(a(i, j), sol.z[i]);
+    if (!(std::abs(g.value()) <= tol))
+      return false;
+  }
+  for (int i = 0; i < m; ++i)
+    dual.add(-b[i], sol.z[i]);
+  return products <= budget && std::abs(primal.value() - optimum) <= budget &&
+         std::abs(dual.value() - optimum) <= budget &&
+         std::abs(primal.value() - dual.value()) <= budget;
+}
+
 bool run(unsigned seed, Status &status, Suite suite) {
+  if (suite == Suite::Scaled)
+    return scaled(seed, status);
   const bool sparse = suite == Suite::Sparse || suite == Suite::LargeSparse;
   const bool parallel = suite == Suite::Parallel;
   const bool bounds = suite == Suite::Bounds;
@@ -242,6 +364,8 @@ int main(int argc, char **argv) {
   unsigned count = 100000;
   if (argc > 1) {
     const std::string_view option(argv[1]);
+    if (option == "--scaled")
+      suite = Suite::Scaled;
     if (option == "--sparse")
       suite = Suite::Sparse;
     if (option == "--large-sparse")
@@ -259,7 +383,7 @@ int main(int argc, char **argv) {
         parsed.ptr != end || !count) {
       std::cerr << "Usage: mixed_stress [--sparse COUNT | --large-sparse COUNT "
                    "| --parallel-rows COUNT | --bound-combinations COUNT "
-                   "| --row-triples COUNT]\n";
+                   "| --row-triples COUNT | --scaled COUNT]\n";
       return 2;
     }
   }
@@ -286,7 +410,18 @@ int main(int argc, char **argv) {
     for (unsigned seed : {1703u, 3019u, 10114u})
       if (suite != Suite::LargeSparse || seed >= count)
         test(seed, Suite::LargeSparse);
+  // Include difficult systems beyond the short CI sweep. These cover
+  // weak rows, affine recovery, singular active sets and inactive bounds.
+  if (suite == Suite::Scaled)
+    for (unsigned seed :
+         {2698u,   3712u,   9356u,   12954u,  19558u,  21772u,  27772u,
+          33536u,  34372u,  37186u,  40978u,  44098u,  45598u,  51838u,
+          52556u,  53870u,  63656u,  112736u, 115918u, 183358u, 188698u,
+          212158u, 317278u, 389156u, 433076u, 565676u, 905576u, 949197u})
+      if (seed >= count)
+        test(seed, suite);
   const char *label = suite == Suite::Small      ? "mixed"
+                      : suite == Suite::Scaled   ? "scaled"
                       : suite == Suite::Parallel ? "parallel-row"
                       : suite == Suite::Bounds   ? "combined-bound"
                       : suite == Suite::Triples  ? "three-row"
