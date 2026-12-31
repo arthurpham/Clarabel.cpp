@@ -694,6 +694,7 @@ int main() {
                PowerConeT<>(1. / 3), PowerConeT<>(.5)},
               Status::Solved, -std::cbrt(5.), 1e-6, opt);
       }
+  // Keep the sparse expansion covered even with constant tail rows.
   // The norm of 1024 ones is 32.
   Eigen::SparseMatrix<double> gp(1026, 1);
   gp.insert(0, 0) = -1;
@@ -701,7 +702,7 @@ int main() {
   V gb = V::Ones(1026);
   gb.head(2).setZero();
   DefaultSolver<> gen(zero, V::Ones(1), gp, gb,
-                      {GenPowerConeT<>({.4, .6}, 1024)});
+                      {GenPowerConeT<>({.4, .6}, 1024)}, full);
   gen.solve();
   if (gen.info().status != Status::Solved ||
       std::abs(gen.info().cost_primal - 32) > 1e-6 ||
@@ -710,6 +711,48 @@ int main() {
               << gen.info().cost_primal << " " << gen.info().linsolver.nnzA
               << "\n";
     ++failures;
+  }
+  // A fixed head must stay in the geometric mean. With the constant
+  // tail (3, -4) the constraint is 5(x+3) >= 25 + (2-x)^2, so x >= 2.
+  // Also exercise a zero constant tail with x >= |2-x|.
+  for (bool zeros : {false, true}) {
+    constexpr int m = 76;
+    Eigen::SparseMatrix<double> rows(m, 1);
+    V bounds = V::Zero(m);
+    rows.insert(0, 0) = -1;
+    bounds[0] = 1;
+    rows.insert(1, 0) = -1;
+    rows.insert(2, 0) = -1;
+    if (zeros)
+      rows.insert(3, 0) = -1;
+    else {
+      bounds.segment<3>(1) << 3, 3, 5;
+      bounds[4] = 3;
+      bounds[m - 1] = -4;
+    }
+    rows.insert(30, 0) = 1;
+    bounds[30] = 2;
+    DefaultSolver<> tail(zero, V::Ones(1), rows, bounds,
+                         {NonnegativeConeT<>(1),
+                          GenPowerConeT<>({.25, .25, .5}, m - 4)});
+    tail.solve();
+    const auto r = tail.solution();
+    auto member = [&](const auto &v, bool dual) {
+      if (v.head(4).minCoeff() < 0)
+        return false;
+      const auto a = v.template segment<3>(1);
+      const double product = std::sqrt(a[0] * a[1]) * a[2];
+      return v.tail(m - 4).squaredNorm() <= (dual ? 8 : 1) * product + 1e-8;
+    };
+    if (r.status != Status::Solved ||
+        std::abs(r.x[0] - (zeros ? 1 : 2)) > 1e-7 ||
+        (rows * r.x + r.s - bounds).norm() > 1e-7 ||
+        std::abs(1 + (rows.transpose() * r.z)[0]) > 1e-8 ||
+        std::abs(r.s.dot(r.z)) > 1e-7 || !member(r.s, false) ||
+        !member(r.z, true) || tail.info().linsolver.nnzA >= 40) {
+      std::cerr << "generalized power tail rotation " << zeros << "\n";
+      ++failures;
+    }
   }
   return failures != 0;
 }
