@@ -46,8 +46,11 @@ def prepare(child, p, q, a, b, cones):
     return solve
 
 
-def native_reference(rust):
-    (status, obj, rp, rd, iters, seconds), x, z, s = solve_rust(rust)
+def native_reference(rust, genpower):
+    result = solve_rust(rust, genpower=genpower)
+    if result is None:
+        return None
+    (status, obj, rp, rd, iters, seconds), x, z, s = result
     return SimpleNamespace(status=getattr(clarabel.SolverStatus, status), obj_val=obj,
                            r_prim=rp, r_dual=rd, iterations=iters, solve_time=seconds,
                            x=x, z=z, s=s)
@@ -78,7 +81,8 @@ def compare(args, rust, cpp):
         if any(spec.startswith("d ") for spec, _ in cones):
             continue  # Rust PSD support requires BLAS and LAPACK.
         send_problem(rust, np.triu(p), q, a, b, [cone(spec) for spec, _ in cones])
-        row = conic.compare(cpp, case, None, repeats, lambda: native_reference(rust))
+        genpower = any(spec.startswith("g ") for spec, _ in cones)
+        row = conic.compare(cpp, case, None, repeats, lambda: native_reference(rust, genpower))
         # Keep the original convergence gate on all 50 timed SOC,
         # exponential and power problems. Additional problems can have
         # a non-Solved reference status. Retain them without a time ratio.

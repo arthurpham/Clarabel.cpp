@@ -34,9 +34,17 @@ def solve_cpp(child, n, m):
     return stats, values[:n], values[n:n + m], values[n + m:]
 
 
-def solve_rust(child):
+def solve_rust(child, *, genpower=False):
     print("!", file=child.stdin, flush=True)
-    stats, z, s = json.loads(child.stdout.readline())
+    line = child.stdout.readline()
+    if not line:
+        raise RuntimeError("Rust reference exited without a result")
+    result = json.loads(line)
+    if result == "ReferencePanic":
+        if not genpower:
+            raise ValueError("Unexpected Rust reference panic")
+        return None
+    stats, z, s = result
     x = stats.pop()
     # serde_json represents nonfinite numbers as null.
     stats = tuple(math.nan if v is None else v for v in stats)

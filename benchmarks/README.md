@@ -400,7 +400,9 @@ problems require both solvers to return Solved, residuals at most 1e-8
 and a scaled objective difference at most 1e-6. The remaining cases
 are 13 timed generalized power problems and 240 untimed problems
 with SOCs or generalized power cones. These may have a non-Solved Rust
-result, which excludes them from timings. The same [QP](#native-qp-audit)
+result, which excludes them from timings. As in the wheel comparison,
+the known generalized power assertion in Rust 0.11.1 is recorded as
+`ReferencePanic`. Other panics fail the run. The same [QP](#native-qp-audit)
 and [conic](#conic-benchmarks) vector checks apply to every pair.
 The Python wheel comparison also covers the 15 PSD problems, which
 require BLAS and LAPACK in Rust.

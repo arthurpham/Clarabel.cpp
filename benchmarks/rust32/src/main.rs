@@ -2,6 +2,7 @@
 use clarabel::algebra::CscMatrix;
 use clarabel::solver::{DefaultSettings, DefaultSolver, IPSolver, SupportedConeT};
 use std::io::{self, BufRead, Write};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::time::Instant;
 
 type Problem = (
@@ -41,7 +42,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         let start = Instant::now();
         let mut solver = DefaultSolver::new(p, q, a, b, cones, settings)?;
-        solver.solve();
+        if let Err(cause) = catch_unwind(AssertUnwindSafe(|| solver.solve())) {
+            // As in the Python wheel comparison, record only the known
+            // 0.11.1 generalized-power assertion. Discard this solver.
+            if full
+                && cones
+                    .iter()
+                    .any(|c| matches!(c, SupportedConeT::GenPowerConeT(..)))
+                && cause.downcast_ref::<&str>() == Some(&"assertion failed: ζ > T::zero()")
+            {
+                writeln!(stdout, "\"ReferencePanic\"")?;
+                stdout.flush()?;
+                continue;
+            }
+            resume_unwind(cause);
+        }
         let seconds = start.elapsed().as_secs_f64();
         let s = &solver.solution;
         let row = (

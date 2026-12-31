@@ -127,6 +127,19 @@ class ConicAuditTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             list(conic.blocks([conic.soc(2)], 3))
 
+    def test_reference_panic(self):
+        # A known assertion has its own record. A missing result or
+        # a panic on any other cone is still an error.
+        def driver(result):
+            return SimpleNamespace(stdin=StringIO(), stdout=StringIO(result))
+
+        panic = '"ReferencePanic"\n'
+        self.assertIsNone(native32.native_reference(driver(panic), True))
+        with self.assertRaises(ValueError):
+            native32.native_reference(driver(panic), False)
+        with self.assertRaisesRegex(RuntimeError, "exited"):
+            native32.native_reference(driver(""), True)
+
 
 if __name__ == "__main__":
     unittest.main()
