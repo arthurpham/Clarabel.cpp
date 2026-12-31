@@ -210,6 +210,11 @@ products is too large, it can first try one correction on a tentative
 active set. It zeros the smaller of each equilibrated slack and multiplier
 pair on a private copy. If the corrected point fails verification, the
 interior-point method continues from its unmodified iterate.
+When a nearly full step uses little centering, the solver can test
+the endpoint of the Newton direction. If the endpoint misses an
+equation check, it can reuse the same factorization to refine that
+candidate before taking another iteration. The stopping tolerances
+and the interior step fraction stay unchanged.
 The solver keeps a verified solution unless the candidate passes the
 original checks and meets `tol_feas` on each equation in absolute units.
 The reported residuals and stopping criteria remain normalized. Absolute

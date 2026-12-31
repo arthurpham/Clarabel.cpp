@@ -19,7 +19,8 @@ def problems(data, repeats):
     # QETAMACR and QPILOTNO exercise nearly coincident bounds after
     # elimination. Repeating the check on shifted rows can force a retry.
     extra = ["CONT-050", "CVXQP2_M", "LISWET3", "Q25FV47",
-             "QPCBOEI1", "QETAMACR", "QPILOTNO", "QFORPLAN"]
+             "QPCBOEI1", "QETAMACR", "QPILOTNO", "QFORPLAN",
+             "GOULDQP3", "QSHIP04S", "QSHARE2B"]
     for name in SMOKE + extra + SMALL_MIXED:
         yield "qp", name, encode(*load(data / f"{name}.mat")), None, repeats or 12
     for case, timed in conic.problems(1):
