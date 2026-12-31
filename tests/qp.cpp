@@ -1752,6 +1752,35 @@ void largeRightHandSides() {
               dual.lpNorm<Eigen::Infinity>() <= 1e-8,
           "large equality and loose upper bound in original units");
   }
+
+  // The RHS looks large only because the entire equality is expressed
+  // in different units. Holding the homogeneous scale fixed here can
+  // leave the stationarity error above tolerance.
+  Eigen::MatrixXd R = Eigen::MatrixXd::Zero(5, 5);
+  R.diagonal() << 8., .125, .125, .5, .5;
+  R(0, 1) = .5;
+  R(1, 2) = 1.;
+  R(2, 4) = .25;
+  const M H = (R.transpose() * R).eval().sparseView();
+  M A(2, 5);
+  A.insert(0, 1) = -0x1p21;
+  A.insert(0, 2) = -7. * 0x1p21;
+  A.insert(0, 3) = 4. * 0x1p21;
+  A.insert(1, 2) = 32.;
+  A.insert(1, 4) = 64.;
+  V point(5), multiplier(2), slack(2);
+  point << 1.5, -1.5, 1., -1., .25;
+  multiplier << 5. * 0x1p-25, 0.;
+  slack << 0., 16.;
+  const V q = -H * point - A.transpose() * multiplier;
+  DefaultSolver<> solver(H, q, A, A * point + slack,
+                         {ZeroConeT<>(1), NonnegativeConeT<>(1)});
+  solved(solver);
+  const auto r = solver.solution();
+  check((A * (r.x - point) + (r.s - slack)).lpNorm<Eigen::Infinity>() <= 1e-8 &&
+            (H * (r.x - point) + A.transpose() * (r.z - multiplier))
+                    .lpNorm<Eigen::Infinity>() <= 1e-8,
+        "stationarity after a change of equality units");
 }
 
 void complementaryRefinement() {

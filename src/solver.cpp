@@ -535,14 +535,17 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
   const bool mixedInit = mixed && !restart && degree <= m;
   bool normwise = mixedInit || (fastQp && m > n && H.nonZeros());
   // Large equality rows can make refinement of the constant homogeneous
-  // direction expensive near convergence. Ignore loose upper bounds.
+  // direction expensive near convergence. Require a large RHS even
+  // after equilibration. A change of row units alone should not
+  // enable this step. Ignore loose upper bounds.
   // Keep the full embedding if rounding a slack alone could exceed tol.
   const double rhsLimit = o.tol_feas / std::numeric_limits<double>::epsilon();
   bool largeEquality = false;
   if (fastQp && original && mixedInit && normb <= rhsLimit &&
       normb > rhsLimit / 8)
     for (int i = 0; i < m && !largeEquality; ++i)
-      largeEquality = !inequality[i] && std::abs(b[i]) > rhsLimit / 8;
+      largeEquality = !inequality[i] && std::abs(b[i]) > rhsLimit / 8 &&
+                      std::abs(f[i]) > o.equilibrate_max_scaling;
   // Small conic systems can also stall near a face or a separating ray.
   // Leave observed iterations and short custom budgets uninterrupted.
   const bool smallConic = conic && !termination_callback && !o.verbose &&
@@ -962,6 +965,15 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
       if (normwise && std::max({I.gap_rel, I.res_primal, I.res_dual}) <
                           o.reduced_tol_feas)
         normwise = false;
+      // Once both residuals and the product checks pass, a small
+      // remaining gap can be closed by a primal-dual step at fixed
+      // scale. Re-evaluate the conditions before each step and keep
+      // the embedding available for infeasibility and recovery.
+      // rowCheck needs ax before it is reused for the scaled residual.
+      const bool polish = largeEquality && !normwise && canRefine &&
+                          meetsTolerance(o.tol_feas, 100 * o.tol_gap_abs,
+                                         100 * o.tol_gap_rel) &&
+                          productCheck(o.tol_feas) && rowCheck(o.tol_feas);
       kkt.factor(h, cones.values, rowOnly, normwise);
       V &HX = px;
       V &rz = ax;
@@ -973,14 +985,6 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
       // The embedding also needs the constant RHS. Solve both in
       // one traversal of L when that scalar direction is active.
       rhs << rx, S - rz;
-      // Once both residuals and the product checks pass, a small
-      // remaining gap can be closed by a primal-dual step at fixed
-      // scale. Re-evaluate the conditions before each step and keep
-      // the embedding available for infeasibility and recovery.
-      const bool polish = largeEquality && !normwise && canRefine &&
-                          meetsTolerance(o.tol_feas, 100 * o.tol_gap_abs,
-                                         100 * o.tol_gap_rel) &&
-                          productCheck(o.tol_feas) && rowCheck(o.tol_feas);
       if (fixedTau || polish) {
         kkt.solve(rhs, v);
       } else {
