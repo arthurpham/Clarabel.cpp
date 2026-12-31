@@ -480,6 +480,38 @@ void checkFactorColumns() {
   }
 }
 
+// Distinguish the dimension from the number of entries in L. The band
+// needs more than 65536 slots even when all column indices fit 15 bits.
+// A dense corner also exercises the grouped column updates.
+void checkWideFactorIndices() {
+  DefaultSettings<> settings;
+  settings.iterative_refinement_enable = false;
+  settings.static_regularization_enable = false;
+  for (int n : {32768, 32769, 65539}) {
+    M P(n, n), A(0, n);
+    P.reserve(5 * n + 48 * 48);
+    for (int j = 0; j < n; ++j) {
+      P.startVec(j);
+      const int first = j < 48 ? 0 : j - 2;
+      const int end = j < 48 ? std::max(48, j + 3) : std::min(n, j + 3);
+      for (int i = first; i < end; ++i)
+        P.insertBack(i, j) = i == j ? 4. : ((i + j) % 7 - 3.5) / 64;
+    }
+    P.finalize();
+    DefaultInfo<> info;
+    KKT kkt(P, A, settings, info);
+    if (info.linsolver.nnzL <= 65536)
+      throw std::runtime_error("expected wide factor offsets");
+    const V expected = V::LinSpaced(n, -1., 3.);
+    const V rhs = P * expected;
+    for (int pass = 0; pass < 2; ++pass) {
+      kkt.factor(V(0));
+      if (!((kkt.solve(rhs) - expected).lpNorm<Eigen::Infinity>() <= 1e-12))
+        throw std::runtime_error("large unrefined factor solve failed");
+    }
+  }
+}
+
 // Compare the paired constant and predictor directions against two separate
 // solves. A large static shift makes the refinement stopping points differ.
 void checkPair(int n, unsigned refinements, bool expanded) {
@@ -541,6 +573,7 @@ int main() {
   checkRetryScale();
   checkRefinementScale();
   checkFactorColumns();
+  checkWideFactorIndices();
   checkDenseTriples();
   checkDiagonalColumns();
   checkEqualityOrdering();
