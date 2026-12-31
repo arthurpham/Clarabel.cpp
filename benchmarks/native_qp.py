@@ -12,7 +12,6 @@ import numpy as np
 import scipy.sparse as sp
 
 import maros
-from optimality import kkt_errors
 from timing_stats import paired_interval
 
 
@@ -52,51 +51,59 @@ def solve_rust(child, *, genpower=False):
     return stats, *(np.asarray(v, dtype=float) for v in (x, z, s))
 
 
-def audit(problem, result):
+def check_sample(problem, result):
     stats, x, z, s = result
-    status, obj, rp, rd, iters, seconds = stats
-    p, q, a, b, e = problem
+    _, q, _, b, _ = problem
     if x.shape != q.shape or z.shape != b.shape or s.shape != b.shape:
         raise ValueError("Incomplete solution vectors")
-    if not 0 < seconds < math.inf:
-        raise ValueError(f"Invalid timer reading {seconds}")
+    if not 0 < stats[-1] < math.inf:
+        raise ValueError(f"Invalid timer reading {stats[-1]}")
+
+
+def audit(problem, result, *, include_absolute=False):
+    check_sample(problem, result)
+    stats, x, z, s = result
+    status, obj, rp, rd, iters, seconds = stats
+    e = problem[4]
     valid = (status == "Solved" and math.isfinite(obj) and
              0 <= rp <= 1e-8 and 0 <= rd <= 1e-8)
     metrics = dict(feasibility=None, stationarity=None, complementarity=None,
                    weighted_stationarity=None, weighted_feasibility=None,
                    gap=None, objective_error=None, min_multiplier=None,
                    slack_cone_error=None, slack_equation=None, slack_product=None)
-    if status == "Solved" and all(np.isfinite(v).all() for v in (x, z, s)):
-        # P is upper triangular. Each off-diagonal term occurs once
-        # in the objective, each diagonal term with weight one half.
-        cost = x @ (q + p @ x) - .5 * x @ (p.diagonal() * x)
-        error = abs(cost - obj) / max(1., abs(obj))
-        # A feasible x can still be paired with an inconsistent returned slack.
-        # Test both the implied and the actual slack on the original rows.
-        rows = np.maximum(1., abs(a) @ abs(x) + abs(b))
-        metrics.update(kkt_errors(problem, x, z), objective_error=error,
+    raw = dict(absolute_feasibility=None, absolute_stationarity=None,
+               absolute_slack_equation=None, small_row_violation=None)
+    if (status == "Solved" and math.isfinite(obj) and
+            all(np.isfinite(v).all() for v in (x, z, s))):
+        errors, raw = equation_errors(problem, x, z, s, obj)
+        metrics.update(errors,
                        slack_cone_error=max(np.max(abs(s[:e]), initial=0.),
                                             np.max(-s[e:], initial=0.)),
-                       slack_equation=np.max(abs(a @ x + s - b) / rows, initial=0.),
-                       slack_product=np.sum(abs(s * z)) / max(1., abs(cost)),
                        min_multiplier=np.min(z[e:]) if e < len(z) else 0.)
     checked = (valid and metrics["min_multiplier"] is not None and
                metrics["min_multiplier"] >= 0 and metrics["slack_cone_error"] == 0 and
                all(0 <= v <= 1e-8 for key, v in metrics.items()
                    if key != "min_multiplier"))
+    if include_absolute:
+        metrics.update(raw)
     return dict(status=status, objective=obj, primal=rp, dual=rd, iterations=iters,
                 reported_ok=int(valid), checked=int(checked), **metrics)
 
 
 def absolute_errors(problem, x, z, s):
     """Original-unit maxima and small-row checks with exact dot products."""
+    return equation_errors(problem, x, z, s, 0.)[1]
+
+
+def equation_errors(problem, x, z, s, reported):
+    """Evaluate the KKT equations and costs before rounding any dot product."""
     p, q, a, b, e = problem
     p, a = p.tocsc(), a.tocsc()
     # Each input is an integer times 2**-bits. A common denominator
     # lets Python integers accumulate even large cancellations exactly.
     # Using the observed exponents keeps typical integers small.
     bits = 53 - min(int(np.frexp(v)[1].min(initial=0))
-                    for v in (p.data, q, a.data, b, x, z, s))
+                    for v in (p.data, q, a.data, b, x, z, s, np.array([reported])))
 
     def units(v):
         n, d = float(v).as_integer_ratio()
@@ -104,17 +111,33 @@ def absolute_errors(problem, x, z, s):
 
     x = list(map(units, x))
     z = list(map(units, z))
+    s = list(map(units, s))
     rows = [-(units(v) << bits) for v in b]
     sizes = list(map(abs, rows))
     coefficients = [0] * len(rows)
     grad = [units(v) << bits for v in q]
+    columns = list(map(abs, grad))
+    # Equations have denominator 2**(2*bits). Objective values
+    # have a third factor for x or z and another 2 for the half.
+    one = 1 << (2 * bits)
+    cost_unit = one << (bits + 1)
+    linear = 2 * sum(v * xj for v, xj in zip(grad, x))
+    neg_bz = 2 * sum(v * zi for v, zi in zip(rows, z))
+    quadratic = 0
     for j, xj in enumerate(x):
+        # P is supplied in upper triangular form. A diagonal entry
+        # contributes once to x'Px and each off-diagonal entry twice.
         for k in range(p.indptr[j], p.indptr[j + 1]):
             i = p.indices[k]
             value = units(p.data[k])
-            grad[j] += value * x[i]
+            product = value * x[i]
+            grad[j] += product
+            columns[j] += abs(product)
+            quadratic += product * xj * (1 if i == j else 2)
             if i != j:
-                grad[i] += value * xj
+                product = value * xj
+                grad[i] += product
+                columns[i] += abs(product)
         for k in range(a.indptr[j], a.indptr[j + 1]):
             i = a.indices[k]
             value = units(a.data[k])
@@ -122,32 +145,54 @@ def absolute_errors(problem, x, z, s):
             rows[i] += product
             sizes[i] += abs(product)
             coefficients[i] = max(coefficients[i], abs(value))
-            grad[j] += value * z[i]
+            product = value * z[i]
+            grad[j] += product
+            columns[j] += abs(product)
 
-    def original(value):
+    def ratio(value, denominator=one):
         try:
-            return value / (1 << (2 * bits))
+            return value / denominator
         except OverflowError:
             return math.inf
 
-    # Flooring the denominator at one can hide a constraint whose
-    # coefficients and RHS are all tiny. Include the coefficient norm
-    # so a homogeneous equation near x = 0 still has an absolute floor
-    # in variable units. Leave constant rows to the absolute checks.
-    primal, small = 0, 0.
-    one = 1 << (2 * bits)
+    primal, dual = linear + quadratic, neg_bz - quadratic
+    scale = max(cost_unit, abs(primal))
+    objective = units(reported) << (2 * bits + 1)
+    raw_feas = raw_slack = products = 0
+    feasibility = slack = small = 0.
     for i, v in enumerate(rows):
         violation = abs(v) if i < e else max(v, 0)
-        primal = max(primal, violation)
+        error = abs(v + (s[i] << bits))
+        raw_feas = max(raw_feas, violation)
+        raw_slack = max(raw_slack, error)
+        feasibility = max(feasibility, ratio(violation, max(one, sizes[i])))
+        slack = max(slack, ratio(error, max(one, sizes[i])))
+        if i >= e:
+            products += abs(v * z[i])
+        # Include the coefficient norm for a small homogeneous row.
+        # A constant row keeps the original absolute test.
         size = max(sizes[i], coefficients[i] << bits)
         if coefficients[i] and size < one:
-            small = max(small, violation / size)
-    slack = max((abs(v + (units(s[i]) << bits))
-                 for i, v in enumerate(rows)), default=0)
-    return dict(absolute_feasibility=original(primal),
-                absolute_stationarity=original(max(map(abs, grad), default=0)),
-                absolute_slack_equation=original(slack),
-                small_row_violation=small)
+            small = max(small, ratio(violation, size))
+    stationarity = max((ratio(abs(g), max(one, size))
+                        for g, size in zip(grad, columns)), default=0.)
+    weighted_grad = sum(g * xj for g, xj in zip(grad, x))
+    weighted_rows = sum(r * zi for r, zi in zip(rows, z))
+    slack_product = sum(abs(si * zi) for si, zi in zip(s, z))
+    metrics = dict(feasibility=feasibility, stationarity=stationarity,
+                   complementarity=ratio(2 * products, scale),
+                   weighted_stationarity=ratio(2 * abs(weighted_grad), scale),
+                   weighted_feasibility=ratio(2 * abs(weighted_rows), scale),
+                   gap=ratio(abs(primal - dual), scale),
+                   objective_error=ratio(abs(primal - objective),
+                                         max(cost_unit, abs(objective))),
+                   slack_equation=slack,
+                   slack_product=ratio(slack_product << (bits + 1), scale))
+    raw = dict(absolute_feasibility=ratio(raw_feas),
+               absolute_stationarity=ratio(max(map(abs, grad), default=0)),
+               absolute_slack_equation=ratio(raw_slack),
+               small_row_violation=small)
+    return metrics, raw
 
 
 def adaptive_repeats(seconds):
@@ -159,26 +204,36 @@ def adaptive_repeats(seconds):
     return 4
 
 
+def same_solution(previous, sample):
+    status = sample[0][0]
+    if status != previous[0][0]:
+        return False
+    if status != "Solved":
+        return True
+    # Compare every statistic except time and all three full vectors.
+    return (sample[0][:-1] == previous[0][:-1] and
+            all(np.array_equal(a, b) for a, b in zip(sample[1:], previous[1:])))
+
+
 def measure(cpp, rust, problem, rust_first, repeats):
     p, q, a, b, e = problem
     send_problem(rust, p, q, a, b,
                  [{"ZeroConeT": e}, {"NonnegativeConeT": b.size - e}])
     cpp.stdin.write(maros.encode(*problem))
-    results = {}
     last = {}
     times = {"cpp": [], "rust": []}
     solvers = {"cpp": lambda: solve_cpp(cpp, len(q), len(b)), "rust": lambda: solve_rust(rust)}
     order = ["rust", "cpp"] if rust_first else ["cpp", "rust"]
-    # Audit the warmup as well as every measured solve.
+    # Verify that each measured solution reproduces the warmup. This
+    # lets us audit all identical vectors with one exact calculation
+    # after the final timing pair, without pausing between solves.
     def pair():
         for name in order:
             sample = solvers[name]()
-            row = audit(problem, sample)
-            if name in results and (row["status"] != results[name]["status"] or
-                                    (row["status"] == "Solved" and row != results[name])):
+            check_sample(problem, sample)
+            if name in last and not same_solution(last[name], sample):
                 raise RuntimeError(f"Inconsistent repeated {name} solve")
-            results[name] = row
-            last[name] = sample[1:]
+            last[name] = sample
             times[name].append(sample[0][-1])
         order.reverse()
 
@@ -190,6 +245,8 @@ def measure(cpp, rust, problem, rust_first, repeats):
     for _ in range(count):
         pair()
 
+    results = {name: audit(problem, sample, include_absolute=True)
+               for name, sample in last.items()}
     c, r = results["cpp"], results["rust"]
     error = abs(c["objective"] - r["objective"]) / max(1., abs(r["objective"]))
     match = c["checked"] and r["reported_ok"] and error <= 1e-6
@@ -197,17 +254,9 @@ def measure(cpp, rust, problem, rust_first, repeats):
                verified_match=int(match and r["checked"]), scaled_error=error)
     for name in ("cpp", "rust"):
         row.update({name + "_" + key: val for key, val in results[name].items()})
-        # Do the more expensive integer calculation once per solver
-        # after all the interleaved timing pairs have completed.
-        raw = dict(absolute_feasibility=None, absolute_stationarity=None,
-                   absolute_slack_equation=None, small_row_violation=None)
-        if (results[name]["status"] == "Solved" and
-                all(np.isfinite(v).all() for v in last[name])):
-            raw = absolute_errors(problem, *last[name])
-        row.update({name + "_" + key: val for key, val in raw.items()})
         row[name + "_absolute_checked"] = int(
             results[name]["checked"] and
-            max(v for k, v in raw.items() if k.startswith("absolute_")) <= 1e-8)
+            max(v for k, v in results[name].items() if k.startswith("absolute_")) <= 1e-8)
         row[name + "_seconds"] = median(times[name])
         row[name + "_samples_seconds"] = " ".join(map(str, times[name]))
     row["cpp_over_rust"] = row["cpp_seconds"] / row["rust_seconds"] if match else None

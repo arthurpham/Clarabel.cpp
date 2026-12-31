@@ -34,15 +34,22 @@ triangle of P. The tolerance for scaled errors and reported residuals
 is 1e-8. Each C++ result must pass all checks. The `rust_checked` column
 records how the reference fares under the same independent checks.
 
-For the last measured solution, the audit also evaluates three maxima in
-the original units of the input. It measures the largest equality error
-or inequality violation (`absolute_feasibility`), the largest entry in
+The warmup and every measured solve must reproduce the same status.
+For a Solved result, the statistics other than time and every entry of
+the solution vectors must also agree. After timing, the audit converts
+the binary64 data and solution vectors to integers over a common power
+of two. It forms the costs, equations, weighted products and scales
+exactly before rounding each error ratio for reporting. This matters
+when large terms of opposite signs nearly cancel. For example, an
+upper triangular evaluation of `(x + y)^2 / 2 - x - y` at
+`x = 2^40, y = 1 - x` can lose the entire cost of -1/2.
+
+The audit also evaluates three maxima in the original units of the
+input. It measures the largest equality error or inequality violation
+(`absolute_feasibility`), the largest entry in
 absolute value of `Px + q + A'z` (`absolute_stationarity`) and of
-`Ax + s - b` (`absolute_slack_equation`). It converts binary64 inputs and
-outputs to integers over a common power of two, accumulates products and
-sums exactly, then rounds the maxima to binary64 for reporting. This
-avoids dependence on the host's `long double` precision when large terms
-cancel. The calculation runs after all timing pairs for that problem.
+`Ax + s - b` (`absolute_slack_equation`). The same integer arithmetic avoids
+dependence on the host's `long double` precision.
 The `cpp_absolute_checked` and `rust_absolute_checked` columns require the
 scaled checks and all three absolute maxima at or below 1e-8. The audit
 requires C++ to pass both sets of checks on the pinned QPs. These
