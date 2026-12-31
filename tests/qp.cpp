@@ -423,6 +423,111 @@ void combinedBounds() {
   }
 }
 
+void rowCycle() {
+  // x <= y <= z, but z <= x - gap. No two rows are proportional.
+  for (bool equality : {false, true}) {
+    M P(3, 3), A(3, 3);
+    P.setIdentity();
+    const double sign = equality ? -1. : 1.;
+    A.insert(0, 0) = 3. * sign;
+    A.insert(0, 1) = -3. * sign;
+    A.insert(1, 1) = 5.;
+    A.insert(1, 2) = -5.;
+    A.insert(2, 0) = -7.;
+    A.insert(2, 2) = 7.;
+    V b = V::Zero(3);
+    const std::vector<SupportedConeT<>> cones{
+        ZeroConeT<>(int(equality)), NonnegativeConeT<>(3 - int(equality))};
+    for (bool presolve : {false, true}) {
+      DefaultSettings<> opt;
+      opt.presolve_enable = presolve;
+      b[2] = -7. * 0x1p-38;
+      DefaultSolver<> solver(P, -V::Ones(3), A, b, cones, opt);
+      solver.solve();
+      const auto r = solver.solution();
+      check(r.status == Status::PrimalInfeasible &&
+                r.z.tail(3 - int(equality)).minCoeff() >= 0. &&
+                r.x.isZero(0.) && r.s.isZero(0.) &&
+                std::abs(1. + b.dot(r.z)) <= opt.tol_infeas_rel &&
+                (A.transpose() * r.z).isZero(0.) && std::isnan(r.obj_val) &&
+                std::isnan(r.obj_val_dual),
+            "narrow inconsistent cycle");
+      solver.set_termination_callback(
+          [](const DefaultInfo<> &) { return true; });
+      solver.solve();
+      check(solver.info().status == Status::CallbackTerminated,
+            "row cycle bypassed callback");
+      solver.unset_termination_callback();
+      b[2] = 0.;
+      solver.update_b(b);
+      solved(solver);
+      check((solver.solution().x - V::Ones(3)).norm() < 1e-7,
+            "touching cycle after RHS update");
+    }
+  }
+}
+
+void smallActiveSet() {
+  M P(2, 2), A(3, 2);
+  P.insert(0, 0) = 2.;
+  P.insert(0, 1) = .5;
+  P.insert(1, 1) = 2.;
+  A.insert(0, 0) = 1.;
+  A.insert(1, 0) = -1.;
+  A.insert(0, 1) = 1.;
+  A.insert(2, 1) = 1.;
+  const V q = Eigen::Vector2d(-4., -5.5);
+  V b = Eigen::Vector3d(3., -.75, 4.);
+  DefaultSolver<> solver(P, q, A, b, {NonnegativeConeT<>(3)});
+  solved(solver);
+  auto r = solver.solution();
+  check(!r.iterations && solver.info().linsolver.name == "lu" &&
+            (r.x - Eigen::Vector2d(1., 2.)).norm() < 1e-14 &&
+            (r.z - Eigen::Vector3d(1., 0., 0.)).norm() < 1e-14 &&
+            (r.s - Eigen::Vector3d(0., .25, 2.)).norm() < 1e-14,
+        "active inequality and slack reconstruction");
+  b[0] = 5.;
+  solver.update_b(b);
+  solved(solver);
+  check(!solver.info().iterations && solver.solution().z.isZero(0.) &&
+            (solver.solution().x - Eigen::Vector2d(1.4, 2.4)).norm() < 1e-14,
+        "stale active inequality after RHS update");
+  solver.set_termination_callback([](const DefaultInfo<> &) { return true; });
+  solver.solve();
+  check(solver.info().status == Status::CallbackTerminated,
+        "small active set bypassed termination callback");
+  solver.unset_termination_callback();
+  DefaultSettings<> opt;
+  opt.max_iter = 1;
+  solver.update_settings(opt);
+  solver.solve();
+  check(solver.info().iterations == 1 &&
+            solver.info().status == Status::MaxIterations,
+        "small active set ignored iteration limit");
+  opt.time_limit = 0.;
+  opt.max_iter = 200;
+  solver.update_settings(opt);
+  solver.solve();
+  check(solver.info().status == Status::MaxTime,
+        "small active set ignored time limit");
+  opt.time_limit = std::numeric_limits<double>::infinity();
+  opt.presolve_enable = false;
+  solver.update_settings(opt);
+  solved(solver);
+  check(solver.info().iterations > 0, "active set used with presolve disabled");
+
+  // A bound must enter the system before the KKT matrix is nonsingular.
+  M H(2, 2), B(1, 2);
+  H.insert(0, 0) = 1.;
+  B.insert(0, 1) = -1.;
+  DefaultSolver<> linear(H, Eigen::Vector2d(-2., 1.), B, -V::Ones(1),
+                         {NonnegativeConeT<>(1)});
+  solved(linear);
+  check(!linear.info().iterations && linear.solution().z[0] == 1. &&
+            (linear.solution().x - Eigen::Vector2d(2., 1.)).isZero(0.),
+        "bound on a variable with linear cost");
+}
+
 void certificates() {
   M P(1, 1), A(2, 1);
   A.insert(0, 0) = 1;
@@ -1632,6 +1737,8 @@ int main() {
   contradictoryFixedRows();
   parallelBounds();
   combinedBounds();
+  rowCycle();
+  smallActiveSet();
   largeBoundUnits();
   certificates();
   certificateBudget();

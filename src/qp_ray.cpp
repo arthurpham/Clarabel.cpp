@@ -2,6 +2,7 @@
 #include "compensated.hpp"
 #include "conic.hpp"
 #include <Eigen/LU>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <numeric>
@@ -195,6 +196,60 @@ RayWeight ratioWeight(int i, double a, double c) {
           denominator};
 }
 
+// Keep the relative weights exact. For large separating multipliers a
+// single rounded product or a different summation order can be visible
+// in the normalization even though the direction is correct.
+template <class Weights, class Check>
+bool normalizeWeights(const V &b, const std::vector<bool> &inequality,
+                      const Weights &active, double factor, double tol, V &ray,
+                      Check check) {
+  ray.setZero(b.size());
+  return commonScale(factor, [&](double scale, bool &stable) {
+    CompensatedDot norm;
+    double sum = 0.;
+    bool exact = true;
+    for (const auto &w : active) {
+      const int i = w.index;
+      ray[i] = w.value * scale;
+      if (!std::isfinite(ray[i]) || (inequality[i] && ray[i] < 0) ||
+          std::fma(w.value, scale, -ray[i]) != 0)
+        return false;
+      norm.add(b[i], ray[i]);
+      exact = exact && norm.error == 0.;
+      sum += std::abs(norm.sum) + std::abs(b[i] * ray[i]);
+    }
+    constexpr double eps = std::numeric_limits<double>::epsilon();
+    // The correction accumulates errors of order eps times the sum
+    // of magnitudes. Account for rounding that correction as well.
+    const double uncertainty =
+        exact ? 0. : 8. * active.size() * eps * eps * sum;
+    if (!(norm.value() < -uncertainty &&
+          std::abs((1 + norm.sum) + norm.error) + uncertainty <= tol &&
+          std::abs(1 + b.dot(ray)) <= tol))
+      return false;
+    // Prefer all but one term to be exact multiples of the spacing at
+    // the largest partial sum. The remaining term carries the gap.
+    if (!std::isfinite(sum))
+      stable = false;
+    else if (eps * sum * active.size() > tol / 4) {
+      int exponent;
+      std::frexp(sum, &exponent);
+      const double step =
+          std::ldexp(1., exponent - std::numeric_limits<double>::digits);
+      int exceptions = 0;
+      for (const auto &w : active) {
+        const int i = w.index;
+        const double p = b[i] * ray[i];
+        if (std::fma(b[i], ray[i], -p) != 0. ||
+            std::round(p / step) * step != p)
+          ++exceptions;
+      }
+      stable = exceptions <= 1;
+    }
+    return check(stable);
+  });
+}
+
 // Find a separating direction supported by one row and one simple
 // bound on each variable in that row. Each column still has at most
 // two contributions to its certificate equation.
@@ -277,58 +332,22 @@ bool boxRay(const M &A, const V &b, const std::vector<bool> &inequality,
     // common normalization factor, which can move a tie either way.
     if (!(-gap.value() > double(common) * margin.value()))
       return false;
-    V ray = V::Zero(m);
-    auto normalized = [&](double scale, bool &stable) {
-      CompensatedDot norm;
-      double sum = 0.;
-      bool exact = true;
+    V ray;
+    auto check = [&](bool &stable) {
+      // If the product on the bound is exact, so is its opposite on
+      // the conflicting row once cancelRows verifies cancellation.
       for (const auto &w : active) {
         const int i = w.index;
-        ray[i] = w.value * scale;
-        if (!std::isfinite(ray[i]) || (inequality[i] && ray[i] < 0) ||
-            std::fma(w.value, scale, -ray[i]) != 0)
-          return false;
-        norm.add(b[i], ray[i]);
-        exact = exact && norm.error == 0.;
-        sum += std::abs(norm.sum) + std::abs(b[i] * ray[i]);
-      }
-      constexpr double eps = std::numeric_limits<double>::epsilon();
-      // The correction accumulates errors of order eps times the sum
-      // of magnitudes. Account for rounding that correction as well.
-      const double uncertainty =
-          exact ? 0. : 8. * active.size() * eps * eps * sum;
-      if (!(norm.value() < -uncertainty &&
-            std::abs((1 + norm.sum) + norm.error) + uncertainty <= tol &&
-            std::abs(1 + b.dot(ray)) <= tol))
-        return false;
-      // Prefer exact bound products on the binary grid of the largest
-      // partial sum. This leaves only the conflicting row subject to
-      // rounding when a caller groups the products differently.
-      if (!std::isfinite(sum)) {
-        stable = false;
-        return true;
-      }
-      int exponent;
-      std::frexp(sum, &exponent);
-      const double step =
-          std::ldexp(1., exponent - std::numeric_limits<double>::digits);
-      for (const auto &w : active) {
-        const int i = w.index;
-        if (i == row)
-          continue;
-        const double a = rows[i].pivot;
-        const double p = b[i] * ray[i];
-        if (std::fma(a, ray[i], -(a * ray[i])) != 0. ||
-            (eps * sum * active.size() > tol / 4 &&
-             (std::fma(b[i], ray[i], -p) != 0. ||
-              std::round(p / step) * step != p))) {
-          stable = false;
-          break;
+        if (i != row) {
+          const double a = rows[i].pivot;
+          if (std::fma(a, ray[i], -(a * ray[i])) != 0.)
+            stable = false;
         }
       }
       return true;
     };
-    if (!commonScale(-1 / gap.value(), normalized) ||
+    if (!normalizeWeights(b, inequality, active, -1. / gap.value(), tol, ray,
+                          check) ||
         !cancelRows(A, [&](int i) { return ray[i]; }))
       return false;
     z.swap(ray);
@@ -375,7 +394,204 @@ bool independentRows(const M &A) {
   return !left;
 }
 
+using DenseRows =
+    Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
+
+// When many constraints are tight, first try a feasible point on their
+// common face. If each violation is at most half the resolution times
+// its row one-norm, the triangle inequality rules out a larger weighted
+// gap. Check the original rows, refining the point once if necessary.
+bool commonFace(const DenseRows &data, const V &b,
+                const std::vector<bool> &inequality, const int *index,
+                int count, double resolution) {
+  const int n = data.cols();
+  Eigen::MatrixXd rows(count, n);
+  V rhs(count);
+  for (int r = 0; r < count; ++r) {
+    rows.row(r) = data.row(index[r]);
+    rhs[r] = b[index[r]];
+  }
+  const auto lu = rows.fullPivLu();
+  V point = lu.solve(rhs);
+  V residual(count);
+  for (int pass = 0; pass < 2; ++pass) {
+    bool feasible = true;
+    for (int r = 0; r < count; ++r) {
+      CompensatedDot dot{-rhs[r]};
+      double size = 0.;
+      for (int j = 0; j < n; ++j) {
+        dot.add(rows(r, j), point[j]);
+        size += std::abs(rows(r, j));
+      }
+      residual[r] = -dot.value();
+      const double err =
+          inequality[index[r]] ? dot.value() : std::abs(dot.value());
+      if (!(err <= .5 * resolution * size))
+        feasible = false;
+    }
+    if (feasible)
+      return true;
+    if (!pass)
+      point += lu.solve(residual);
+  }
+  return false;
+}
+
+// Reject ratios that fail even rounded cancellation before attempting
+// an exactly representable normalization on the input coefficients.
+bool certifyTriple(const DenseRows &data, const V &b,
+                   const std::vector<bool> &inequality, int i, int j, int k,
+                   double wi, double wj, double wk, double resolution,
+                   double tol, V &ray) {
+  const int n = data.cols();
+  double size = 0.;
+  for (int r = 0; r < n; ++r) {
+    const double a = data(i, r) * wi, d = data(j, r) * wj, c = data(k, r) * wk;
+    if (a + d + c != 0.)
+      return false;
+    size += std::abs(a) + std::abs(d) + std::abs(c);
+  }
+  CompensatedDot gap;
+  gap.add(b[i], wi);
+  gap.add(b[j], wj);
+  gap.add(b[k], wk);
+  const double det = gap.value();
+  if (!(std::abs(det) > .5 * size * resolution) ||
+      (inequality[i] && (wi > 0) == (det > 0)) ||
+      (inequality[j] && (wj > 0) == (det > 0)) ||
+      (inequality[k] && (wk > 0) == (det > 0)))
+    return false;
+  const std::array<RayWeight, 3> entries{{{i, wi, 1}, {j, wj, 1}, {k, wk, 1}}};
+  auto check = [&](bool &) {
+    // Require exact products and an exact first addition. The last
+    // term is the negative of that sum and cancels in any order.
+    constexpr double floor = 4 * std::numeric_limits<double>::min() /
+                             std::numeric_limits<double>::epsilon();
+    for (int r = 0; r < n; ++r) {
+      CompensatedDot dot;
+      for (int h : {i, j, k}) {
+        const double a = data(h, r);
+        if (!a)
+          continue;
+        const double product = a * ray[h];
+        if (!(std::abs(product) > floor) || std::fma(a, ray[h], -product) != 0.)
+          return false;
+        dot.add(a, ray[h]);
+      }
+      if (dot.sum != 0. || dot.error != 0.)
+        return false;
+    }
+    return true;
+  };
+  return normalizeWeights(b, inequality, entries, -1. / det, tol, ray, check);
+}
+
 } // namespace
+
+// Look for a short separating combination in small polyhedral problems.
+// Every column touched by one row must be touched by another row. Use
+// this necessary condition before forming two-column determinants.
+bool threeRowRay(const M &A, const V &b, const std::vector<bool> &inequality,
+                 const DefaultSettings<> &o, const V *slack, V &z) {
+  const double tol = o.tol_infeas_rel;
+  const double resolution = std::min(
+      {std::numeric_limits<double>::epsilon(), o.tol_feas, o.tol_infeas_abs});
+  const int m = A.rows(), n = A.cols();
+  constexpr int limit = 64;
+  if (m < 3 || n < 2 || m + n > limit)
+    return false;
+  // At a proposed solution only inequalities close to their boundary
+  // are likely to participate. This filters candidates, never proofs.
+  const double cutoff =
+      std::sqrt(std::max(std::numeric_limits<double>::epsilon(), o.tol_feas));
+  bool included[limit];
+  int kept = 0;
+  for (int i = 0; i < m; ++i) {
+    included[i] = !slack || !inequality[i] ||
+                  (*slack)[i] <= cutoff * std::max(1., std::abs(b[i]));
+    kept += included[i];
+  }
+  if (kept < 3)
+    return false;
+  uint64_t support[limit]{};
+  for (int j = 0; j < n; ++j)
+    for (M::InnerIterator a(A, j); a; ++a)
+      if (a.value() && included[a.row()])
+        support[a.row()] |= uint64_t(1) << j;
+  int index[limit], count = 0;
+  for (int i = 0; i < m; ++i)
+    if (support[i] & (support[i] - 1))
+      index[count++] = i;
+  const int general = count;
+  if (general < 2)
+    return false;
+  for (int i = 0; i < m; ++i)
+    if (support[i] && !(support[i] & (support[i] - 1)))
+      index[count++] = i;
+
+  DenseRows data;
+  if (count >= 10 && count > 2 * n && general > 3) {
+    data = A;
+    if (commonFace(data, b, inequality, index, count, resolution))
+      return false;
+  }
+
+  // With two independent rows, a nonzero two-column minor determines
+  // the ratios of all three multipliers up to a common scale.
+  V ray;
+  for (int u = 0; u < general - 1; ++u) {
+    const int i = index[u];
+    for (int v = u + 1; v < general; ++v) {
+      const int j = index[v];
+      const uint64_t any = support[i] | support[j];
+      const uint64_t one = support[i] ^ support[j];
+      int p = -1, q = -1;
+      double wk = 0.;
+      for (int t = v + 1; t < count; ++t) {
+        const int k = index[t];
+        if ((one & ~support[k]) || (support[k] & ~any))
+          continue;
+        if (p < 0) {
+          if (!data.size())
+            data = A;
+          p = 0;
+          while (p < n && !data(i, p))
+            ++p;
+          if (p == n)
+            break;
+          for (int r = 0; r < n; ++r) {
+            if (r == p)
+              continue;
+            const double d = data(i, p) * data(j, r) - data(i, r) * data(j, p);
+            if (d != 0.) {
+              q = r;
+              wk = d;
+              break;
+            }
+          }
+          if (q < 0 || !std::isfinite(wk))
+            break;
+        }
+        const double wi = data(j, p) * data(k, q) - data(j, q) * data(k, p);
+        const double wj = data(i, q) * data(k, p) - data(i, p) * data(k, q);
+        // Test the last column first to reject most dense triples.
+        if (n > 2 && p != n - 1 && q != n - 1) {
+          const int r = n - 1;
+          if (data(i, r) * wi + data(j, r) * wj + data(k, r) * wk != 0.)
+            continue;
+        }
+        if (!wi || !wj)
+          continue;
+        if (certifyTriple(data, b, inequality, i, j, k, wi, wj, wk, resolution,
+                          tol, ray)) {
+          z.swap(ray);
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
 
 // Look for an empty row, conflicting parallel rows or a constraint
 // incompatible with bounds on its individual variables.

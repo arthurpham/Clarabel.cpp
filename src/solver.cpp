@@ -222,20 +222,46 @@ template <> void DefaultSolver<double>::solve_impl(bool original) {
     I.solve_time = elapsed();
     return;
   }
+  // At a proposed optimum, slacks narrow the search for inconsistent
+  // rows. A failed or approximate solve can also benefit from an exact
+  // certificate. Never search a shifted subproblem or override a stop.
+  auto finish = [&] {
+    if (original && !conic && n + m <= 64 && n >= 2 && m >= 3) {
+      const bool optimum =
+          I.status == Status::Solved || I.status == Status::AlmostSolved;
+      const bool recover = checkEarly && I.status != Status::MaxTime &&
+                           I.status != Status::DualInfeasible &&
+                           I.status != Status::AlmostDualInfeasible &&
+                           elapsed() < o.time_limit;
+      if ((optimum || recover) &&
+          threeRowRay(A, b, inequality, o,
+                      I.status == Status::Solved ? &s : nullptr, z)) {
+        x.setZero();
+        s.setZero();
+        I.status = Status::PrimalInfeasible;
+        I.res_primal_inf = 0.;
+        I.cost_primal = I.cost_dual = NAN;
+      }
+    }
+    I.solve_time = elapsed();
+  };
   if (!conic && o.presolve_enable &&
       (n >= 64 || m >= 64 ||
        (m && P.nonZeros() <= n && A.nonZeros() / m < 2 &&
         b.lpNorm<Eigen::Infinity>() > std::sqrt(o.equilibrate_max_scaling))) &&
       !termination_callback && !o.verbose && o.max_iter &&
       elapsed() < o.time_limit && solve_reduced(elapsed())) {
-    I.solve_time = elapsed();
-    return;
+    return finish();
+  }
+  if (checkEarly && !equalities && n + m <= 64 && n <= 32 && P.nonZeros() &&
+      o.max_iter >= 8 && o.min_terminate_step_length < o.max_step_fraction &&
+      elapsed() < o.time_limit && solve_small_active()) {
+    return finish();
   }
   if (!conic && o.presolve_enable && m > 0 && m <= n && n <= 64 &&
       !termination_callback && !o.verbose && o.max_iter &&
       elapsed() < o.time_limit && equalities && solve_small_equalities()) {
-    I.solve_time = elapsed();
-    return;
+    return finish();
   }
   // An equality QP can converge at initialization. If the narrow
   // ordering misses the original-unit checks, release its factors
@@ -390,7 +416,7 @@ template <> void DefaultSolver<double>::solve_impl(bool original) {
        (equalities && o.presolve_enable && o.max_iter &&
         elapsed() < o.time_limit)))
     qp_certificate(equalities);
-  I.solve_time = elapsed();
+  finish();
 }
 
 template <>

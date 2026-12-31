@@ -96,6 +96,11 @@ def reference(timeout, p, q, a, b, e, *, regularization=None):
 SMOKE = ("AUG3DQP CVXQP1_S DTOC3 DUAL1 GENHS28 HS35 HS118 PRIMAL1 QAFIRO "
          "QISRAEL QPCBLEND QRECIPE QSC205 QSCTAP3").split()
 
+# The remaining small QPs with inequalities exercise active-set presolve.
+# Time them alongside HS35 in both paired comparisons.
+SMALL_MIXED = ("HS21 HS268 HS35MOD HS53 HS76 LOTSCHD QPTEST S268 TAME "
+               "ZECEVIC2").split()
+
 
 def summarize(path):
     with open(path, newline="") as csv_file:

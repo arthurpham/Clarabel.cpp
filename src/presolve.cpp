@@ -1,4 +1,5 @@
 #include "clarabel.hpp"
+#include "compensated.hpp"
 #include <Eigen/LU>
 #include <Eigen/QR>
 #include <algorithm>
@@ -639,27 +640,38 @@ bool removeLooseBounds(const M &rows, const V &b,
 // The last column holds the right-hand side. Propagate a bound on the
 // sensitivity of the solution alongside it. If the bound is too large,
 // leave the problem to the rank-revealing null space solver.
-bool compactEquality(const M &P, const V &q, const M &A, const V &b,
-                     V &point, V &multiplier, size_t &entries) {
-  constexpr int limit = 32;
-  const int n = q.size(), m = b.size(), size = n + m;
+template <int limit = 32>
+bool compactEquality(const M &P, const V &q, const M &A, const V &b, V &point,
+                     V &multiplier, size_t &entries,
+                     const int *active = nullptr, int count = 0) {
+  const int n = q.size(), m = active ? count : b.size(), size = n + m;
   // Square constraints only need a solve with A. For m < n the
   // curvature must have rank at least n - m for K to be invertible.
-  if (size > limit || m == n || P.nonZeros() < n - m)
+  if (size > limit || m > n || (!active && m == n) || P.nonZeros() < n - m)
     return false;
 
-  double data[limit][limit + 1]{};
+  double data[limit][limit + 1];
+  for (int i = 0; i < size; ++i)
+    std::fill_n(data[i], size, 0.);
   double *row[limit], bound[limit];
   for (int j = 0; j < n; ++j) {
     for (M::InnerIterator p(P, j); p; ++p)
       data[p.row()][j] = p.value();
-    for (M::InnerIterator a(A, j); a; ++a)
-      data[j][n + a.row()] = data[n + a.row()][j] = a.value();
+    for (M::InnerIterator a(A, j); a; ++a) {
+      const int i = active ? active[a.row()] : int(a.row());
+      if (i >= 0)
+        data[j][n + i] = data[n + i][j] = a.value();
+    }
+    data[j][size] = -q[j];
+  }
+  for (int i = 0; i < b.size(); ++i) {
+    const int k = active ? active[i] : i;
+    if (k >= 0)
+      data[n + k][size] = b[i];
   }
   double norm = 0.;
   for (int i = 0; i < size; ++i) {
     row[i] = data[i];
-    row[i][size] = i < n ? -q[i] : b[i - n];
     double sum = 0.;
     for (int j = 0; j < size; ++j)
       sum += std::abs(row[i][j]);
@@ -702,11 +714,131 @@ bool compactEquality(const M &P, const V &q, const M &A, const V &b,
   }
   for (int i = 0; i < n; ++i)
     point[i] = row[i][size];
-  for (int i = 0; i < m; ++i)
-    multiplier[i] = row[n + i][size];
+  for (int i = 0; i < b.size(); ++i) {
+    const int k = active ? active[i] : i;
+    multiplier[i] = k >= 0 ? row[n + k][size] : 0.;
+  }
   return true;
 }
 } // namespace
+
+// For small mixed QPs, first minimize over the equalities. Add the
+// most violated inequality or release a row with a negative multiplier.
+// Each candidate is checked against every original equation.
+template <> bool DefaultSolver<double>::solve_small_active() {
+  const int m = A.rows(), n = A.cols();
+  if (m + n > 64 || n > 32)
+    return false;
+  constexpr double eps = 64 * std::numeric_limits<double>::epsilon();
+  bool selected[64];
+  double scale[64]{};
+  for (int i = 0; i < m; ++i)
+    selected[i] = !inequality[i];
+  for (int j = 0; j < n; ++j)
+    for (M::InnerIterator a(A, j); a; ++a)
+      scale[a.row()] = std::max(scale[a.row()], std::abs(a.value()));
+
+  auto rowTolerance = [&](int i) {
+    return std::min(settings.tol_feas, eps * std::max(1., std::abs(b[i])));
+  };
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    int active[64], count = 0;
+    for (int i = 0; i < m; ++i)
+      active[i] = selected[i] ? count++ : -1;
+    size_t entries = 0;
+    const bool solved =
+        n + count <= 32
+            ? compactEquality(P, q, A, b, x, z, entries, active, count)
+            : compactEquality<64>(P, q, A, b, x, z, entries, active, count);
+    if (!solved) {
+      // Linear cost on an unpenalized variable may need one bound
+      // before the KKT system has full rank.
+      if (attempt || count)
+        return false;
+      int bound = -1;
+      for (int j = 0; j < n && bound < 0; ++j)
+        if (P.coeff(j, j) == 0. && q[j])
+          for (M::InnerIterator a(A, j); a; ++a)
+            if (a.value() * q[j] < 0.) {
+              bound = a.row();
+              break;
+            }
+      if (bound < 0)
+        return false;
+      selected[bound] = true;
+      continue;
+    }
+    const V ax = A * x;
+    int add = -1, drop = -1;
+    double worst = 0., negative = 0.;
+    for (int i = 0; i < m; ++i) {
+      if (!inequality[i])
+        continue;
+      if (selected[i]) {
+        if (z[i] < 0. && (drop < 0 || z[i] * scale[i] < negative)) {
+          negative = z[i] * scale[i];
+          drop = i;
+        }
+      } else if (ax[i] > b[i] && ax[i] - b[i] > rowTolerance(i)) {
+        if (!scale[i])
+          return false;
+        const double violation = (ax[i] - b[i]) / scale[i];
+        if (add < 0 || violation > worst) {
+          worst = violation;
+          add = i;
+        }
+      }
+    }
+    if (drop >= 0) {
+      selected[drop] = false;
+      continue;
+    }
+    if (add >= 0) {
+      if (count == n)
+        return false;
+      selected[add] = true;
+      continue;
+    }
+    const V px = P * x, atz = A.transpose() * z;
+    detail::CompensatedDot primal[64];
+    for (int i = 0; i < m; ++i) {
+      s[i] = selected[i] ? 0. : std::max(0., b[i] - ax[i]);
+      primal[i].sum = -b[i];
+      primal[i].add(1., s[i]);
+    }
+    auto info = stats;
+    info.status = SolverStatus::Solved;
+    info.linsolver.name = "lu";
+    info.linsolver.nnzA = P.nonZeros();
+    info.linsolver.nnzL = entries;
+    for (int j = 0; j < n; ++j) {
+      detail::CompensatedDot dual{q[j]};
+      for (M::InnerIterator p(P, j); p; ++p)
+        dual.add(p.value(), x[p.row()]);
+      for (M::InnerIterator a(A, j); a; ++a) {
+        primal[a.row()].add(a.value(), x[j]);
+        if (selected[a.row()]) {
+          info.linsolver.nnzA += 2;
+          dual.add(a.value(), z[a.row()]);
+        }
+      }
+      const double size =
+          std::max({1., std::abs(px[j]), std::abs(q[j]), std::abs(atz[j])});
+      const double tol = std::min(settings.tol_feas, eps * size);
+      if (!(std::abs(px[j] + q[j] + atz[j]) <= tol &&
+            std::abs(dual.value()) <= tol))
+        return false;
+    }
+    for (int i = 0; i < m; ++i) {
+      const double tol = rowTolerance(i);
+      if (!(std::abs(ax[i] + s[i] - b[i]) <= tol &&
+            std::abs(primal[i].value()) <= tol))
+        return false;
+    }
+    return accept_reduced(info, px, ax);
+  }
+  return false;
+}
 
 // Nearly dependent equations can admit a large solution even when the
 // embedding appears to have found a separating ray. For small equality

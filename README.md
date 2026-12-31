@@ -162,6 +162,17 @@ It checks the original equations, stationarity and objective gap. On success
 the reported iteration count is zero and `linsolver.name` is `"lu"`.
 If the checks fail, the regular sparse solver runs.
 
+For QPs with inequalities, up to 32 variables and at most 64 variables
+and constraints combined, presolve can try up to eight active sets. It
+starts with the equalities, adds violated inequalities and releases
+constraints with negative multipliers. Each proposed optimum must pass
+the condition bound, ordinary and compensated checks of every original
+equation, sign checks and the original gap test. A successful direct
+solve reports zero iterations and `"lu"`. The interior-point method
+handles singular systems and cases where the search finds no verified
+optimum. Callbacks, verbose output and iteration limits below eight
+skip this search.
+
 For large second-order and generalized power cones, presolve can rotate
 constant tail coordinates onto one axis. Their Euclidean norm gives the
 new coordinate. The solver preserves the head and all variable tail rows,
@@ -286,6 +297,16 @@ epsilon, `tol_feas` and `tol_infeas_abs`. Setting `tol_infeas_abs = 0`
 removes this margin. If an exactly cancelling, normalized certificate
 cannot be represented, the ordinary solver still runs.
 
+With at most 64 variables and constraints combined, the solver can
+also find a contradiction involving three rows. For example, `x <= y`,
+`y <= z` and `z <= x - d` are inconsistent for positive `d`. At a proposed
+solution the search focuses on equalities and inequalities with small
+slacks. The separating gap must exceed half the sum of the weighted
+row one-norms times the same resolution used for variable bounds.
+The solver verifies cancellation and normalization on the input rows.
+This limited search cannot identify every inconsistent system within
+the feasibility tolerance.
+
 For equality QPs, presolve also checks for linear cost on a variable
 absent from both matrices. During the solve, the solver checks individual
 equality and stationarity residuals against the
@@ -330,7 +351,7 @@ also checks the variables fixed by the perturbed equations at 1e-8.
 Run `python benchmarks/singular.py build/reference_driver` to repeat it.
 The reference builds also run [70,009 conic stress cases](benchmarks/README.md#conic-stress-tests),
 [23,280 equality stress cases](benchmarks/README.md#equality-stress-tests)
-and [106,152 mixed QPs](benchmarks/README.md#mixed-qp-stress-tests)
+and [108,200 mixed QPs](benchmarks/README.md#mixed-qp-stress-tests)
 with known optima or verifiable infeasibility certificates.
 The full 138-problem comparison is available through a manual workflow run.
 Windows and Linux jobs also publish repeated timing measurements against

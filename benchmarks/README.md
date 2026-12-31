@@ -328,7 +328,7 @@ with `CLARABEL_REFERENCE_TESTS=ON` and build `benchmark_driver` and
 python benchmarks/compare_builds.py ../baseline/build build ../maros-data/data
 ```
 
-The comparison uses 21 public QPs and all 78 timed cone problems.
+The comparison uses 31 public QPs and all 78 timed cone problems.
 Persistent processes construct fresh solvers each time. Two warmup pairs
 are discarded. The next 12 pairs alternate execution order. Every candidate must
 return Solved. The base must also return Solved to enter the timing
@@ -348,7 +348,8 @@ hardware can make differences of a few percent noisy. The separate
 
 For Win32 MSVC, the paired job also runs both C++ versions and the
 official 32-bit Rust adapter on the same host. The three drivers solve
-the 14 public QPs in all six execution orders. After one warmup cycle,
+the 14 smoke problems and 10 additional small QPs with inequalities
+in all six execution orders. After one warmup cycle,
 the script records five cycles (30 observations per solver per QP) in
 `qp32.csv`. Every solve must return Solved with both residuals at most
 1e-8 and satisfy the same scaled objective check against Rust. The log
@@ -436,7 +437,7 @@ satisfy its original equations.
 
 ## Mixed QP stress tests
 
-With `CLARABEL_REFERENCE_TESTS=ON`, run the same 106,152 problems as
+With `CLARABEL_REFERENCE_TESTS=ON`, run the same 108,200 problems as
 the reference CI jobs on any supported platform.
 
 ```sh
@@ -484,6 +485,12 @@ scaling. On odd seeds the witness satisfies every constraint. The suite
 includes equalities in both orientations and multiplies rows by powers
 of two and odd factors from 1 through 7. Run
 `build/mixed_stress --bound-combinations 500000` for a longer sweep.
+
+The final 2,048 cases combine two constraints with positive integer
+weights and impose the opposite inequality. The last row allows or
+excludes the known point by 2⁻³⁸ to 2⁻⁸ before scaling. Its row scale
+includes an odd multiplier from 1 through 15. Run
+`build/mixed_stress --row-triples 500000` for a longer sweep.
 
 Each case requires the full expected status. For optima the test checks
 the returned slack and multiplier signs, residuals and individual scaled

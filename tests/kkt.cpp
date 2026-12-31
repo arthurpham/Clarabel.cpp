@@ -157,6 +157,66 @@ void checkCombinedBounds() {
     throw std::runtime_error("separation above the bound cutoff missed");
 }
 
+void checkThreeRowRays() {
+  M A(3, 4);
+  A.insert(0, 0) = 1.;
+  A.insert(2, 0) = -1.;
+  A.insert(0, 1) = -1.;
+  A.insert(1, 1) = 1.;
+  A.insert(1, 2) = -1.;
+  A.insert(2, 2) = 1.;
+  A.insert(2, 3) = 0.;
+  V b = V::Zero(3), z = V::Ones(3);
+  std::vector<bool> rows(3, true);
+  DefaultSettings<> opt;
+  auto found = [&] { return threeRowRay(A, b, rows, opt, nullptr, z); };
+  constexpr double eps = std::numeric_limits<double>::epsilon();
+  b[2] = -3. * eps;
+  if (found() || !z.isOnes(0.))
+    throw std::runtime_error("row cycle crossed the resolution cutoff");
+  b[2] = -4. * eps;
+  if (!found() || b.dot(z) != -1. || !(A.transpose() * z).isZero(0.))
+    throw std::runtime_error("inconsistent row cycle missed");
+  b[2] = -0x1p-38;
+  // Even a tiny coefficient on a free variable restores feasibility.
+  A.coeffRef(2, 3) = 0x1p-480;
+  if (found())
+    throw std::runtime_error("free coordinate ignored in row cycle");
+  A.coeffRef(2, 3) = 0.;
+  A.coeffRef(2, 0) = std::nextafter(-1., 0.);
+  if (found())
+    throw std::runtime_error("nearly dependent triple treated as exact");
+  // Reversing an inequality invalidates the direction. An equality
+  // in its place admits the required negative multiplier.
+  A.coeffRef(2, 0) = 1.;
+  A.coeffRef(2, 2) = -1.;
+  b[2] = 0x1p-38;
+  if (found())
+    throw std::runtime_error("negative inequality multiplier accepted");
+  rows[2] = false;
+  if (!found() || z[2] >= 0. || z.head(2).minCoeff() < 0.)
+    throw std::runtime_error("negative equality multiplier rejected");
+
+  // Many tight rows share a feasible point. Moving just the last row
+  // separates it from the wedge implied by the first two.
+  M B(12, 2);
+  for (int i = 0; i < 11; ++i) {
+    B.insert(i, 0) = 1.;
+    B.insert(i, 1) = i + 1.;
+  }
+  B.insert(11, 0) = -2.;
+  B.insert(11, 1) = -3.;
+  const V point = Eigen::Vector2d(1., -2.);
+  V rhs = B * point, slack = V::Zero(12);
+  rows.assign(12, true);
+  if (threeRowRay(B, rhs, rows, opt, &slack, z))
+    throw std::runtime_error("feasible common face rejected");
+  rhs[11] -= 0x1p-38;
+  if (!threeRowRay(B, rhs, rows, opt, &slack, z) || z.minCoeff() < 0. ||
+      rhs.dot(z) != -1. || !(B.transpose() * z).isZero(0.))
+    throw std::runtime_error("narrow gap hidden by extra tight rows");
+}
+
 // Numerical rank alone cannot distinguish a recession direction from
 // a weak constraint or positive curvature in that same direction.
 void checkRayProjection() {
@@ -816,6 +876,7 @@ void checkPair(int n, unsigned refinements, bool expanded) {
 int main() {
   checkRoundedBounds();
   checkParallelRays();
+  checkThreeRowRays();
   checkCombinedBounds();
   checkRayProjection();
   checkConicProjection();
