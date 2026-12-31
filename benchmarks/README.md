@@ -42,12 +42,13 @@ a median for the subset passing all independent checks in both solvers
 The CSV retains the individual times for excluded problems.
 
 Each measurement times a new solver from construction through solution.
-The slower time of the first pair determines the number of additional
-pairs. For times below 1, 10, 55 and 250 ms, the audit discards the first
-pair and measures 40, 16, 6 and 2 pairs respectively. It alternates which
-solver runs first and reports each median. For longer problems, the first
-pair is the only measurement. The `samples` column distinguishes these
-single observations.
+The audit checks and discards a warmup pair. The slower warmup time
+determines the number of measured pairs. Below 1, 15, 100, 500 and 1,000 ms
+it measures 40, 32, 16, 12 and 8 pairs respectively. Longer problems get
+four pairs. Each solver runs first equally often. The CSV gives the
+number of pairs (`samples`), the first solver in the first measured pair
+(`first`) and each median. The space-separated `cpp_samples_seconds` and
+`rust_samples_seconds` columns preserve every measured pair in order.
 
 To run locally with a 64-bit Linux build, use the reference dependencies
 and the pinned problem data below. The existing Rust adapter keeps its
@@ -320,7 +321,7 @@ with `CLARABEL_REFERENCE_TESTS=ON` and build `benchmark_driver` and
 python benchmarks/compare_builds.py ../baseline/build build ../maros-data/data
 ```
 
-The comparison uses 17 public QPs and all 78 timed cone problems.
+The comparison uses 19 public QPs and all 78 timed cone problems.
 Persistent processes construct fresh solvers each time. Two warmup pairs
 are discarded. The next 12 pairs alternate execution order. Every candidate must
 return Solved. The base must also return Solved to enter the timing

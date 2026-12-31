@@ -192,6 +192,9 @@ Clique ordering and merging heuristics can differ from upstream.
 src/kkt.hpp implements a single-threaded QDLDL-style sparse LDLᵀ method
 with Eigen CSC and AMD, signed static and dynamic regularization, and
 refinement against the original KKT matrix. Each solve starts fresh.
+On SSE2 builds, the packed factorization processes consecutive dense
+columns four at a time. It stops at intervening sparse dependencies and
+keeps the subtraction order for every row and pivot.
 Both target architectures use 32-bit sparse indices. Large problems must
 fit the index range and process address space. The native backend accepts
 `"auto"` or `"qdldl"` and runs on one thread. The optional Rust faer and

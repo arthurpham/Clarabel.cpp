@@ -67,12 +67,12 @@ def audit(problem, result):
 
 
 def adaptive_repeats(seconds):
-    # For long problems retain the first pair and label it as a single
-    # observation. Otherwise discard it and balance the measured orders.
-    for cutoff, count in ((.001, 40), (.01, 16), (.055, 6), (.25, 2)):
+    # Use the warmup time alone to set a balanced sample count. Even
+    # the longest problems get two measurements in each execution order.
+    for cutoff, count in ((.001, 40), (.015, 32), (.1, 16), (.5, 12), (1., 8)):
         if seconds < cutoff:
             return count
-    return 0
+    return 4
 
 
 def measure(cpp, rust, problem, rust_first, repeats):
@@ -84,35 +84,35 @@ def measure(cpp, rust, problem, rust_first, repeats):
     times = {"cpp": [], "rust": []}
     solvers = {"cpp": lambda: solve_cpp(cpp, len(q), len(b)), "rust": lambda: solve_rust(rust)}
     order = ["rust", "cpp"] if rust_first else ["cpp", "rust"]
-    # Audit every sample so a failed repeat can never enter a speed ratio.
-    k = 0
-    while True:
+    # Audit the warmup as well as every measured solve.
+    def pair():
         for name in order:
             sample = solvers[name]()
             row = audit(problem, sample)
-            if k and (row["status"] != results[name]["status"] or
-                      (row["status"] == "Solved" and row != results[name])):
+            if name in results and (row["status"] != results[name]["status"] or
+                                    (row["status"] == "Solved" and row != results[name])):
                 raise RuntimeError(f"Inconsistent repeated {name} solve")
             results[name] = row
             times[name].append(sample[0][-1])
-        if not k:
-            count = repeats or adaptive_repeats(max(t[0] for t in times.values()))
-            if count:
-                for t in times.values():
-                    t.clear()
-        if k == count:
-            break
-        k += 1
         order.reverse()
+
+    pair()
+    count = repeats or adaptive_repeats(max(t[0] for t in times.values()))
+    for t in times.values():
+        t.clear()
+    first = order[0]
+    for _ in range(count):
+        pair()
 
     c, r = results["cpp"], results["rust"]
     error = abs(c["objective"] - r["objective"]) / max(1., abs(r["objective"]))
     match = c["checked"] and r["reported_ok"] and error <= 1e-6
-    row = dict(samples=len(times["cpp"]), match=int(match),
+    row = dict(samples=count, first=first, match=int(match),
                verified_match=int(match and r["checked"]), scaled_error=error)
     for name in ("cpp", "rust"):
         row.update({name + "_" + key: val for key, val in results[name].items()})
         row[name + "_seconds"] = median(times[name])
+        row[name + "_samples_seconds"] = " ".join(map(str, times[name]))
     row["cpp_over_rust"] = row["cpp_seconds"] / row["rust_seconds"] if match else None
     return row
 
@@ -132,9 +132,10 @@ def summarize(rows, bits):
     if both:
         lines.append(f"Both solvers passed independent checks on {len(both)} of these pairs. "
                      f"The median on that subset was {median(both):.3f}×.")
-    single = sum(r["samples"] == 1 for r in matches)
-    if single:
-        lines.append(f"The comparison includes {single} pairs timed only once.")
+    if matches:
+        counts = [r["samples"] for r in matches]
+        lines.append(f"Measured pairs per match ranged from {min(counts)} to {max(counts)} "
+                     "after one warmup, with each solver going first equally often.")
     slower = sorted((r for r in matches if r["cpp_over_rust"] >= 1),
                     key=lambda r: r["cpp_over_rust"], reverse=True)
     if slower:

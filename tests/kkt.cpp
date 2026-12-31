@@ -505,7 +505,8 @@ void checkFactorColumns() {
   DefaultSettings<> settings;
   settings.iterative_refinement_enable = false;
   settings.static_regularization_enable = false;
-  for (int n : {9, 10, 11, 31, 34, 35, 36, 48, 127}) {
+  for (int n : {9, 10, 11, 17, 18, 19, 20, 21, 22, 23, 24, 31, 34, 35, 36,
+                48, 127}) {
     for (bool dense : {false, true}) {
       M P(n, n), A(0, n);
       for (int j = 0; j < n; ++j)
@@ -537,6 +538,44 @@ void checkFactorColumns() {
       kkt.solvePair(V::Zero(n), v, rhs, u);
       if (!v.isZero(0) || !u.isApprox(solution, 1e-13))
         throw std::runtime_error("zero right-hand side affected paired solve");
+    }
+  }
+}
+
+// A sparse predecessor can interrupt a dense run, or share its first
+// two columns with a triple. Reuse the symbolic plan with new pivots.
+void checkInterruptedColumns() {
+  DefaultSettings<> settings;
+  settings.iterative_refinement_enable = false;
+  settings.static_regularization_enable = false;
+  for (int n : {67, 80, 85, 96}) {
+    const int m = n + 19;
+    M P(n, n), A(m, n);
+    for (int j = 0; j < n; ++j) {
+      for (int i = 0; i < n; ++i) {
+        if (i == j)
+          P.insert(i, j) = 4.;
+        else if ((7 * (i + j) + i * j) % 17)
+          P.insert(i, j) = ((i + j) % 7 - 3.5) / 128.;
+      }
+      A.insert(j, j) = -1.;
+      A.insert(n + (j % 19), j) = .25;
+      if (j % 3)
+        A.insert(n + ((j + 1) % 19), j) = -.125;
+    }
+    P.makeCompressed();
+    A.makeCompressed();
+    DefaultInfo<> info;
+    KKT kkt(P, A, settings, info);
+    const V expected = V::LinSpaced(n + m, -2., 3.);
+    for (double scale : {.125, 1., 8.}) {
+      const V h = V::LinSpaced(m, scale, 2 * scale);
+      V rhs(n + m);
+      rhs << P * expected.head(n) + A.transpose() * expected.tail(m),
+          A * expected.head(n) - h.cwiseProduct(expected.tail(m));
+      kkt.factor(h);
+      if (!kkt.solve(rhs).isApprox(expected, 1e-12))
+        throw std::runtime_error("interrupted dense factor update failed");
     }
   }
 }
@@ -634,6 +673,7 @@ int main() {
   checkRetryScale();
   checkRefinementScale();
   checkFactorColumns();
+  checkInterruptedColumns();
   checkWideFactorIndices();
   checkDenseTriples();
   checkDiagonalColumns();
