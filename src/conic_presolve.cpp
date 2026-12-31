@@ -156,10 +156,13 @@ template <> bool DefaultSolver<double>::solve_envelopes(double alreadyElapsed) {
   return accept_reduced(sub.stats, P * x, A * x);
 }
 
-// Constant coordinates in a Lorentz cone tail span one known direction.
-// Rotate just that subspace onto a single axis, then omit its zero rows.
+// In a second-order or generalized power cone both primal and dual
+// membership depend on the tail only through its Euclidean norm.
+// Rotate its constant coordinates onto one axis and omit the zero rows.
+// Applying the same inverse rotation to the primal and dual tails also
+// preserves their inner product.
 template <>
-bool DefaultSolver<double>::solve_reduced_soc(double alreadyElapsed) {
+bool DefaultSolver<double>::solve_reduced_tails(double alreadyElapsed) {
   const auto start = std::chrono::steady_clock::now();
   const int m = b.size(), n = q.size();
   auto cones = cone_specs;
@@ -170,7 +173,11 @@ bool DefaultSolver<double>::solve_reduced_soc(double alreadyElapsed) {
   int row = 0, kept = 0;
   for (auto &cone : cones) {
     const int end = row + int(cone.dim);
-    const int tail = cone.kind == ConeKind::SecondOrder ? row + 1 : end;
+    int tail = end;
+    if (cone.kind == ConeKind::SecondOrder)
+      tail = row + 1;
+    else if (cone.kind == ConeKind::GenPower)
+      tail = row + int(cone.alpha.size());
     int axis = -1;
     double radius = 0;
     if (end - tail >= 16) {

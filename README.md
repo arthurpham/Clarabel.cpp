@@ -158,9 +158,10 @@ It checks the original equations, stationarity and objective gap. On success
 the reported iteration count is zero and `linsolver.name` is `"lu"`.
 If the checks fail, the regular sparse solver runs.
 
-For large second-order cones, presolve can rotate constant tail coordinates
-onto one axis. Their Euclidean norm gives the new coordinate. The solver
-expands the primal and dual vectors along the original direction.
+For large second-order and generalized power cones, presolve can rotate
+constant tail coordinates onto one axis. Their Euclidean norm gives the
+new coordinate. The solver preserves the head and all variable tail rows,
+then expands both slack and dual vectors along the original direction.
 
 For problems with at least 16 exponential cones and optional linear rows,
 presolve looks for identical second and third affine coordinates. When

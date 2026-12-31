@@ -194,12 +194,14 @@ template <> void DefaultSolver<double>::solve() {
   // substantial reductions. Leave callbacks on the original iterates.
   if (conic && o.presolve_enable && !termination_callback && !o.verbose &&
       o.max_iter && elapsed() < o.time_limit) {
-    const bool largeSoc = m >= 64 && std::any_of(
+    const bool largeTail = m >= 64 && std::any_of(
         cone_specs.begin(), cone_specs.end(), [](const auto &c) {
-          return c.kind == ConeKind::SecondOrder && c.dim >= 18;
+          return (c.kind == ConeKind::SecondOrder && c.dim >= 18) ||
+                 (c.kind == ConeKind::GenPower &&
+                  c.dim - c.alpha.size() >= 17);
         });
-    if (largeSoc ? solve_reduced_soc(elapsed())
-                 : cone_specs.size() >= 16 && solve_envelopes(elapsed())) {
+    if (largeTail ? solve_reduced_tails(elapsed())
+                  : cone_specs.size() >= 16 && solve_envelopes(elapsed())) {
       I.solve_time = elapsed();
       return;
     }
