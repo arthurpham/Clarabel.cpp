@@ -10,14 +10,30 @@
 namespace clarabel::detail {
 namespace {
 // Each column of a represents one equation, optionally with a slack.
-bool accurate(const M &a, const V &ray, const V *slack, double tol) {
+bool accurate(const M &a, const V &ray, const V *slack, double tol,
+              const std::vector<bool> *inequality = nullptr) {
   V residual(a.cols());
   for (int j = 0; j < a.cols(); ++j) {
     CompensatedDot dot;
-    if (slack)
-      dot.sum = (*slack)[j];
-    for (M::InnerIterator it(a, j); it; ++it)
+    double unit = 0., scale = 0.;
+    for (M::InnerIterator it(a, j); it; ++it) {
       dot.add(it.value(), ray[it.row()]);
+      if (inequality) {
+        unit = std::max(unit, std::abs(it.value()));
+        scale += std::abs(it.value() * ray[it.row()]);
+      }
+    }
+    // Check a recession direction before adding slack. Only the
+    // positive part violates a linear inequality. For an equality
+    // both signs matter. Other cones have their own membership test.
+    if (inequality && unit > 0. && std::max(unit, scale) < 1.) {
+      const auto violation =
+          (*inequality)[j] ? dot.value() : std::abs(dot.value());
+      if (!(violation <= tol * std::max(unit, scale)))
+        return false;
+    }
+    if (slack)
+      dot.add(1., (*slack)[j]);
     residual[j] = dot.value();
   }
   return residual.stableNorm() <= tol;
@@ -714,7 +730,8 @@ bool boundRay(const M &A, const V &b, const std::vector<bool> &inequality,
 // Both ordinary products and compensated products must pass. A very
 // large slack can otherwise appear to cancel Ax exactly after rounding.
 bool validQpRay(const M &P, const V &q, const M &A, const V &b, bool primal,
-                const V &ray, const V &slack, double tol) {
+                const V &ray, const V &slack, double tol,
+                const std::vector<bool> *inequality) {
   const V &linear = primal ? b : q;
   CompensatedDot dot{1.};
   for (int i = 0; i < ray.size(); ++i)
@@ -727,7 +744,7 @@ bool validQpRay(const M &P, const V &q, const M &A, const V &b, bool primal,
   return (P * ray).stableNorm() <= tol &&
          (A * ray + slack).stableNorm() <= tol &&
          accurate(P, ray, nullptr, tol) &&
-         accurate(A.transpose(), ray, &slack, tol);
+         accurate(A.transpose(), ray, &slack, tol, inequality);
 }
 
 // On a stalled small problem, project an approximate separating direction onto
@@ -852,7 +869,8 @@ bool polishQpRay(const M &P, const V &q, const M &A, const V &b,
         const auto top = residual.head(n), bottom = residual.tail(m);
         if (!(top.cwiseProduct(sc.d).stableNorm() <= tol &&
               bottom.cwiseProduct(sc.e).stableNorm() <= tol * sc.cost) ||
-            !validQpRay(P, q, A, b, primal, ray, slack, tol))
+            !validQpRay(P, q, A, b, primal, ray, slack, tol,
+                        cones ? nullptr : &inequality))
           continue;
         // The small pivots omitted by rank detection can represent
         // genuine curvature or a forcing row. Check one unrounded

@@ -9,8 +9,10 @@ namespace clarabel::detail {
 // rounding in the original coefficients. Limit both the multiplier
 // and its inverse for rows near the ends of the exponent range.
 inline double rowMultiplier(double norm) {
-  return norm > 0. ? std::ldexp(1., std::clamp(-std::ilogb(norm), -512, 512))
-                   : 1.;
+  constexpr int limit = 1 - std::numeric_limits<double>::min_exponent;
+  return norm > 0.
+             ? std::ldexp(1., std::clamp(-std::ilogb(norm), -limit, limit))
+             : 1.;
 }
 
 inline V rowMagnitudes(const M &A) {
