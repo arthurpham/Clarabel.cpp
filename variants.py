@@ -104,5 +104,57 @@ def generate(d):
     for name,value in d.items():
         Path('variants').mkdir(exist_ok=True)
         Path('variants',name+'.hpp').write_text(value)
-if __name__=='__main__':
-    generate({'base':s,'pack':packed(s),'raw':raw(s),'both':raw(packed(s)),'slot':slot(packed(s))})
+def mark(s,limit=32,full=True):
+    s=s.replace('static constexpr int packedLimit = 1 << 16;', '''static constexpr int packedLimit = 1 << 15;
+  static constexpr uint32_t grouped = 0x80000000u, contiguous = 0x8000u;''')
+    old='''          const auto entry = reach[p];
+          row[colPtr[entry & 0xffffu] + (entry >> 16)] = k;'''
+    new='''          const auto entry = reach[p];
+          const int i = int(entry & 0xffffu);
+          const size_t start = colPtr[i], length = entry >> 16;
+          row[start + length] = k;
+#ifdef EIGEN_VECTORIZE_SSE2
+          if (!primalStart && length > LIMIT && row[start] == i + 1 &&
+              row[start + 1] == i + 2 && p + 2 < reachPtr[k + 1] &&
+              reach[p + 1] == dependency(i + 1, length - 1) &&
+              reach[p + 2] == dependency(i + 2, length - 2))
+            reach[p] |= grouped;
+          else if (length >= 8 && row[start + length - 1] - row[start] == int(length - 1))
+            reach[p] |= contiguous;
+#endif'''.replace('LIMIT',str(limit))
+    s=s.replace(old,new).replace('colPtr[i + 1] > 33','colPtr[i + 1] > '+str(min(limit+1,33)))
+    s=s.replace('const int i = int(Packed ? entry & 0xffffu : entry);','const int i = int(Packed ? entry & 0x7fffu : entry);')
+    s=s.replace('Packed ? start + (entry >> 16) : offsets[i]', 'Packed ? start + ((entry >> 16) & 0x7fffu) : offsets[i]')
+    i=s.index('        if (GroupColumns && length >')
+    j=s.index('          const double w = y[i + 1]',i)
+    s=s[:i]+'''        if (GroupColumns &&
+            (Packed ? (entry & grouped) != 0
+                    : length > 32 && r[start] == i + 1 &&
+                          r[start + 1] == i + 2 && p + 2 < rp[k + 1] &&
+                          dep[p + 1] == uint32_t(i + 1) &&
+                          dep[p + 2] == uint32_t(i + 2) &&
+                          offsets[i + 1] - col[i + 1] == length - 1 &&
+                          offsets[i + 2] - col[i + 2] == length - 2)) {
+'''+s[j:]
+    s=s.replace('if (length >= 8 && r[end - 1] - r[start] == int(length - 1))', 'if (Packed ? (entry & contiguous) != 0 : length >= 8 && r[end - 1] - r[start] == int(length - 1))')
+    if not full:
+        s=s.replace('          else if (length >= 8 && row[start + length - 1] - row[start] == int(length - 1))\n            reach[p] |= contiguous;','')
+        s=s.replace('if (Packed ? (entry & contiguous) != 0 : length >= 8','if (length >= 8')
+        s=s.replace('Packed ? entry & 0x7fffu : entry','Packed ? entry & 0xffffu : entry')
+    return s
+def word(s):
+    s=s.replace('  std::vector<uint32_t> reach;', '''  struct Dependency {
+    uint16_t column, count;
+    Dependency(uint32_t v) : column(uint16_t(v)), count(uint16_t(v >> 16)) {}
+    operator uint32_t() const { return dependency(column, count); }
+  };
+  std::vector<Dependency> reach;''')
+    s=s.replace('const uint32_t entry = dep[p];','const auto entry = dep[p];').replace('int(Packed ? entry & 0xffffu : entry)','int(Packed ? entry.column : uint32_t(entry))')
+    s=s.replace('Packed ? start + (entry >> 16) : offsets[i]', 'Packed ? start + entry.count : offsets[i]')
+    return s
+if __name__=="__main__":
+    d=packed(s)
+    variants={'mark':mark(d),'early':mark(d,16),'triple':mark(d,16,False),'word':word(d)}
+    if __import__('sys').argv[1]=='Clang64':
+        variants={k:raw(v) for k,v in variants.items()}
+    generate(variants)
