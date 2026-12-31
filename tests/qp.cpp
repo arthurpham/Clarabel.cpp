@@ -1714,6 +1714,75 @@ void originalUnits() {
   }
 }
 
+void largeRightHandSides() {
+  // The solution (1, 2) is unchanged when we rescale the equality or
+  // move the loose upper bound. Only the first inequality binds.
+  DefaultSettings<> opt;
+  opt.presolve_enable = false;
+  const V expected = Eigen::Vector2d(1., 2.);
+  M P(2, 2);
+  P.setIdentity();
+  P *= 16.;
+  for (bool loose : {false, true}) {
+    const double scale = loose ? 1. : 0x1p25;
+    M A(4, 2);
+    A.insert(0, 0) = -.25 * scale;
+    A.insert(0, 1) = .5 * scale;
+    A.insert(1, 0) = -1.;
+    A.insert(1, 1) = .5;
+    A.insert(2, 0) = .5;
+    A.insert(2, 1) = -1.;
+    A.insert(3, 1) = 1.;
+    V multiplier(4), slack(4);
+    multiplier << -.5 / scale, 1., 0., 0.;
+    slack << 0., 0., 1., (loose ? 0x1p30 - 2. : 64.);
+    const V q = -P * expected - A.transpose() * multiplier;
+    const V b = A * expected + slack;
+    DefaultSolver<> solver(P, q, A, b, {ZeroConeT<>(1), NonnegativeConeT<>(3)},
+                           opt);
+    solved(solver);
+    const auto r = solver.solution();
+    // Subtract the known values first to expose errors below an ulp
+    // of the large RHS, even when long double has binary64 precision.
+    const V primal = A * (r.x - expected) + (r.s - slack);
+    const V dual = P * (r.x - expected) + A.transpose() * (r.z - multiplier);
+    check((r.x - expected).norm() < 1e-6 && r.s[0] == 0. &&
+              r.s.minCoeff() >= 0. && r.z.tail(3).minCoeff() >= 0. &&
+              primal.lpNorm<Eigen::Infinity>() <= 1e-8 &&
+              dual.lpNorm<Eigen::Infinity>() <= 1e-8,
+          "large equality and loose upper bound in original units");
+  }
+
+  // The RHS looks large only because the entire equality is expressed
+  // in different units. Holding the homogeneous scale fixed here can
+  // leave the stationarity error above tolerance.
+  Eigen::MatrixXd R = Eigen::MatrixXd::Zero(5, 5);
+  R.diagonal() << 8., .125, .125, .5, .5;
+  R(0, 1) = .5;
+  R(1, 2) = 1.;
+  R(2, 4) = .25;
+  const M H = (R.transpose() * R).eval().sparseView();
+  M A(2, 5);
+  A.insert(0, 1) = -0x1p21;
+  A.insert(0, 2) = -7. * 0x1p21;
+  A.insert(0, 3) = 4. * 0x1p21;
+  A.insert(1, 2) = 32.;
+  A.insert(1, 4) = 64.;
+  V point(5), multiplier(2), slack(2);
+  point << 1.5, -1.5, 1., -1., .25;
+  multiplier << 5. * 0x1p-25, 0.;
+  slack << 0., 16.;
+  const V q = -H * point - A.transpose() * multiplier;
+  DefaultSolver<> solver(H, q, A, A * point + slack,
+                         {ZeroConeT<>(1), NonnegativeConeT<>(1)});
+  solved(solver);
+  const auto r = solver.solution();
+  check((A * (r.x - point) + (r.s - slack)).lpNorm<Eigen::Infinity>() <= 1e-8 &&
+            (H * (r.x - point) + A.transpose() * (r.z - multiplier))
+                    .lpNorm<Eigen::Infinity>() <= 1e-8,
+        "stationarity after a change of equality units");
+}
+
 void complementaryRefinement() {
   // At (1, 2) the first inequality binds with multiplier 2^-22. A small
   // dual residual relative to ||x|| can still be large relative to Px.
@@ -1852,6 +1921,7 @@ int main() {
   largeForcingRow();
   componentwiseResiduals();
   originalUnits();
+  largeRightHandSides();
   complementaryRefinement();
   boundStationarity();
   weightedInitialBounds();

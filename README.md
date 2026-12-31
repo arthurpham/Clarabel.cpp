@@ -198,6 +198,16 @@ The reported residuals and stopping criteria remain normalized. Absolute
 accuracy depends on the scale of the problem and on the spacing of
 representable numbers. Callbacks and verbose solves skip this step.
 
+Near convergence, a nearly full Newton step with negligible centering
+can also supply a candidate at the end of the direction. The solver
+checks this point on a copy, including the absolute equation tests.
+When a large equality makes the extra homogeneous solve expensive, the
+solver can hold the homogeneous scale fixed for a step after feasibility
+passes. It rechecks eligibility at every iteration. Both shortcuts use
+a gap within 100 times the requested tolerance to decide when to try.
+Acceptance still requires the requested tolerance. Neither shortcut
+changes the iteration trace seen by callbacks or verbose output.
+
 ## Conic presolve
 
 Presolve can replace some nonlinear blocks with a single linear

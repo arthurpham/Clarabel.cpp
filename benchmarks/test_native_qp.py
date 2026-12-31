@@ -9,7 +9,34 @@ import scipy.sparse as sp
 
 import conic
 import native32
+from timing_stats import paired_interval
 from native_qp import absolute_errors, adaptive_repeats, audit, measure
+
+
+class TimingTest(unittest.TestCase):
+    def test_orders_stay_together(self):
+        # The second solver always starts with a warm cache. Resampling
+        # the two orders independently would create spurious variation.
+        a = [1., 9.] * 12
+        b = [8., 2.] * 12
+        self.assertEqual(paired_interval(a, b), (1., 1.))
+        self.assertEqual(paired_interval(a, np.multiply(b, 2)), (.5, .5))
+
+    def test_same_cycles_for_both_solvers(self):
+        a = np.repeat(np.arange(1., 13.), 2)
+        self.assertEqual(paired_interval(a, 4 * a), (.25, .25))
+        result = paired_interval(a, np.ones_like(a))
+        self.assertLess(result[0], np.median(a))
+        self.assertGreater(result[1], np.median(a))
+        self.assertEqual(result, paired_interval(a, np.ones_like(a)))
+
+    def test_short_or_unbalanced_samples(self):
+        self.assertEqual(paired_interval([1.] * 8, [2.] * 8), (None, None))
+        for a, b in (([1.], [1.]), ([1.] * 4, [1.] * 2),
+                     ([1.] * 4, [-1.] * 4),
+                     ([1.] * 12, [0.] * 12), ([float("nan")] * 12, [1.] * 12)):
+            with self.assertRaises(ValueError):
+                paired_interval(a, b)
 
 
 class AuditTest(unittest.TestCase):
@@ -117,6 +144,8 @@ class AuditTest(unittest.TestCase):
                 self.assertEqual(row["cpp_samples_seconds"], "0.1 0.3 0.7 0.5")
                 self.assertEqual(row["rust_samples_seconds"], "0.2 0.4 0.6 0.8")
                 self.assertAlmostEqual(row["cpp_over_rust"], .8)
+                self.assertIsNone(row["ratio_low"])
+                self.assertIsNone(row["ratio_high"])
                 for solver in ("cpp", "rust"):
                     self.assertEqual(row[solver + "_absolute_checked"], 1)
                     for metric in ("feasibility", "stationarity", "slack_equation"):

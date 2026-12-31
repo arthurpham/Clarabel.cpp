@@ -13,6 +13,7 @@ import scipy.sparse as sp
 
 import maros
 from optimality import kkt_errors
+from timing_stats import paired_interval
 
 
 def csc(matrix):
@@ -193,6 +194,8 @@ def measure(cpp, rust, problem, rust_first, repeats):
         row[name + "_seconds"] = median(times[name])
         row[name + "_samples_seconds"] = " ".join(map(str, times[name]))
     row["cpp_over_rust"] = row["cpp_seconds"] / row["rust_seconds"] if match else None
+    low, high = paired_interval(times["cpp"], times["rust"]) if match else (None, None)
+    row.update(ratio_low=low, ratio_high=high)
     return row
 
 
@@ -218,6 +221,13 @@ def summarize(rows, bits):
         counts = [r["samples"] for r in matches]
         lines.append(f"Measured pairs per match ranged from {min(counts)} to {max(counts)} "
                      "after one warmup, with each solver going first equally often.")
+    intervals = [r for r in matches if r["ratio_low"] is not None]
+    if intervals:
+        faster = sum(r["ratio_high"] < 1 for r in intervals)
+        higher = sum(r["ratio_low"] > 1 for r in intervals)
+        lines.append(f"Of {len(intervals)} matches with at least 12 measured pairs, "
+                     f"the 95% resampling interval was below 1 for {faster}, above 1 "
+                     f"for {higher} and included 1 for {len(intervals) - faster - higher}.")
     slower = sorted((r for r in matches if r["cpp_over_rust"] >= 1),
                     key=lambda r: r["cpp_over_rust"], reverse=True)
     if slower:

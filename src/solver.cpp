@@ -534,6 +534,18 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
   // outer checks on the original equations.
   const bool mixedInit = mixed && !restart && degree <= m;
   bool normwise = mixedInit || (fastQp && m > n && H.nonZeros());
+  // Large equality rows can make refinement of the constant homogeneous
+  // direction expensive near convergence. Require a large RHS even
+  // after equilibration. A change of row units alone should not
+  // enable this step. Ignore loose upper bounds.
+  // Keep the full embedding if rounding a slack alone could exceed tol.
+  const double rhsLimit = o.tol_feas / std::numeric_limits<double>::epsilon();
+  bool largeEquality = false;
+  if (fastQp && original && mixedInit && normb <= rhsLimit &&
+      normb > rhsLimit / 8)
+    for (int i = 0; i < m && !largeEquality; ++i)
+      largeEquality = !inequality[i] && std::abs(b[i]) > rhsLimit / 8 &&
+                      std::abs(f[i]) > o.equilibrate_max_scaling;
   // Small conic systems can also stall near a face or a separating ray.
   // Leave observed iterations and short custom budgets uninterrupted.
   const bool smallConic = conic && !termination_callback && !o.verbose &&
@@ -787,13 +799,13 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
       };
       reducedFeasible = productCheck(o.reduced_tol_feas) &&
                         rowCheck(o.reduced_tol_feas);
+      const bool canRefine = mixed && !fixedTau && I.iterations > first &&
+                             o.iterative_refinement_enable &&
+                             o.iterative_refinement_max_iter && !o.verbose &&
+                             !termination_callback;
       if (meetsTolerance(o.tol_feas, o.tol_gap_abs, o.tol_gap_rel)) {
         const bool products = productCheck(o.tol_feas);
         const bool rows = rowCheck(o.tol_feas);
-        const bool canRefine = mixed && !fixedTau && I.iterations > first &&
-                               o.iterative_refinement_enable &&
-                               o.iterative_refinement_max_iter && !o.verbose &&
-                               !termination_callback;
         if (products && rows &&
             (conic || std::max(primal, dual) <= o.tol_feas ||
              check_qp_solution(px, ax, atz, tau, sc.cost)) &&
@@ -838,6 +850,35 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
             !productCheck(10 * o.tol_feas)) {
           I.status = Status::InsufficientProgress;
           break;
+        }
+      } else if ((original || degree > m) && canRefine && I.step_length > .9 &&
+                 I.sigma <= o.tol_feas &&
+                 d.alpha >= 1. - std::sqrt(o.tol_feas) &&
+                 meetsTolerance(100 * o.tol_feas, 100 * o.tol_gap_abs,
+                                100 * o.tol_gap_rel) &&
+                 elapsed() < o.time_limit) {
+        // When lifting a reduced equality, a small endpoint error can
+        // be magnified. Only try reduced problems with no equalities.
+        // With negligible centering the last Newton direction can
+        // already give an optimum at its endpoint. Test it on a copy
+        // without changing the interior iterate or its step fraction.
+        const double rest = 1. - I.step_length;
+        const double t = tau + rest * d.tau;
+        if (t > 0. && std::isfinite(t)) {
+          V point = sc.d.cwiseProduct(X + rest * d.x) / t;
+          V slack = (S + rest * d.s).cwiseQuotient(sc.e) / t;
+          V dual = sc.e.cwiseProduct(Z + rest * d.z) / (t * sc.cost);
+          if (point.allFinite() && slack.allFinite() && dual.allFinite()) {
+            for (int i = 0; i < m; ++i) {
+              slack[i] = inequality[i] ? std::max(0., slack[i]) : 0.;
+              if (inequality[i])
+                dual[i] = std::max(0., dual[i]);
+            }
+            if (accept_correction(point, slack, dual, sc, tau, kappa, degree)) {
+              I.status = Status::Solved;
+              break;
+            }
+          }
         }
       }
       if (kkt.narrowEqualities())
@@ -924,6 +965,15 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
       if (normwise && std::max({I.gap_rel, I.res_primal, I.res_dual}) <
                           o.reduced_tol_feas)
         normwise = false;
+      // Once both residuals and the product checks pass, a small
+      // remaining gap can be closed by a primal-dual step at fixed
+      // scale. Re-evaluate the conditions before each step and keep
+      // the embedding available for infeasibility and recovery.
+      // rowCheck needs ax before it is reused for the scaled residual.
+      const bool polish = largeEquality && !normwise && canRefine &&
+                          meetsTolerance(o.tol_feas, 100 * o.tol_gap_abs,
+                                         100 * o.tol_gap_rel) &&
+                          productCheck(o.tol_feas) && rowCheck(o.tol_feas);
       kkt.factor(h, cones.values, rowOnly, normwise);
       V &HX = px;
       V &rz = ax;
@@ -935,7 +985,7 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
       // The embedding also needs the constant RHS. Solve both in
       // one traversal of L when that scalar direction is active.
       rhs << rx, S - rz;
-      if (fixedTau) {
+      if (fixedTau || polish) {
         kkt.solve(rhs, v);
       } else {
         // In the early normwise phase allow an approximate predictor.
@@ -944,7 +994,7 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
       }
       auto wx = w.head(n), wz = w.tail(m);
       double rt = 0, den = 0;
-      if (!fixedTau) {
+      if (!fixedTau && !polish) {
         rt = g.dot(X) + f.dot(Z) + kappa + X.dot(HX) / tau;
 
         // Eliminate the homogeneous scalar via the Schur complement.
@@ -955,7 +1005,7 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
         multiply(H, wx, temp);
         den -= wx.dot(temp);
       }
-      double mu = I.mu;
+      const double mu = polish ? S.dot(Z) / (degree - 1) : I.mu;
       auto direction = [&](Step &d, double sigma, const Step *pred) {
         double tk = tau * kappa;
         if (pred) {
@@ -973,8 +1023,9 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
           rhs << (1 - sigma) * rx, offset - (1 - sigma) * rz;
           kkt.solve(rhs, v);
         }
-        if (fixedTau) {
-          d.tau = d.kappa = 0;
+        if (fixedTau || polish) {
+          d.tau = 0.;
+          d.kappa = -kappa;
           d.x = v.head(n);
           d.z = v.tail(m);
         } else {
