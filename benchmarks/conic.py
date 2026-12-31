@@ -212,6 +212,21 @@ def driver_payload(pp, q, a, b, specs, runs):
     return "\n".join(lines + [" ".join(specs)]) + "\n"
 
 
+def solve_reference(label, specs, rust_data):
+    try:
+        return cb.DefaultSolver(*rust_data).solve()
+    except BaseException as exc:
+        # PyO3's PanicException inherits directly from BaseException.
+        # Only classify the observed 0.11.1 generalized power assertion.
+        if (type(exc).__module__ != "pyo3_runtime" or
+                type(exc).__name__ != "PanicException" or
+                str(exc) != "assertion failed: ζ > T::zero()" or
+                not any(spec.startswith("g ") for spec in specs)):
+            raise
+        print(f"Rust reference panic on {label}: {exc}", file=sys.stderr)
+        return None
+
+
 def compare(child, case, opts, repeats, solve_rust=None):
     label, cones, p, q, a, b, known = case
     specs, types = zip(*cones)
@@ -237,18 +252,7 @@ def compare(child, case, opts, repeats, solve_rust=None):
     def reference():
         if solve_rust is not None:
             return solve_rust()
-        try:
-            return cb.DefaultSolver(*rust_data).solve()
-        except BaseException as exc:
-            # PyO3's PanicException inherits directly from BaseException.
-            # Only classify the observed 0.11.1 generalized power assertion.
-            if (type(exc).__module__ != "pyo3_runtime" or
-                    type(exc).__name__ != "PanicException" or
-                    str(exc) != "assertion failed: ζ > T::zero()" or
-                    not any(spec.startswith("g ") for spec in specs)):
-                raise
-            print(f"Rust reference panic on {label}: {exc}", file=sys.stderr)
-            return None
+        return solve_reference(label, specs, rust_data)
 
     checked_gap = None
     panic = False

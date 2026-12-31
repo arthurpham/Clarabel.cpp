@@ -11,13 +11,6 @@ using namespace detail;
 using Status = SolverStatus;
 namespace {
 constexpr unsigned stallThreshold = 32;
-// Only these cone types have a dual membership check for projected rays.
-bool smallConeSystem(const std::vector<SupportedConeT<>> &cones, int n, int m) {
-  return n <= 128 && m <= 128 - n &&
-         std::none_of(cones.begin(), cones.end(), [](const auto &c) {
-           return c.kind == ConeKind::GenPower || c.kind == ConeKind::PSDTriangle;
-         });
-}
 bool finite(const M &a) { return finiteEntries(a.valuePtr(), a.nonZeros()); }
 template <class Derived> double norm2(const Eigen::MatrixBase<Derived> &a) {
   const double n = a.norm();
@@ -273,6 +266,10 @@ template <> void DefaultSolver<double>::solve() {
   // second stall can require scaling the RHS on QPs or geometric
   // backtracking on an asymmetric cone approaching a ray.
   const bool small = next == Retry::SmallConic;
+  // Close to a singular cone face a near-boundary step can lose the
+  // accuracy needed by the next scaling. Leave room for a shorter step
+  // on the final small-system retry.
+  const double dampedStep = small ? .8 : .95;
   for (int pass = 0; (small || next == Retry::Recovery) && pass < 2 &&
                      I.iterations < o.max_iter && elapsed() < o.time_limit;
        ++pass) {
@@ -283,7 +280,7 @@ template <> void DefaultSolver<double>::solve() {
         I.status != Status::AlmostSolved && !(conic && ray))
       break;
     if (pass && conic &&
-        (small ? o.max_step_fraction <= .95 : I.ktratio <= 1))
+        (small ? o.max_step_fraction <= dampedStep : I.ktratio <= 1))
       break;
     const bool conservative = (ray && !small) || pass;
     // For overdetermined active faces, first try a few Newton corrections.
@@ -328,14 +325,14 @@ template <> void DefaultSolver<double>::solve() {
       // On small sparse systems first change only the scaling. A shorter
       // step can stall unnecessarily on a mixed cone boundary.
       if (!small || pass) {
-        retry.max_step_fraction = std::min(o.max_step_fraction, .95);
+        retry.max_step_fraction = std::min(o.max_step_fraction, dampedStep);
         // Near an optimum the diagonal shift can dominate a nearly
         // active direction. On the final small-system retry reduce the
         // shift, keeping the usual pivot safeguards and refinement.
         if (small && pass && previous.status == Status::AlmostSolved &&
             o.static_regularization_enable && o.dynamic_regularization_enable)
           retry.static_regularization_constant *= .01;
-      } else if (o.max_step_fraction > .95 &&
+      } else if (o.max_step_fraction > dampedStep &&
                  o.max_iter - I.iterations >= 2 * stallThreshold) {
         // An unscaled iterate may keep making tiny improvements without
         // reaching a certificate. Reserve iterations for a damped retry.
@@ -448,7 +445,7 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
   // Leave observed iterations and short custom budgets uninterrupted.
   const bool smallConic = conic && !termination_callback && !o.verbose &&
                           o.max_iter - first >= 2 * stallThreshold &&
-                          smallConeSystem(cone_specs, n, m);
+                          n <= 128 && m <= 128 - n;
   const bool canRestart = !restart && (mixed || denseAsymmetric || smallConic) &&
                           o.equilibrate_enable && o.equilibrate_max_iter;
   // Reserve a full stall window for each pass. Observers keep the
@@ -729,14 +726,14 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
         const double fz = f.dot(Z), gx = g.dot(X);
         if (fz < -absolute && bz < 0 && natz <= -bz * relative &&
             norm2(B.transpose() * Z) <= -fz * relative) {
-          if (!mixed)
+          if (!mixed && !conic)
             return Status::PrimalInfeasible;
           if (validQpRay(P, q, A, b, true, z / -bz, s, relative))
             return Status::PrimalInfeasible;
         }
         if (gx < -absolute && qx < 0 && std::max(npx, nax) <= -qx * relative &&
             std::max(norm2(H * X), norm2(B * X + S)) <= -gx * relative) {
-          if (!mixed)
+          if (!mixed && !conic)
             return Status::DualInfeasible;
           // Scaling a large direction and its slack separately can spoil
           // cancellation. Verify the actual normalized vectors as well.

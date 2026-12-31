@@ -234,6 +234,15 @@ The solver checks the normalized vectors against the original data,
 including the slack, before returning an infeasibility status. Callbacks
 and verbose solves skip the projection.
 
+On small conic problems with the same size limit, a stalled solve can
+project a candidate primal infeasibility certificate. Each nonlinear
+block of the projected ray must lie strictly inside the dual cone.
+The solver checks both types of certificate again after normalization.
+When a restart is possible, the first retry uses the original units.
+A final retry limits steps to 80% of the distance to the cone boundary.
+These attempts share the original iteration and time limits and are
+disabled for callbacks and verbose solves.
+
 For equality QPs, a single large coefficient can hide a contradiction in
 a normwise residual. Presolve checks for inconsistent zero rows, identical
 or opposite equations with incompatible right-hand sides, and linear cost
@@ -280,7 +289,8 @@ equation with its returned slack and each stationarity error at 1e-8.
 For the nearly dependent systems, it
 also checks the variables fixed by the perturbed equations at 1e-8.
 Run `python benchmarks/singular.py build/reference_driver` to repeat it.
-The reference builds also run [23,280 equality stress cases](benchmarks/README.md#equality-stress-tests)
+The reference builds also run [70,009 conic stress cases](benchmarks/README.md#conic-stress-tests),
+[23,280 equality stress cases](benchmarks/README.md#equality-stress-tests)
 and [100,000 mixed QPs](benchmarks/README.md#mixed-qp-stress-tests)
 with known optima or verifiable infeasibility certificates.
 The full 138-problem comparison is available through a manual workflow run.
