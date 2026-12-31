@@ -314,12 +314,20 @@ struct QpRefinement {
           // to choose the next pivot if no trial passes verification.
           const int pivot = worst;
           if (!shifted || !P.nonZeros()) {
-            double step = .5;
+            // On a flat LP face, even a feasible point may have a
+            // large rounding error in the original row units. Bisect
+            // toward the smallest feasible nullspace component instead
+            // of always moving back toward the interior point.
+            double lower = 0., upper = 1.;
             for (unsigned k = 1; k < std::min(9u, attempts) && !expired();
                  ++k) {
-              if (correct(1. - step))
+              const double fraction = .5 * (lower + upper);
+              if (correct(fraction))
                 return true;
-              step *= .5;
+              if (worst >= 0 || P.nonZeros())
+                lower = fraction;
+              else
+                upper = fraction;
             }
           }
           if (shifted)
