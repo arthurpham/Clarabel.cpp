@@ -173,6 +173,100 @@ template <> bool DefaultSolver<double>::solve_envelopes(double alreadyElapsed) {
   return accept_reduced(sub.stats, P * x, A * x);
 }
 
+namespace {
+// A fixed tail or a fixed pair of exponential arguments leaves
+// a single scalar bound. Both presolve paths use the same normal.
+struct Slice {
+  double radius = 0., slope = 0., intercept = 0.;
+  static int offset(const SupportedConeT<> &cone) {
+    return cone.kind == ConeKind::Exponential ? 2 : 0;
+  }
+  static int width(const SupportedConeT<> &cone) {
+    if (cone.kind == ConeKind::SecondOrder ||
+        cone.kind == ConeKind::Exponential)
+      return 1;
+    return int(cone.alpha.size());
+  }
+  bool evaluate(const SupportedConeT<> &cone, const detail::V &b, int row) {
+    const int end = row + int(cone.dim);
+    if (cone.kind == ConeKind::Exponential) {
+      const double u = b[row], v = b[row + 1];
+      if (v > 0) {
+        const double t = u / v;
+        slope = std::exp(t);
+        intercept = (1 - t) * slope;
+        radius = v * slope;
+        if (!std::isnormal(slope) || !std::isnormal(radius) ||
+            !std::isfinite(intercept))
+          return false;
+      } else if (v < 0 || u > 0)
+        return false;
+    } else {
+      const int head = width(cone);
+      const int tail = row + head;
+      for (int i = row + 1; i < tail; ++i)
+        if (b[i] != b[row])
+          return false;
+      if (!cone.alpha.empty() &&
+          std::accumulate(cone.alpha.begin(), cone.alpha.end(), 0.) != 1.)
+        return false;
+      const auto fixed = b.segment(tail, end - tail);
+      const double squared = fixed.squaredNorm();
+      // Scale the norm explicitly if the sum of squares is out of range.
+      if (tail < end)
+        radius =
+            std::isnormal(squared) ? std::sqrt(squared) : fixed.stableNorm();
+      if (radius && !std::isnormal(radius))
+        return false;
+    }
+    return true;
+  }
+  bool lift(const SupportedConeT<> &cone, const detail::V &b, int row,
+            double value, double lambda, detail::V &s, detail::V &z) const {
+    const int end = row + int(cone.dim);
+    if (cone.kind == ConeKind::Exponential) {
+      s.segment<3>(row) << b[row], b[row + 1], value;
+      // Negative gradient of the perspective at the fixed arguments.
+      z.segment<3>(row) << -lambda * slope, -lambda * intercept, lambda;
+      if (lambda && slope && !std::isnormal(z[row]))
+        return false;
+    } else {
+      const int head = width(cone);
+      const int tail = row + head;
+      s.segment(row, head).setConstant(value);
+      for (int i = 0; i < head; ++i) {
+        z[row + i] =
+            lambda * (cone.kind == ConeKind::SecondOrder ? 1. : cone.alpha[i]);
+        if (lambda && !std::isnormal(z[row + i]))
+          return false;
+      }
+      // The opposite unit tail supports the norm at the fixed point.
+      // At zero radius the zero subgradient is valid.
+      s.segment(tail, end - tail) = b.segment(tail, end - tail);
+      auto normal = z.segment(tail, end - tail);
+      const auto fixed = b.segment(tail, end - tail);
+      if (!radius || !lambda)
+        normal.setZero();
+      else if (const double ratio = -lambda / radius; std::isnormal(ratio))
+        normal = ratio * fixed;
+      else
+        normal = (-lambda) * (fixed / radius);
+    }
+    return true;
+  }
+};
+
+bool exactEndpoint(double q, double coefficient, double rhs, double bound,
+                   double &dual) {
+  if (!std::isnormal(coefficient) || !std::isfinite(bound))
+    return false;
+  dual = -q / coefficient;
+  return dual > 0 && std::isnormal(dual) &&
+         std::fma(bound, coefficient, -rhs) == 0. &&
+         std::fma(dual, coefficient, q) == 0.;
+}
+} // namespace
+
 // When only the head of a norm cone varies, the block is equivalent
 // to one linear inequality. This also applies to a geometric mean
 // of identical affine expressions and to an exponential epigraph
@@ -185,6 +279,47 @@ bool DefaultSolver<double>::solve_linear_slices(double alreadyElapsed) {
   const int m = b.size(), n = q.size();
   if (A.innerVector(0).nonZeros() == m)
     return false;
+  auto elapsed = [&] {
+    return alreadyElapsed + std::chrono::duration<double>(
+                                std::chrono::steady_clock::now() - start)
+                                .count();
+  };
+  // One cone on a scalar LP needs no row maps or reduced matrix.
+  // Check every nonzero, including each repeated coefficient, before
+  // treating the remaining rows as constant.
+  if (n == 1 && !P.nonZeros() && cone_specs.size() == 1 &&
+      cone_specs[0].kind != ConeKind::PSDTriangle && std::isnormal(q[0]) &&
+      A.nonZeros()) {
+    const auto &cone = cone_specs[0];
+    const int first = Slice::offset(cone), width = Slice::width(cone);
+    const double a = A.valuePtr()[0];
+    if (A.nonZeros() != width)
+      return false;
+    for (int j = 0; j < width; ++j)
+      if (A.innerIndexPtr()[j] != first + j || A.valuePtr()[j] != a)
+        return false;
+    Slice block;
+    if (!block.evaluate(cone, b, 0))
+      return false;
+    if (std::isnormal(a)) {
+      const double rhs = b[first] - block.radius, bound = rhs / a;
+      double dual;
+      if (exactEndpoint(q[0], a, rhs, bound, dual)) {
+        if (elapsed() >= settings.time_limit ||
+            !block.lift(cone, b, 0, block.radius, dual, s, z))
+          return false;
+        x[0] = bound;
+        DefaultInfo<> info;
+        info.status = SolverStatus::Solved;
+        info.iterations = stats.iterations;
+        info.linsolver.name = "presolve";
+        const double product = a * x[0];
+        if (s[first] == b[first] - product && product + s[first] == b[first])
+          return accept_reduced(info, V::Zero(1), {}, Reduction::ExactRows);
+        return accept_reduced(info, V::Zero(1), A * x);
+      }
+    }
+  }
   // Reject variable exponential arguments before allocating any
   // row maps. Large groups with a shared epigraph are common.
   if (cone_specs.front().kind == ConeKind::Exponential) {
@@ -237,9 +372,6 @@ bool DefaultSolver<double>::solve_linear_slices(double alreadyElapsed) {
   std::vector<Repeat> repeat(count);
   V rhs(count);
   std::vector<SupportedConeT<>> cones;
-  struct Slice {
-    double radius, slope, intercept;
-  };
   std::vector<Slice> slices;
   struct MatrixBound {
     int index, size;
@@ -267,39 +399,11 @@ bool DefaultSolver<double>::solve_linear_slices(double alreadyElapsed) {
       repeat[j] = {int(cone.order), true};
       matrices.push_back({j, int(cone.dim), {}});
       copy(row, 0.);
-    } else if (cone.kind == ConeKind::Exponential) {
-      const double u = b[row], v = b[row + 1];
-      if (v > 0) {
-        const double t = u / v;
-        block.slope = std::exp(t);
-        block.intercept = (1 - t) * block.slope;
-        block.radius = v * block.slope;
-        if (!std::isnormal(block.slope) || !std::isnormal(block.radius) ||
-            !std::isfinite(block.intercept))
-          return false;
-      } else if (v < 0 || u > 0)
-        return false;
-      copy(row + 2, block.radius);
     } else {
-      const int head =
-          cone.kind == ConeKind::SecondOrder ? 1 : int(cone.alpha.size());
-      const int tail = row + head;
-      repeat[j].count = head;
-      for (int i = row + 1; i < tail; ++i)
-        if (b[i] != b[row])
-          return false;
-      if (!cone.alpha.empty() &&
-          std::accumulate(cone.alpha.begin(), cone.alpha.end(), 0.) != 1.)
+      if (!block.evaluate(cone, b, row))
         return false;
-      const auto fixed = b.segment(tail, end - tail);
-      const double squared = fixed.squaredNorm();
-      // Scale the norm explicitly if the sum of squares is out of range.
-      if (tail < end)
-        block.radius =
-            std::isnormal(squared) ? std::sqrt(squared) : fixed.stableNorm();
-      if (block.radius && !std::isnormal(block.radius))
-        return false;
-      copy(row, block.radius);
+      repeat[j].count = Slice::width(cone);
+      copy(row + Slice::offset(cone), block.radius);
     }
     if (!std::isfinite(rhs[j - 1]))
       return false;
@@ -340,11 +444,6 @@ bool DefaultSolver<double>::solve_linear_slices(double alreadyElapsed) {
     }
   }
   compact.finalize();
-  auto elapsed = [&] {
-    return alreadyElapsed + std::chrono::duration<double>(
-                                std::chrono::steady_clock::now() - start)
-                                .count();
-  };
   // Only compute eigenvectors after checking the whole sparsity
   // pattern. C - (a'x) I is PSD exactly when a'x <= lambda_min(C).
   // A unit eigenvector u for the smallest eigenvalue gives a normal
@@ -389,11 +488,9 @@ bool DefaultSolver<double>::solve_linear_slices(double alreadyElapsed) {
         active = int(a.row());
       }
     }
-    if (active < 0 || !std::isnormal(coefficient) || !std::isfinite(bound))
-      return false;
-    const double dual = -q[0] / coefficient;
-    if (!std::isnormal(dual) || std::fma(bound, coefficient, -rhs[active]) ||
-        std::fma(dual, coefficient, q[0]))
+    double dual;
+    if (active < 0 ||
+        !exactEndpoint(q[0], coefficient, rhs[active], bound, dual))
       return false;
     x[0] = bound;
     slacks = rhs - compact * x;
@@ -452,44 +549,15 @@ bool DefaultSolver<double>::solve_linear_slices(double alreadyElapsed) {
       continue;
     }
     const auto &block = slices[which++];
-    const double r = block.radius, lambda = multipliers[j],
-                 value = slacks[j] + r;
+    const double lambda = multipliers[j], value = slacks[j] + block.radius;
     if (lambda < 0 || slacks[j] < 0)
       return false;
     if (cone.kind == ConeKind::PSDTriangle) {
       s.segment(row, cone.dim) =
           b.segment(row, cone.dim) - ax.segment(row, cone.dim);
       z.segment(row, cone.dim) = lambda * matrices[matrix++].normal;
-    } else if (cone.kind == ConeKind::Exponential) {
-      s.segment<3>(row) << b[row], b[row + 1], value;
-      // Negative gradient of the perspective at the fixed arguments.
-      z.segment<3>(row) << -lambda * block.slope, -lambda * block.intercept,
-          lambda;
-      if (lambda && block.slope && !std::isnormal(z[row]))
-        return false;
-    } else {
-      const int head =
-          cone.kind == ConeKind::SecondOrder ? 1 : int(cone.alpha.size());
-      const int tail = row + head;
-      s.segment(row, head).setConstant(value);
-      for (int i = 0; i < head; ++i) {
-        z[row + i] =
-            lambda * (cone.kind == ConeKind::SecondOrder ? 1. : cone.alpha[i]);
-        if (lambda && !std::isnormal(z[row + i]))
-          return false;
-      }
-      // The opposite unit tail supports the norm at the fixed point.
-      // At zero radius the zero subgradient is valid.
-      s.segment(tail, end - tail) = b.segment(tail, end - tail);
-      auto normal = z.segment(tail, end - tail);
-      const auto fixed = b.segment(tail, end - tail);
-      if (!r || !lambda)
-        normal.setZero();
-      else if (const double ratio = -lambda / r; std::isnormal(ratio))
-        normal = ratio * fixed;
-      else
-        normal = (-lambda) * (fixed / r);
-    }
+    } else if (!block.lift(cone, b, row, value, lambda, s, z))
+      return false;
     row = end;
     ++j;
   }

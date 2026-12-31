@@ -686,6 +686,7 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
     };
     double tau = 1, kappa = 1;
     bool reduceCentering = false;
+    bool triedProjection = false;
     for (;; ++I.iterations) {
       validIterate = false;
       if (!(tau > 0 && (fixedTau || kappa > 0)))
@@ -787,7 +788,13 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
       reducedFeasible = productCheck(o.reduced_tol_feas) &&
                         rowCheck(o.reduced_tol_feas);
       if (meetsTolerance(o.tol_feas, o.tol_gap_abs, o.tol_gap_rel)) {
-        if (productCheck(o.tol_feas) && rowCheck(o.tol_feas) &&
+        const bool products = productCheck(o.tol_feas);
+        const bool rows = rowCheck(o.tol_feas);
+        const bool canRefine = mixed && !fixedTau && I.iterations > first &&
+                               o.iterative_refinement_enable &&
+                               o.iterative_refinement_max_iter && !o.verbose &&
+                               !termination_callback;
+        if (products && rows &&
             (conic || std::max(primal, dual) <= o.tol_feas ||
              check_qp_solution(px, ax, atz, tau, sc.cost)) &&
             // Reduced QPs can have a shifted objective and tighter
@@ -801,10 +808,7 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
           // Keep the verified iterate if a correction fails. A rounded
           // product can hide a large absolute error, so allow a few ulps
           // before skipping the compensated residual calculation.
-          if (mixed && !fixedTau && I.iterations > first &&
-              o.iterative_refinement_enable &&
-              o.iterative_refinement_max_iter && !o.verbose &&
-              !termination_callback &&
+          if (canRefine &&
               (std::max({normb, normq, npx, natz}) *
                        (8 * std::numeric_limits<double>::epsilon()) >
                    o.tol_feas ||
@@ -815,6 +819,18 @@ DefaultSolver<double>::solve_ipm(IpmMode mode, double alreadyElapsed,
             refine_qp(kkt, sc, o, tau, kappa, degree, o.time_limit - elapsed());
           I.status = Status::Solved;
           break;
+        }
+        // When only the product-scaled residual blocks convergence,
+        // try correcting a complementary candidate with the existing
+        // factors once before paying for another factorization.
+        if (canRefine && !products && rows && !triedProjection &&
+            elapsed() < o.time_limit) {
+          triedProjection = true;
+          if (refine_qp(kkt, sc, o, tau, kappa, degree,
+                        o.time_limit - elapsed(), true)) {
+            I.status = Status::Solved;
+            break;
+          }
         }
         // Let the current scaling finish a nearly converged solve.
         // This only controls the restart, never the acceptance threshold.

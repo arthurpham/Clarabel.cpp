@@ -290,6 +290,29 @@ void linearSlices() {
   bound(PowerConeT<>(.5), V3(-1., -1., 0.), V3(0., 3., 2.), 1.);
   bound(SecondOrderConeT<>(3), V3(-1., -.5, 0.), V3(0., 1., 0.), 2.);
   bound(ExponentialConeT<>(), V3(1., 0., -1.), V3(1., 1., 0.), 1.);
+  // The optimizing endpoint and its multiplier are not representable.
+  bound(SecondOrderConeT<>(3), V3(-3., 0., 0.), V3(0., 1., 0.), 1. / 3.);
+
+  // A single upper bound can have several repeated coefficients or
+  // two fixed arguments before its only coefficient. Check the full
+  // supporting normal, including its orientation along the fixed tail.
+  auto upper = [&](SupportedConeT<> cone, const V &a, const V &rhs,
+                   const V &normal) {
+    DefaultSolver<> lp(D::Zero(1, 1).sparseView(), V::Constant(1, -8.),
+                       a.sparseView(), rhs, {cone});
+    lp.solve();
+    const auto answer = lp.solution();
+    if (answer.status != Status::Solved || answer.iterations ||
+        answer.x[0] != 2. || answer.obj_val != -16. ||
+        !(answer.s == rhs - 2. * a) || !answer.z.isApprox(normal, 1e-14) ||
+        std::abs(answer.s.dot(answer.z)) > 1e-12 ||
+        lp.info().linsolver.name != "presolve")
+      ++failures;
+  };
+  upper(ExponentialConeT<>(), V3(0., 0., 2.), V3(0., 3., 7.), V3(-4., -4., 4.));
+  using V5 = Eigen::Matrix<double, 5, 1>;
+  upper(GenPowerConeT<>({.125, .375, .5}, 2), V5(2., 2., 2., 0., 0.),
+        V5(9., 9., 9., 3., 4.), V5(.5, 1.5, 2., -2.4, -3.2));
 
   // Two coincident lower bounds and an upper bound give [2, 4].
   // Reverse the linear objective, then make the interval empty.

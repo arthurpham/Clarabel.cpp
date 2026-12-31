@@ -1714,6 +1714,63 @@ void originalUnits() {
   }
 }
 
+void complementaryRefinement() {
+  // At (1, 2) the first inequality binds with multiplier 2^-22. A small
+  // dual residual relative to ||x|| can still be large relative to Px.
+  DefaultSettings<> opt;
+  opt.presolve_enable = false;
+  M P(2, 2), A(2, 2);
+  P.setIdentity();
+  P *= 0x1p-6;
+  A.insert(0, 0) = -0x1p22;
+  A.insert(1, 0) = A.insert(0, 1) = .5;
+  A.insert(1, 1) = -1.;
+  const V point = Eigen::Vector2d(1., 2.);
+  const V normal = Eigen::Vector2d(0x1p-22, 0.);
+  const V q = -P * point - A.transpose() * normal;
+  V b = A * point;
+  b[1] += 1.;
+  DefaultSolver<> solver(P, q, A, b, {NonnegativeConeT<>(2)}, opt);
+  solved(solver);
+  const auto r = solver.solution();
+  check(
+      (r.x - point).norm() < 1e-7 &&
+          (A * (r.x - point) + r.s - Eigen::Vector2d(0., 1.)).norm() <= 1e-8 &&
+          (P * r.x + q + A.transpose() * r.z).norm() <= 1e-8 &&
+          r.s.minCoeff() >= 0. && r.z.minCoeff() >= 0. && r.s.dot(r.z) <= 1e-8,
+      "complementary correction with a large row");
+
+  // Strongly convex and feasible. Restarting at a near-optimum can
+  // incorrectly suggest an approximate ray when the rows are tiny.
+  for (int n : {3, 4}) {
+    M H(n, n), B(n, n);
+    V expected = V::LinSpaced(n, 1., n), z = V::Zero(n);
+    for (int j = 0; j < n; ++j) {
+      const bool active = j % 2 == 0;
+      const double scale = active ? 0x1p29 : 1.;
+      H.insert(j, j) = 0x1p-8 / scale;
+      B.insert(j, j) = -1. / scale;
+      expected[j] *= scale;
+      if (active)
+        z[j] = scale;
+    }
+    const V cost = -H * expected - B.transpose() * z;
+    V bound = B * expected;
+    for (int j = 1; j < n; j += 2)
+      bound[j] += 1.;
+    DefaultSolver<> qp(H, cost, B, bound, {NonnegativeConeT<>(n)}, opt);
+    solved(qp);
+    const auto solution = qp.solution();
+    const double optimum = expected.dot(.5 * (H * expected) + cost);
+    check((B * solution.x + solution.s - bound).norm() <= 1e-8 &&
+              (H * solution.x + cost + B.transpose() * solution.z).norm() <=
+                  1e-8 &&
+              solution.s.minCoeff() >= 0. && solution.z.minCoeff() >= 0. &&
+              std::abs(solution.obj_val - optimum) <= 1e-8 * optimum,
+          "feasible optimum with a tiny active bound");
+  }
+}
+
 void componentwiseResiduals() {
   // A large inactive row can mask errors in the returned slack.
   {
@@ -1795,6 +1852,7 @@ int main() {
   largeForcingRow();
   componentwiseResiduals();
   originalUnits();
+  complementaryRefinement();
   boundStationarity();
   weightedInitialBounds();
   largeInitialShifts();
