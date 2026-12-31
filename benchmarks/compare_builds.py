@@ -11,14 +11,15 @@ from statistics import median
 import numpy as np
 
 import conic
-from maros import SMOKE, encode, load, parse_result
+from maros import SMALL_MIXED, SMOKE, encode, load, parse_result
 
 
 def problems(data, runs):
     # QETAMACR and QPILOTNO exercise nearly coincident bounds after
     # elimination. Repeating the check on shifted rows can force a retry.
-    for name in SMOKE + ["CONT-050", "CVXQP2_M", "LISWET3", "Q25FV47",
-                         "QPCBOEI1", "QETAMACR", "QPILOTNO"]:
+    extra = ["CONT-050", "CVXQP2_M", "LISWET3", "Q25FV47",
+             "QPCBOEI1", "QETAMACR", "QPILOTNO"]
+    for name in SMOKE + extra + SMALL_MIXED:
         yield "qp", name, encode(*load(data / f"{name}.mat")), None
     for case, timed in conic.problems(runs):
         if not timed:

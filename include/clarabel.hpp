@@ -117,6 +117,7 @@ template <class T = double> class DefaultSolver {
   bool qp_certificate(bool equalities);
   bool recover_equalities();
   bool solve_small_equalities();
+  bool solve_small_active();
   bool solve_envelopes(double alreadyElapsed);
   bool polish_active(double alreadyElapsed);
   bool solve_reduced_tails(double alreadyElapsed);
@@ -246,6 +247,7 @@ template <> bool DefaultSolver<double>::solve_reduced(double);
 template <> bool DefaultSolver<double>::qp_certificate(bool equalities);
 template <> bool DefaultSolver<double>::recover_equalities();
 template <> bool DefaultSolver<double>::solve_small_equalities();
+template <> bool DefaultSolver<double>::solve_small_active();
 template <> bool DefaultSolver<double>::solve_envelopes(double);
 template <> bool DefaultSolver<double>::polish_active(double);
 template <> bool DefaultSolver<double>::solve_reduced_tails(double);

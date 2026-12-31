@@ -51,7 +51,7 @@ struct Random {
   }
 };
 
-enum class Suite { Small, Sparse, LargeSparse, Parallel, Bounds };
+enum class Suite { Small, Sparse, LargeSparse, Parallel, Bounds, Triples };
 
 // A caller may fuse a multiply-add or combine several partial sums.
 // Check both choices explicitly on every architecture.
@@ -80,7 +80,8 @@ bool run(unsigned seed, Status &status, Suite suite) {
   const bool sparse = suite == Suite::Sparse || suite == Suite::LargeSparse;
   const bool parallel = suite == Suite::Parallel;
   const bool bounds = suite == Suite::Bounds;
-  const bool narrow = parallel || bounds;
+  const bool triples = suite == Suite::Triples;
+  const bool narrow = parallel || bounds || triples;
   Random rng{std::mt19937(seed)};
   const int kind = narrow ? (seed % 2 ? 1 : 2) : seed % 4;
   const int n = suite == Suite::LargeSparse ? 180 + rng.draw(81)
@@ -111,7 +112,7 @@ bool run(unsigned seed, Status &status, Suite suite) {
       a(1 + n + j, j) = -a(1 + j, j);
     }
   } else {
-    h = parallel ? Matrix::Identity(n, n).eval() : rng.rows(rank, n);
+    h = narrow ? Matrix::Identity(n, n).eval() : rng.rows(rank, n);
     a = rng.rows(m, n);
   }
   Vector x(n), z(m), slack = Vector::Zero(m);
@@ -139,10 +140,18 @@ bool run(unsigned seed, Status &status, Suite suite) {
       a.row(0) *= -1.;
       slack[0] *= -1.;
     }
-  } else if (parallel) {
-    // Alternate infeasible and feasible narrow intervals. All endpoints
-    // and witnesses are exact dyadic numbers, even after row scaling.
-    a.row(m - 1) = -a.row(m - 2);
+  } else if (parallel || triples) {
+    // Alternate narrow conflicts and feasible witnesses. All input
+    // coefficients remain exact dyadic numbers after row scaling.
+    if (triples) {
+      // Combine the penultimate inequality with the first constraint
+      // (possibly an equality) or another inequality.
+      const int i = (seed / 32) % 3 == 0 ? 0 : m - 3;
+      const int factor = 1 + (seed / 96) % 3;
+      a.row(m - 1) = -factor * a.row(i) - 2 * a.row(m - 2);
+      slack[i] = 0.;
+    } else
+      a.row(m - 1) = -a.row(m - 2);
     slack[m - 2] = 0.;
     slack[m - 1] = kind == 2 ? -gap : gap;
     z[m - 1] = 0.;
@@ -169,7 +178,7 @@ bool run(unsigned seed, Status &status, Suite suite) {
     double factor = rng.scale(spread);
     if (bounds)
       factor *= 1 + 2 * ((i + seed / 2) % 4);
-    else if (parallel && i == m - 1)
+    else if ((parallel || triples) && i == m - 1)
       factor *= 1 + 2 * ((seed / 128) % 8);
     a.row(i) *= factor;
     b[i] *= factor;
@@ -241,13 +250,16 @@ int main(int argc, char **argv) {
       suite = Suite::Parallel;
     if (option == "--bound-combinations")
       suite = Suite::Bounds;
+    if (option == "--row-triples")
+      suite = Suite::Triples;
     const std::string_view input(argv[argc - 1]);
     const auto end = input.data() + input.size();
     const auto parsed = std::from_chars(input.data(), end, count);
     if (argc != 3 || suite == Suite::Small || parsed.ec != std::errc{} ||
         parsed.ptr != end || !count) {
       std::cerr << "Usage: mixed_stress [--sparse COUNT | --large-sparse COUNT "
-                   "| --parallel-rows COUNT | --bound-combinations COUNT]\n";
+                   "| --parallel-rows COUNT | --bound-combinations COUNT "
+                   "| --row-triples COUNT]\n";
       return 2;
     }
   }
@@ -277,6 +289,7 @@ int main(int argc, char **argv) {
   const char *label = suite == Suite::Small      ? "mixed"
                       : suite == Suite::Parallel ? "parallel-row"
                       : suite == Suite::Bounds   ? "combined-bound"
+                      : suite == Suite::Triples  ? "three-row"
                                                  : "sparse";
   std::cout << "Checked " << checked << ' ' << label << " QPs, failures "
             << failed << '\n';

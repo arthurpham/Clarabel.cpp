@@ -1,6 +1,8 @@
 #pragma once
 #include "scaling.hpp"
 namespace clarabel::detail {
+bool threeRowRay(const M &A, const V &b, const std::vector<bool> &inequality,
+                 const DefaultSettings<> &o, const V *slack, V &z);
 bool boundRay(const M &A, const V &b, const std::vector<bool> &inequality,
               double tol, V &z, double resolution = 0.);
 bool validQpRay(const M &P, const V &q, const M &A, const V &b, bool primal,
