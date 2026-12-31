@@ -9,10 +9,22 @@ from statistics import median
 import subprocess
 
 import numpy as np
+import scipy.sparse as sp
 
 import maros
-from native32 import send_problem
 from optimality import kkt_errors
+
+
+def csc(matrix):
+    a = sp.csc_matrix(matrix)
+    return dict(m=a.shape[0], n=a.shape[1], colptr=a.indptr.tolist(),
+                rowval=a.indices.tolist(), nzval=a.data.tolist())
+
+
+def send_problem(child, p, q, a, b, cones):
+    # Both drivers parse the same doubles before starting their timers.
+    data = [csc(p), q.tolist(), csc(a), b.tolist(), cones]
+    print(json.dumps(data, allow_nan=False), file=child.stdin, flush=True)
 
 
 def solve_cpp(child, n, m):
@@ -22,9 +34,17 @@ def solve_cpp(child, n, m):
     return stats, values[:n], values[n:n + m], values[n + m:]
 
 
-def solve_rust(child):
+def solve_rust(child, *, genpower=False):
     print("!", file=child.stdin, flush=True)
-    stats, z, s = json.loads(child.stdout.readline())
+    line = child.stdout.readline()
+    if not line:
+        raise RuntimeError("Rust reference exited without a result")
+    result = json.loads(line)
+    if result == "ReferencePanic":
+        if not genpower:
+            raise ValueError("Unexpected Rust reference panic")
+        return None
+    stats, z, s = result
     x = stats.pop()
     # serde_json represents nonfinite numbers as null.
     stats = tuple(math.nan if v is None else v for v in stats)
